@@ -38,7 +38,7 @@ jobs:
             archive: tar.gz
             binary_ext: ""
           # macOS Apple Silicon ARM64 (NFR-06.1)
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             name: macos-arm64
             archive: tar.gz
@@ -100,7 +100,11 @@ jobs:
           TAG="${{ inputs.tag_name || github.ref_name }}"
           PKG_NAME="ravpdf-${TAG}-${{ matrix.name }}.tar.gz"
           tar -czvf "${PKG_NAME}" -C staging .
-          sha256sum "${PKG_NAME}" > "${PKG_NAME}.sha256"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${PKG_NAME}" > "${PKG_NAME}.sha256"
+          else
+            shasum -a 256 "${PKG_NAME}" > "${PKG_NAME}.sha256"
+          fi
 
       - name: Upload Package Artifact
         uses: actions/upload-artifact@v4
