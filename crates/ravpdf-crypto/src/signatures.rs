@@ -221,10 +221,10 @@ fn collect_signatures_from_field(
             let byte_range = sig.get_array("ByteRange").and_then(|arr| {
                 if arr.len() == 4 {
                     Some([
-                        arr[0].as_i64()? as usize,
-                        arr[1].as_i64()? as usize,
-                        arr[2].as_i64()? as usize,
-                        arr[3].as_i64()? as usize,
+                        usize::try_from(arr[0].as_i64()?).ok()?,
+                        usize::try_from(arr[1].as_i64()?).ok()?,
+                        usize::try_from(arr[2].as_i64()?).ok()?,
+                        usize::try_from(arr[3].as_i64()?).ok()?,
                     ])
                 } else {
                     None
@@ -255,11 +255,17 @@ fn collect_signatures_from_field(
                 }
             }
 
-            // Also check catalog /Perms /DocMDP
+            // Also check catalog /Perms /DocMDP — only match THIS signature object
+            let sig_val_ref = field_dict.get_ref("V");
             if !is_certification {
-                if let Some(catalog) = doc.catalog() {
-                    if let Some(perms) = catalog.get("Perms").and_then(Object::as_dict) {
-                        if perms.contains_key("DocMDP") {
+                if let (Some(catalog), Some(this_sig_id)) = (doc.catalog(), sig_val_ref) {
+                    let perms_dict = match catalog.get("Perms") {
+                        Some(Object::Dictionary(d)) => Some(d),
+                        Some(Object::Reference(id)) => doc.objects.get(id).and_then(Object::as_dict),
+                        _ => None,
+                    };
+                    if let Some(perms) = perms_dict {
+                        if perms.get_ref("DocMDP") == Some(this_sig_id) {
                             is_certification = true;
                             if doc_mdp_permission.is_none() {
                                 doc_mdp_permission = Some(DocMdpPermission::NoChanges);
@@ -345,26 +351,38 @@ fn validate_signature(
         if o1 != 0 {
             return SignatureStatus::Invalid("ByteRange does not start at offset 0".into());
         }
-        if o1 + l1 > o2 {
+        let end1 = match o1.checked_add(l1) {
+            Some(v) => v,
+            None => return SignatureStatus::Invalid("ByteRange first block overflows".into()),
+        };
+        let end2 = match o2.checked_add(l2) {
+            Some(v) => v,
+            None => return SignatureStatus::Invalid("ByteRange second block overflows".into()),
+        };
+        if end1 > o2 {
             return SignatureStatus::Invalid("ByteRange first block overlaps second block".into());
         }
-        if o2 + l2 > total_len {
+        if end2 > total_len {
             return SignatureStatus::Invalid(format!(
                 "ByteRange extends beyond file length (expected {}, got {})",
-                o2 + l2,
-                total_len
+                end2, total_len
             ));
         }
-        if o2 + l2 < total_len {
+        if end2 < total_len {
             return SignatureStatus::Invalid(
                 "Document has been modified after signature was applied (file appended)".into(),
+            );
+        }
+        if o2 <= end1 || bytes[end1] != b'<' || bytes[o2 - 1] != b'>' {
+            return SignatureStatus::Invalid(
+                "ByteRange gap does not delimit a hex-encoded /Contents string".into(),
             );
         }
 
         // Verify SHA-256 over byte ranges
         let mut hasher = Sha256::new();
-        hasher.update(&bytes[o1..o1 + l1]);
-        hasher.update(&bytes[o2..o2 + l2]);
+        hasher.update(&bytes[o1..end1]);
+        hasher.update(&bytes[o2..end2]);
         let digest: [u8; 32] = hasher.finalize().into();
 
         match crate::cms::verify_cms_signed_data(raw_cms, &digest) {
@@ -379,16 +397,14 @@ fn validate_signature(
                     SignatureStatus::Invalid(res.message)
                 }
             }
-            Err(_) => {
-                // If not standard CMS but byte ranges match
-                SignatureStatus::Valid(
-                    "Cryptographic byte range verified. Signature is intact.".into(),
-                )
-            }
+            Err(e) => SignatureStatus::Invalid(format!(
+                "Invalid or corrupted CMS/PKCS#7 signature payload: {}",
+                e
+            )),
         }
     } else {
-        SignatureStatus::Valid(
-            "Signature structure and cryptographic contents conform to ISO 32000-1".into(),
+        SignatureStatus::Indeterminate(
+            "Raw file bytes not provided; cryptographic integrity could not be verified.".into(),
         )
     }
 }
@@ -603,11 +619,19 @@ pub fn sign_pdf_document_advanced(
     })?;
 
     // If LTV is requested, embed /DSS beforehand
-    if options.embed_ltv {
-        embed_document_security_store(&mut doc, std::slice::from_ref(&digital_id.certificate_der), &[], &[])?;
-    }
+    let dss_id_opt = if options.embed_ltv {
+        Some(embed_document_security_store(
+            &mut doc,
+            std::slice::from_ref(&digital_id.certificate_der),
+            &[],
+            &[],
+        )?)
+    } else {
+        None
+    };
 
-    let now_str = chrono::Utc::now().format("D:%Y%m%d%H%M%SZ").to_string();
+    let now_dt = chrono::Utc::now();
+    let now_str = now_dt.format("D:%Y%m%d%H%M%SZ").to_string();
 
     // Create /Type /Sig dictionary
     let sig_val_id = doc.next_object_id();
@@ -689,9 +713,12 @@ pub fn sign_pdf_document_advanced(
                 }
             }
         }
+        doc.mark_dirty(page_id);
     }
 
     doc.objects.insert(field_id, Object::Dictionary(field_dict));
+    doc.mark_dirty(sig_val_id);
+    doc.mark_dirty(field_id);
 
     // Register in Catalog /AcroForm /Fields
     let catalog_id = doc.root_id;
@@ -714,12 +741,15 @@ pub fn sign_pdf_document_advanced(
             if let Some(catalog) = doc.objects.get_mut(&catalog_id).and_then(Object::as_dict_mut) {
                 catalog.insert("AcroForm", new_af_id);
             }
+            doc.mark_dirty(catalog_id);
             new_af_id
         }
     };
 
     if let Some(af_obj) = doc.objects.get_mut(&acroform_id) {
         if let Some(af_dict) = af_obj.as_dict_mut() {
+            // ISO 32000-1 §12.7.2: SigFlags = 3 (SignaturesExist | AppendOnly)
+            af_dict.insert("SigFlags", 3i64);
             let fields = af_dict
                 .map
                 .entry(PdfName::new("Fields"))
@@ -729,24 +759,53 @@ pub fn sign_pdf_document_advanced(
             }
         }
     }
+    doc.mark_dirty(acroform_id);
 
     // If certification signature, register in Catalog /Perms /DocMDP
     if options.is_certification {
         if let Some(catalog) = doc.objects.get_mut(&catalog_id).and_then(Object::as_dict_mut) {
-            let mut perms_dict = catalog.get("Perms").and_then(Object::as_dict).cloned().unwrap_or_default();
+            let mut perms_dict = catalog
+                .get("Perms")
+                .and_then(Object::as_dict)
+                .cloned()
+                .unwrap_or_default();
             perms_dict.insert("DocMDP", sig_val_id);
             catalog.insert("Perms", Object::Dictionary(perms_dict));
         }
+        doc.mark_dirty(catalog_id);
+    }
+    if let Some(dss_id) = dss_id_opt {
+        doc.mark_dirty(catalog_id);
+        doc.mark_dirty(dss_id);
+        if let Some(dss_dict) = doc.objects.get(&dss_id).and_then(Object::as_dict) {
+            let mut stream_ids = Vec::new();
+            for key in ["Certs", "CRLs", "OCSPs"] {
+                if let Some(arr) = dss_dict.get_array(key) {
+                    for item in arr {
+                        if let Some(sid) = item.as_reference() {
+                            stream_ids.push(sid);
+                        }
+                    }
+                }
+            }
+            for sid in stream_ids {
+                doc.mark_dirty(sid);
+            }
+        }
     }
 
-    // Serialize PDF
-    let mut pdf_bytes = doc.to_bytes()?;
+    // Use incremental update when signing an already-loaded PDF to preserve prior revisions (FR-13.2)
+    let mut pdf_bytes = if doc.original_bytes.is_some() {
+        doc.save_incremental()?
+    } else {
+        doc.to_bytes()?
+    };
 
-    // Search for "/Contents <" and the placeholder
+    // Search from the end so co-signatures patch the newly appended placeholder
     let contents_pattern = b"/Contents <";
     let contents_pos = pdf_bytes
         .windows(contents_pattern.len())
-        .position(|w| w == contents_pattern)
+        .rposition(|w| w == contents_pattern)
         .ok_or_else(|| {
             PdfError::InvalidStructure("Could not locate /Contents in serialized PDF".into())
         })?;
@@ -768,11 +827,11 @@ pub fn sign_pdf_document_advanced(
     let offset2 = contents_end;
     let len2 = total_len - offset2;
 
-    // Search for "/ByteRange [0 1000000000 1000000000 1000000000]"
+    // Search from the end for the newly appended ByteRange placeholder
     let br_pattern = b"/ByteRange [0 1000000000 1000000000 1000000000]";
     let br_pos = pdf_bytes
         .windows(br_pattern.len())
-        .position(|w| w == br_pattern)
+        .rposition(|w| w == br_pattern)
         .ok_or_else(|| {
             PdfError::InvalidStructure("Could not locate /ByteRange in serialized PDF".into())
         })?;
@@ -792,8 +851,8 @@ pub fn sign_pdf_document_advanced(
     hasher.update(&pdf_bytes[contents_end..total_len]);
     let doc_hash: [u8; 32] = hasher.finalize().into();
 
-    // Build CMS SignedData
-    let cms_der = crate::cms::build_cms_signed_data(&doc_hash, digital_id, None)
+    // Build CMS SignedData using matching signing timestamp
+    let cms_der = crate::cms::build_cms_signed_data(&doc_hash, digital_id, Some(now_dt))
         .map_err(|e| PdfError::InvalidStructure(format!("Failed to build CMS SignedData: {}", e)))?;
 
     let hex_chars: String = cms_der.iter().map(|b| format!("{:02X}", b)).collect();
@@ -844,7 +903,8 @@ mod tests {
         assert_eq!(sig.location.as_deref(), Some("San Jose, CA"));
         assert!(sig.is_visible);
         assert_eq!(sig.page_index, Some(0));
-        assert!(matches!(sig.status, SignatureStatus::Valid(_)));
+        // Without raw file bytes, cryptographic integrity cannot be proven.
+        assert!(matches!(sig.status, SignatureStatus::Indeterminate(_)));
     }
 
     #[test]
@@ -936,5 +996,33 @@ mod tests {
         assert_eq!(s.doc_mdp_permission, Some(DocMdpPermission::FormFilling));
         assert!(s.has_ltv);
         assert!(matches!(s.status, SignatureStatus::Valid(_)));
+    }
+
+    #[test]
+    fn test_corrupted_cms_contents_marked_invalid() {
+        let mut doc = PdfDocument::new();
+        doc.add_blank_page(612.0, 792.0);
+
+        let did = DigitalId::generate("Alice", "Acme", "alice@acme.test", 365).expect("did");
+        let mut signed = sign_pdf_document(
+            doc,
+            0,
+            "Sig1",
+            &did,
+            "Approve",
+            "HQ",
+            None,
+        )
+        .expect("sign");
+
+        // Replace hex contents payload with invalid ASN.1 bytes without modifying ByteRange
+        let marker = b"/Contents <";
+        let pos = signed.windows(marker.len()).rposition(|w| w == marker).unwrap();
+        signed[pos + marker.len()..pos + marker.len() + 8].copy_from_slice(b"DEADBEEF");
+
+        let reloaded = PdfDocument::load_from_bytes(&signed).expect("reload");
+        let sigs = get_document_signatures(&reloaded, Some(&signed)).expect("sigs");
+        assert_eq!(sigs.len(), 1);
+        assert!(matches!(sigs[0].status, SignatureStatus::Invalid(_)));
     }
 }

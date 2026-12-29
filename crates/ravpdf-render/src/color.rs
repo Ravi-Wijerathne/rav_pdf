@@ -108,13 +108,19 @@ impl PdfColor {
                 l,
                 a,
                 b,
+                range,
                 white_point,
-                ..
             } => {
                 let l_clamped = l.clamp(0.0, 100.0);
+                let a_min = if range[0].is_finite() { range[0] } else { -100.0 };
+                let a_max = if range[1].is_finite() { range[1] } else { 100.0 };
+                let b_min = if range[2].is_finite() { range[2] } else { -100.0 };
+                let b_max = if range[3].is_finite() { range[3] } else { 100.0 };
+                let a_clamped = a.clamp(a_min.min(a_max), a_min.max(a_max));
+                let b_clamped = b.clamp(b_min.min(b_max), b_min.max(b_max));
                 let fy = (l_clamped + 16.0) / 116.0;
-                let fx = fy + (a / 500.0);
-                let fz = fy - (b / 200.0);
+                let fx = fy + (a_clamped / 500.0);
+                let fz = fy - (b_clamped / 200.0);
 
                 let g = |t: f32| -> f32 {
                     let delta = 6.0 / 29.0;
@@ -219,5 +225,26 @@ mod tests {
         assert!((sr - 0.9).abs() < 1e-4);
         assert!((sg - 0.1).abs() < 1e-4);
         assert!((sb - 0.2).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_lab_range_clamping() {
+        let d65 = [0.95047, 1.0, 1.08883];
+        let range = [-10.0, 10.0, -15.0, 15.0];
+        let out_of_range = PdfColor::Lab {
+            l: 50.0,
+            a: 100.0,
+            b: -100.0,
+            range,
+            white_point: d65,
+        };
+        let at_bounds = PdfColor::Lab {
+            l: 50.0,
+            a: 10.0,
+            b: -15.0,
+            range,
+            white_point: d65,
+        };
+        assert_eq!(out_of_range.to_rgb(), at_bounds.to_rgb());
     }
 }

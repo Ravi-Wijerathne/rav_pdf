@@ -255,6 +255,7 @@ fn process_single_file(
     actions: &[BatchAction],
 ) -> anyhow::Result<()> {
     let mut doc = PdfDocument::load_from_file(input_path)?;
+    let mut linearized_bytes: Option<Vec<u8>> = None;
 
     for action in actions {
         match action {
@@ -278,7 +279,7 @@ fn process_single_file(
                 let _ = optimize_document(&mut doc)?;
             }
             BatchAction::Linearize => {
-                let _ = linearize_document(&doc)?;
+                linearized_bytes = Some(linearize_document(&doc)?);
             }
             BatchAction::SanitizeMetadata => {
                 // Clear identifying document information
@@ -323,7 +324,11 @@ fn process_single_file(
         .and_then(|n| n.to_str())
         .unwrap_or("processed.pdf");
     let out_file_path = output_dir.join(file_name);
-    doc.save_to_file(out_file_path)?;
+    if let Some(bytes) = linearized_bytes {
+        std::fs::write(out_file_path, bytes)?;
+    } else {
+        doc.save_to_file(out_file_path)?;
+    }
 
     Ok(())
 }
@@ -375,6 +380,33 @@ mod tests {
         assert!(output_dir.join("doc1.pdf").exists());
         assert!(output_dir.join("doc2.pdf").exists());
 
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_batch_linearize_writes_linearized_output() {
+        let temp_dir = std::env::temp_dir().join("ravpdf_batch_test_linearize");
+        let input_dir = temp_dir.join("inputs");
+        let output_dir = temp_dir.join("outputs");
+        let _ = std::fs::create_dir_all(&input_dir);
+        let _ = std::fs::create_dir_all(&output_dir);
+
+        let mut doc = PdfDocument::new();
+        doc.add_blank_page(612.0, 792.0);
+        doc.add_blank_page(612.0, 792.0);
+        let in_path = input_dir.join("lin.pdf");
+        doc.save_to_file(&in_path).expect("save input");
+
+        let job = BatchJob {
+            input_files: vec![in_path],
+            output_directory: output_dir.clone(),
+            actions: vec![BatchAction::Linearize],
+        };
+        let res = execute_batch_cancellable(&job, None, None);
+        assert_eq!(res.successful_files, 1);
+
+        let out_bytes = std::fs::read(output_dir.join("lin.pdf")).expect("read output");
+        assert!(crate::linearize::is_linearized(&out_bytes));
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

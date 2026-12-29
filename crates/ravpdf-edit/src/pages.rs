@@ -204,8 +204,15 @@ pub fn reorder_pages(doc: &mut PdfDocument, new_order: &[usize]) -> Result<()> {
         ));
     }
 
+    let mut seen = std::collections::HashSet::with_capacity(new_order.len());
     let mut reordered_ids = Vec::with_capacity(new_order.len());
     for &idx in new_order {
+        if !seen.insert(idx) {
+            return Err(PdfError::InvalidStructure(format!(
+                "Duplicate page index {} in reorder specification",
+                idx
+            )));
+        }
         let id = current_page_ids.get(idx).ok_or_else(|| {
             PdfError::InvalidStructure(format!("Page index {} out of bounds", idx))
         })?;
@@ -231,33 +238,68 @@ pub fn reorder_pages(doc: &mut PdfDocument, new_order: &[usize]) -> Result<()> {
     Ok(())
 }
 
-/// Extracts specified page indices into a new standalone PdfDocument.
+/// Extracts specified page indices into a new standalone PdfDocument, preserving
+/// `/Resources`, `/Annots`, `/Contents`, `/Rotate`, and all page boundary boxes (FR-06.7, FR-07.4).
 pub fn extract_pages(src_doc: &PdfDocument, page_indices: &[usize]) -> Result<PdfDocument> {
     let mut new_doc = PdfDocument::new();
-    let src_page_ids = src_doc.page_ids();
-
-    for &idx in page_indices {
-        let _src_page_id = *src_page_ids
-            .get(idx)
-            .ok_or_else(|| PdfError::InvalidStructure(format!("Page index {} out of range", idx)))?;
-
-        let src_page = src_doc
-            .get_page(idx)
-            .ok_or_else(|| PdfError::InvalidStructure(format!("Cannot get page {}", idx)))?;
-
-        let content = src_doc.get_page_content(idx).unwrap_or_default();
-        let box_w = (src_page.media_box[2] - src_page.media_box[0]).abs();
-        let box_h = (src_page.media_box[3] - src_page.media_box[1]).abs();
-
-        new_doc.add_page_with_content(box_w, box_h, content);
-
-        if src_page.rotate != 0 {
-            let last_idx = new_doc.page_count() - 1;
-            rotate_page(&mut new_doc, last_idx, src_page.rotate)?;
-        }
-    }
-
+    insert_pages_from_document(&mut new_doc, 0, src_doc, page_indices)?;
     Ok(new_doc)
+}
+
+/// Recursively clones a PDF object and all indirectly referenced objects from `src_doc` into `target_doc`,
+/// remapping object IDs via `id_map` to avoid cross-document collisions and handle cycles.
+fn clone_object_graph(
+    src_doc: &PdfDocument,
+    target_doc: &mut PdfDocument,
+    obj: &Object,
+    id_map: &mut std::collections::HashMap<ObjectId, ObjectId>,
+    skip_page_parent_refs: bool,
+) -> Object {
+    match obj {
+        Object::Reference(src_id) => {
+            if let Some(&mapped) = id_map.get(src_id) {
+                return Object::Reference(mapped);
+            }
+            if let Some(src_target) = src_doc.objects.get(src_id) {
+                let new_id = target_doc.next_object_id();
+                // Insert placeholder first to break reference cycles
+                id_map.insert(*src_id, new_id);
+                target_doc.objects.insert(new_id, Object::Null);
+                let cloned = clone_object_graph(src_doc, target_doc, src_target, id_map, false);
+                target_doc.objects.insert(new_id, cloned);
+                Object::Reference(new_id)
+            } else {
+                Object::Null
+            }
+        }
+        Object::Array(arr) => Object::Array(
+            arr.iter()
+                .map(|item| clone_object_graph(src_doc, target_doc, item, id_map, false))
+                .collect(),
+        ),
+        Object::Dictionary(dict) => {
+            let mut new_dict = PdfDictionary::new();
+            for (k, v) in &dict.map {
+                if skip_page_parent_refs && (k.0 == "Parent" || k.0 == "P") {
+                    continue;
+                }
+                let cloned_v = clone_object_graph(src_doc, target_doc, v, id_map, false);
+                new_dict.map.insert(k.clone(), cloned_v);
+            }
+            Object::Dictionary(new_dict)
+        }
+        Object::Stream(stream) => {
+            let mut new_dict = PdfDictionary::new();
+            for (k, v) in &stream.dict.map {
+                let cloned_v = clone_object_graph(src_doc, target_doc, v, id_map, false);
+                new_dict.map.insert(k.clone(), cloned_v);
+            }
+            let mut new_stream = stream.clone();
+            new_stream.dict = new_dict;
+            Object::Stream(new_stream)
+        }
+        other => other.clone(),
+    }
 }
 
 /// Duplicates the page at `index` (0-based) and inserts the duplicate immediately after it (at `index + 1`).
@@ -314,6 +356,28 @@ pub fn duplicate_page(doc: &mut PdfDocument, index: usize) -> Result<ObjectId> {
         }
     }
 
+    // Clone /Annots objects so edits on the duplicate do not mutate the source page
+    if let Some(Object::Array(annots)) = new_page_dict.get("Annots").cloned() {
+        let mut cloned_annots = Vec::with_capacity(annots.len());
+        for item in annots {
+            if let Some(aid) = item.as_reference() {
+                if let Some(mut annot_obj) = doc.objects.get(&aid).cloned() {
+                    if let Some(ad) = annot_obj.as_dict_mut() {
+                        if ad.contains_key("P") {
+                            ad.insert("P", new_page_id);
+                        }
+                    }
+                    let new_aid = doc.next_object_id();
+                    doc.objects.insert(new_aid, annot_obj);
+                    cloned_annots.push(Object::Reference(new_aid));
+                }
+            } else {
+                cloned_annots.push(item);
+            }
+        }
+        new_page_dict.insert("Annots", Object::Array(cloned_annots));
+    }
+
     doc.objects.insert(new_page_id, Object::Dictionary(new_page_dict));
 
     insert_page_id_at(doc, index + 1, new_page_id)?;
@@ -357,7 +421,8 @@ fn insert_page_id_at(doc: &mut PdfDocument, index: usize, page_id: ObjectId) -> 
     Ok(())
 }
 
-/// Inserts pages from another PDF document into this document at `target_index` (FR-06.3).
+/// Inserts pages from another PDF document into this document at `target_index` (FR-06.3),
+/// recursively cloning and remapping indirect references inside `/Resources`, `/Contents`, and `/Annots`.
 pub fn insert_pages_from_document(
     target_doc: &mut PdfDocument,
     target_index: usize,
@@ -370,6 +435,7 @@ pub fn insert_pages_from_document(
 
     let mut inserted_ids = Vec::new();
     let src_page_ids = source_doc.page_ids();
+    let mut id_map = std::collections::HashMap::new();
 
     for (offset, &src_idx) in source_indices.iter().enumerate() {
         let src_page_id = *src_page_ids
@@ -386,53 +452,65 @@ pub fn insert_pages_from_document(
             .ok_or_else(|| PdfError::InvalidStructure("Expected source page dictionary".into()))?
             .clone();
 
-        let mut new_page_dict = src_dict;
-        new_page_dict.insert("Parent", pages_id);
+        let new_page_id = target_doc.next_object_id();
+        id_map.insert(src_page_id, new_page_id);
 
-        // Copy and remap content streams
-        let mut new_contents = Vec::new();
-        if let Some(contents_obj) = new_page_dict.get("Contents") {
-            match contents_obj {
-                Object::Reference(cid) => {
-                    if let Some(c_stream) = source_doc.objects.get(cid) {
-                        let new_cid = target_doc.next_object_id();
-                        target_doc.objects.insert(new_cid, c_stream.clone());
-                        new_contents.push(Object::Reference(new_cid));
+        let mut new_page_dict = PdfDictionary::new();
+        for (k, v) in &src_dict.map {
+            if k.0 == "Parent" {
+                continue;
+            }
+            if k.0 == "Annots" {
+                // Skip /P back-pointers inside copied annotations so we re-point them to new_page_id
+                let cloned_annots = match v {
+                    Object::Array(arr) => Object::Array(
+                        arr.iter()
+                            .map(|item| clone_object_graph(source_doc, target_doc, item, &mut id_map, true))
+                            .collect(),
+                    ),
+                    Object::Reference(rid) => {
+                        if let Some(Object::Array(arr)) = source_doc.objects.get(rid) {
+                            Object::Array(
+                                arr.iter()
+                                    .map(|item| clone_object_graph(source_doc, target_doc, item, &mut id_map, true))
+                                    .collect(),
+                            )
+                        } else {
+                            clone_object_graph(source_doc, target_doc, v, &mut id_map, true)
+                        }
                     }
-                }
-                Object::Array(arr) => {
+                    other => clone_object_graph(source_doc, target_doc, other, &mut id_map, true),
+                };
+                if let Object::Array(ref arr) = cloned_annots {
                     for item in arr {
-                        if let Some(cid) = item.as_reference() {
-                            if let Some(c_stream) = source_doc.objects.get(&cid) {
-                                let new_cid = target_doc.next_object_id();
-                                target_doc.objects.insert(new_cid, c_stream.clone());
-                                new_contents.push(Object::Reference(new_cid));
+                        if let Some(aid) = item.as_reference() {
+                            if let Some(ad) = target_doc.objects.get_mut(&aid).and_then(Object::as_dict_mut) {
+                                ad.insert("P", new_page_id);
                             }
                         }
                     }
                 }
-                _ => {}
+                new_page_dict.map.insert(k.clone(), cloned_annots);
+                continue;
+            }
+            let cloned_v = clone_object_graph(source_doc, target_doc, v, &mut id_map, false);
+            new_page_dict.map.insert(k.clone(), cloned_v);
+        }
+        new_page_dict.insert("Parent", pages_id);
+
+        // Preserve inherited MediaBox/CropBox/Rotate/Resources if defined on an ancestor /Pages node
+        if let Some(src_page_meta) = source_doc.get_page(src_idx) {
+            if !new_page_dict.contains_key("MediaBox") {
+                new_page_dict.insert(
+                    "MediaBox",
+                    src_page_meta.media_box.iter().map(|&x| Object::Real(x)).collect::<Vec<_>>(),
+                );
+            }
+            if !new_page_dict.contains_key("Rotate") && src_page_meta.rotate != 0 {
+                new_page_dict.insert("Rotate", src_page_meta.rotate);
             }
         }
 
-        if !new_contents.is_empty() {
-            if new_contents.len() == 1 {
-                new_page_dict.insert("Contents", new_contents[0].clone());
-            } else {
-                new_page_dict.insert("Contents", new_contents);
-            }
-        }
-
-        // Copy resources if indirect
-        if let Some(Object::Reference(rid)) = new_page_dict.get("Resources") {
-            if let Some(r_obj) = source_doc.objects.get(rid) {
-                let new_rid = target_doc.next_object_id();
-                target_doc.objects.insert(new_rid, r_obj.clone());
-                new_page_dict.insert("Resources", new_rid);
-            }
-        }
-
-        let new_page_id = target_doc.next_object_id();
         target_doc.objects.insert(new_page_id, Object::Dictionary(new_page_dict));
 
         insert_page_id_at(target_doc, target_index + offset, new_page_id)?;
@@ -521,6 +599,9 @@ mod tests {
         assert_eq!(doc.page_count(), 4);
         let replaced_page = doc.get_page(1).expect("get replaced page");
         assert_eq!(replaced_page.media_box, [0.0, 0.0, 300.0, 300.0]);
+
+        // Reorder must reject duplicate indices
+        assert!(reorder_pages(&mut doc, &[0, 0, 1, 2]).is_err());
     }
 }
 

@@ -36,10 +36,34 @@ impl PdfWriter {
         root_id: ObjectId,
         info_id: Option<ObjectId>,
     ) -> Result<Vec<u8>> {
+        Self::write_document_with_trailer(objects, root_id, info_id, None)
+    }
+
+    /// Serializes a complete PDF document, preserving `/Encrypt` and `/ID` from `trailer` if present.
+    pub fn write_document_with_trailer(
+        objects: &BTreeMap<ObjectId, Object>,
+        root_id: ObjectId,
+        info_id: Option<ObjectId>,
+        trailer: Option<&PdfDictionary>,
+    ) -> Result<Vec<u8>> {
+        Self::write_document_with_version_and_trailer(objects, root_id, info_id, (1, 7), trailer)
+    }
+
+    /// Serializes a complete PDF document with the specified `(major, minor)` version header
+    /// (clamped to valid PDF 1.0–2.0), preserving `/Encrypt` and `/ID` from `trailer` if present.
+    pub fn write_document_with_version_and_trailer(
+        objects: &BTreeMap<ObjectId, Object>,
+        root_id: ObjectId,
+        info_id: Option<ObjectId>,
+        version: (u8, u8),
+        trailer: Option<&PdfDictionary>,
+    ) -> Result<Vec<u8>> {
         let mut writer = PdfWriter::new();
 
-        // 1. Header (ISO 32000-1 Section 7.5.2)
-        writer.buffer.extend_from_slice(b"%PDF-1.7\n");
+        // 1. Header (ISO 32000-1 Section 7.5.2 / ISO 32000-2 Section 7.5.2)
+        let (major, minor) = Self::clamp_pdf_version(version);
+        let header = format!("%PDF-{}.{}\n", major, minor);
+        writer.buffer.extend_from_slice(header.as_bytes());
         // 4 binary characters > 127 to ensure binary file handling
         writer.buffer.extend_from_slice(b"%\xE2\xE3\xCF\xD3\n");
 
@@ -61,7 +85,9 @@ impl PdfWriter {
         // 3. Cross-Reference Table (ISO 32000-1 Section 7.5.4)
         let xref_start_offset = writer.buffer.len();
         let max_id = xref_offsets.keys().copied().max().unwrap_or(0);
-        let total_size = max_id + 1;
+        let total_size = max_id.checked_add(1).ok_or_else(|| {
+            crate::error::PdfError::InvalidStructure("Object ID overflow in xref table".into())
+        })?;
 
         writer.buffer.extend_from_slice(b"xref\n");
         let section_header = format!("0 {}\n", total_size);
@@ -90,16 +116,22 @@ impl PdfWriter {
         if let Some(info) = info_id {
             trailer_dict.insert("Info", info);
         }
-
-        // Generate consistent /ID array
-        let doc_id = PdfString::from_hex(vec![0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0]);
-        trailer_dict.insert(
-            "ID",
-            vec![
-                Object::String(doc_id.clone()),
-                Object::String(doc_id),
-            ],
-        );
+        if let Some(orig_trailer) = trailer {
+            if let Some(enc) = orig_trailer.get("Encrypt") {
+                trailer_dict.insert("Encrypt", enc.clone());
+            }
+            if let Some(id_val) = orig_trailer.get("ID") {
+                trailer_dict.insert("ID", id_val.clone());
+            }
+        }
+        if !trailer_dict.contains_key("ID") {
+            let doc_id =
+                Self::generate_document_id((writer.buffer.len() as u64) ^ (max_id as u64));
+            trailer_dict.insert(
+                "ID",
+                vec![Object::String(doc_id.clone()), Object::String(doc_id)],
+            );
+        }
 
         writer.buffer.extend_from_slice(b"trailer\n");
         Self::write_dictionary(&mut writer.buffer, &trailer_dict)?;
@@ -109,6 +141,44 @@ impl PdfWriter {
         writer.buffer.extend_from_slice(footer.as_bytes());
 
         Ok(writer.into_bytes())
+    }
+
+    fn clamp_pdf_version(version: (u8, u8)) -> (u8, u8) {
+        match version {
+            (0, _) => (1, 0),
+            (1, minor) => (1, minor.min(7)),
+            (2, _) => (2, 0),
+            _ => (2, 0),
+        }
+    }
+
+    fn generate_document_id(salt: u64) -> PdfString {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id() as u64;
+
+        let mix = |mut x: u64| -> u64 {
+            x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^ (x >> 31)
+        };
+
+        let part_a = mix((now.as_nanos() as u64) ^ salt ^ pid.rotate_left(17));
+        let part_b = mix(
+            now.as_secs().rotate_left(23)
+                ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ salt.rotate_left(31),
+        );
+
+        let mut id = [0u8; 16];
+        id[..8].copy_from_slice(&part_a.to_le_bytes());
+        id[8..].copy_from_slice(&part_b.to_le_bytes());
+        PdfString::from_hex(id.to_vec())
     }
 
     /// Appends an incremental update to `original_bytes` conforming to ISO 32000-1 Section 7.5.6.
@@ -169,14 +239,16 @@ impl PdfWriter {
             while i < keys.len() {
                 let start_num = keys[i];
                 let mut run_len = 1;
-                while i + run_len < keys.len() && keys[i + run_len] == start_num + run_len as u32 {
+                while i + run_len < keys.len()
+                    && start_num.checked_add(run_len as u32) == Some(keys[i + run_len])
+                {
                     run_len += 1;
                 }
 
                 let sub_header = format!("{} {}\n", start_num, run_len);
                 buffer.extend_from_slice(sub_header.as_bytes());
 
-                for num in start_num..(start_num + run_len as u32) {
+                for &num in &keys[i..i + run_len] {
                     let &(offset, gen) = &xref_offsets[&num];
                     let entry = format!("{:010} {:05} n \n", offset, gen);
                     buffer.extend_from_slice(entry.as_bytes());
@@ -189,8 +261,13 @@ impl PdfWriter {
         // Synthesize incremental trailer
         let prev_size = prev_trailer.get_i64("Size").unwrap_or(0);
         let max_mod_id = xref_offsets.keys().copied().max().unwrap_or(0);
+        let min_new_size = max_mod_id.checked_add(1).map(i64::from).ok_or_else(|| {
+            crate::error::PdfError::InvalidStructure(
+                "Object ID overflow in incremental xref table".into(),
+            )
+        })?;
         let explicit_size = trailer.get_i64("Size").unwrap_or(0);
-        let new_size = prev_size.max(explicit_size).max((max_mod_id + 1) as i64);
+        let new_size = prev_size.max(explicit_size).max(min_new_size);
 
         let mut trailer_dict = PdfDictionary::new();
         trailer_dict.insert("Size", new_size);
@@ -226,23 +303,19 @@ impl PdfWriter {
             trailer_dict.insert("Encrypt", encrypt_obj.clone());
         }
 
-        // Retain permanent ID[0], generate new random ID[1]
-        let mut id1 = [0u8; 16];
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        let seed_a = (now.as_nanos() ^ (buffer.len() as u128)) as u64;
-        let seed_b = (now.as_secs() << 32) | (max_mod_id as u64);
-        id1[..8].copy_from_slice(&seed_a.to_le_bytes());
-        id1[8..].copy_from_slice(&seed_b.to_le_bytes());
-        let new_instance_id = PdfString::from_hex(id1.to_vec());
+        // Retain permanent ID[0], generate new non-constant ID[1]
+        let new_instance_id =
+            Self::generate_document_id((buffer.len() as u64) ^ (max_mod_id as u64));
 
-        let permanent_id = if let Some(id_arr) = trailer.get_array("ID").or_else(|| prev_trailer.get_array("ID")) {
-            id_arr.first().cloned().unwrap_or_else(|| {
-                Object::String(PdfString::from_hex(vec![0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0]))
-            })
+        let permanent_id = if let Some(id_arr) =
+            trailer.get_array("ID").or_else(|| prev_trailer.get_array("ID"))
+        {
+            id_arr
+                .first()
+                .cloned()
+                .unwrap_or_else(|| Object::String(new_instance_id.clone()))
         } else {
-            Object::String(PdfString::from_hex(vec![0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0]))
+            Object::String(new_instance_id.clone())
         };
 
         trailer_dict.insert(
@@ -466,5 +539,54 @@ mod tests {
         let (_, obj) = inc_parser.parse_indirect_object_at(offset).expect("parse pages");
         let pages_dict = obj.as_dict().expect("pages dict");
         assert_eq!(pages_dict.get_i64("Count"), Some(1));
+    }
+
+    #[test]
+    fn test_write_document_with_version_and_unique_id() {
+        let mut objects = BTreeMap::new();
+        let root_id = ObjectId::new(1, 0);
+        let mut catalog = PdfDictionary::new();
+        catalog.insert("Type", PdfName::new("Catalog"));
+        objects.insert(root_id, Object::Dictionary(catalog));
+
+        let pdf_20 = PdfWriter::write_document_with_version_and_trailer(
+            &objects,
+            root_id,
+            None,
+            (2, 0),
+            None,
+        )
+        .expect("write PDF 2.0");
+        assert!(pdf_20.starts_with(b"%PDF-2.0\n"));
+
+        let pdf_clamped = PdfWriter::write_document_with_version_and_trailer(
+            &objects,
+            root_id,
+            None,
+            (9, 9),
+            None,
+        )
+        .expect("write clamped PDF");
+        assert!(pdf_clamped.starts_with(b"%PDF-2.0\n"));
+
+        let pdf_low = PdfWriter::write_document_with_version_and_trailer(
+            &objects,
+            root_id,
+            None,
+            (0, 5),
+            None,
+        )
+        .expect("write low clamped PDF");
+        assert!(pdf_low.starts_with(b"%PDF-1.0\n"));
+
+        let p1 = crate::parser::Parser::new(&pdf_20);
+        let (_, t1) = p1
+            .parse_xref_and_trailer(p1.find_startxref().unwrap())
+            .unwrap();
+        let p2 = crate::parser::Parser::new(&pdf_clamped);
+        let (_, t2) = p2
+            .parse_xref_and_trailer(p2.find_startxref().unwrap())
+            .unwrap();
+        assert_ne!(t1.get("ID"), t2.get("ID"));
     }
 }

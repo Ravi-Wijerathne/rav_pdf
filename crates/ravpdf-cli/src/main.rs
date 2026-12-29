@@ -70,6 +70,14 @@ struct Cli {
     #[arg(short, long, global = true, help = "Verbose diagnostic logging")]
     verbose: bool,
 
+    #[arg(
+        short,
+        long,
+        global = true,
+        help = "Suppress non-error informational output (FR-37.6)"
+    )]
+    quiet: bool,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -166,7 +174,11 @@ enum Commands {
         #[arg(long, default_value = "", help = "Bates suffix")]
         suffix: String,
 
-        #[arg(short, long, help = "Output PDF file (for single input)")]
+        #[arg(
+            short,
+            long,
+            help = "Output PDF file (for single input) or directory (for multiple inputs)"
+        )]
         output: Option<PathBuf>,
     },
 
@@ -227,6 +239,12 @@ enum Commands {
             help = "Encryption algorithm: aes128, aes256 (FR-14.4, FR-14.5)"
         )]
         algorithm: String,
+
+        #[arg(
+            long,
+            help = "Comma-separated permissions: print,modify,copy,annotate,forms,accessibility,assemble,print-high,all,none (defaults to all)"
+        )]
+        permissions: Option<String>,
     },
 
     #[command(about = "Decrypt a password-protected PDF")]
@@ -474,6 +492,7 @@ enum Commands {
 
         #[arg(
             long,
+            alias = "language",
             default_value = "eng",
             help = "Recognition language code (e.g. eng, spa, fra, deu) (FR-16.3)"
         )]
@@ -823,10 +842,10 @@ enum Commands {
     },
 
     #[command(
-        about = "Convert an external document or image (TXT, MD, HTML, PNG, JPG, BMP) to PDF (FR-02.2, FR-03.1, FR-37.2)"
+        about = "Convert an external document or image (TXT, MD, RTF, DOCX, XLSX, PPTX, PNG, JPG, BMP) to PDF (FR-02.2, FR-03.1, FR-37.2)"
     )]
     Convert {
-        #[arg(help = "Input file to convert (.txt, .md, .html, .png, .jpg, etc.)")]
+        #[arg(help = "Input file to convert (.txt, .md, .rtf, .docx, .xlsx, .pptx, .png, .jpg, etc.)")]
         input: PathBuf,
 
         #[arg(short, long, required = true, help = "Output PDF file path")]
@@ -1715,7 +1734,7 @@ fn main() -> Result<()> {
                     "metadata": info,
                 });
                 println!("{}", serde_json::to_string_pretty(&json).unwrap());
-            } else {
+            } else if !cli.quiet {
                 println!("=== RavPDF Document Info ===");
                 println!("File: {}", input.display());
                 println!("Version: PDF {}.{}", doc.version.0, doc.version.1);
@@ -1749,7 +1768,7 @@ fn main() -> Result<()> {
                         "output": output.to_string_lossy(),
                     })
                 );
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Successfully merged {} documents into {}",
                     inputs.len(),
@@ -1792,24 +1811,46 @@ fn main() -> Result<()> {
                 (docs, names)
             } else {
                 let mut ranges = Vec::new();
-                for part in pages.split(',') {
-                    let bounds: Vec<&str> = part.split('-').collect();
-                    if bounds.len() == 2 {
-                        if let (Ok(s), Ok(e)) = (
-                            bounds[0].trim().parse::<usize>(),
-                            bounds[1].trim().parse::<usize>(),
-                        ) {
-                            if s >= 1 && e >= s {
-                                ranges.push((s - 1, e - 1));
-                            }
-                        }
-                    } else if bounds.len() == 1 {
-                        if let Ok(s) = bounds[0].trim().parse::<usize>() {
-                            if s >= 1 {
-                                ranges.push((s - 1, s - 1));
-                            }
-                        }
+                for raw_part in pages.split(',') {
+                    let part = raw_part.trim();
+                    if part.is_empty() {
+                        return Err(anyhow!(
+                            "Malformed --pages entry: empty segment in '{}'",
+                            pages
+                        ));
                     }
+                    if let Some((start_s, end_s)) = part.split_once('-') {
+                        let s = start_s.trim().parse::<usize>().map_err(|_| {
+                            anyhow!("Malformed --pages range '{}': invalid start page", part)
+                        })?;
+                        let e = end_s.trim().parse::<usize>().map_err(|_| {
+                            anyhow!("Malformed --pages range '{}': invalid end page", part)
+                        })?;
+                        if s == 0 || e < s {
+                            return Err(anyhow!(
+                                "Invalid --pages range '{}': expected 1-based start<=end",
+                                part
+                            ));
+                        }
+                        ranges.push((s - 1, e - 1));
+                    } else {
+                        let s = part.parse::<usize>().map_err(|_| {
+                            anyhow!(
+                                "Malformed --pages entry '{}': expected page number or start-end range",
+                                part
+                            )
+                        })?;
+                        if s == 0 {
+                            return Err(anyhow!(
+                                "Invalid --pages entry '{}': page numbers are 1-based",
+                                part
+                            ));
+                        }
+                        ranges.push((s - 1, s - 1));
+                    }
+                }
+                if ranges.is_empty() {
+                    return Err(anyhow!("No page ranges provided in --pages '{}'", pages));
                 }
                 let docs = split_document(&doc, &ranges)?;
                 let names = (1..=docs.len()).map(|i| format!("part_{}.pdf", i)).collect();
@@ -1830,7 +1871,7 @@ fn main() -> Result<()> {
                         "output": output.to_string_lossy(),
                     })
                 );
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Successfully split document into {} parts in {}",
                     split_docs.len(),
@@ -1864,11 +1905,13 @@ fn main() -> Result<()> {
             }
 
             doc.save_to_file(&output)?;
-            println!(
-                "Rotated pages by {}° and saved to {}",
-                angle,
-                output.display()
-            );
+            if !cli.quiet {
+                println!(
+                    "Rotated pages by {}° and saved to {}",
+                    angle,
+                    output.display()
+                );
+            }
         }
 
         Commands::Watermark {
@@ -1881,7 +1924,9 @@ fn main() -> Result<()> {
             let mut doc = PdfDocument::load_from_file(&input)?;
             apply_text_watermark(&mut doc, &text, opacity, angle, 54.0)?;
             doc.save_to_file(&output)?;
-            println!("Watermark applied and saved to {}", output.display());
+            if !cli.quiet {
+                println!("Watermark applied and saved to {}", output.display());
+            }
         }
 
         Commands::Bates {
@@ -1892,18 +1937,91 @@ fn main() -> Result<()> {
             suffix,
             output,
         } => {
-            let out_path = output.unwrap_or_else(|| PathBuf::from("bates_output.pdf"));
-            let mut doc = PdfDocument::load_from_file(&inputs[0])?;
-            apply_bates_numbering(&mut doc, &prefix, start, digits, &suffix)?;
-            doc.save_to_file(&out_path)?;
-            println!("Bates numbering applied to {}", out_path.display());
+            if inputs.len() == 1 {
+                let out_path = output.unwrap_or_else(|| PathBuf::from("bates_output.pdf"));
+                let mut doc = PdfDocument::load_from_file(&inputs[0])?;
+                let page_count = doc.page_count() as u32;
+                apply_bates_numbering(&mut doc, &prefix, start, digits, &suffix)?;
+                doc.save_to_file(&out_path)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "success",
+                            "files": [{
+                                "input": inputs[0].to_string_lossy(),
+                                "output": out_path.to_string_lossy(),
+                                "start": start,
+                                "pages": page_count,
+                            }],
+                            "next_number": start.saturating_add(page_count),
+                        })
+                    );
+                } else if !cli.quiet {
+                    println!("Bates numbering applied to {}", out_path.display());
+                }
+            } else {
+                let out_dir = output.unwrap_or_else(|| PathBuf::from("bates_output"));
+                fs::create_dir_all(&out_dir)?;
+                let mut next_num = start;
+                let mut used_names = std::collections::HashSet::new();
+                let mut file_reports = Vec::new();
+                for (idx, input_path) in inputs.iter().enumerate() {
+                    let mut doc = PdfDocument::load_from_file(input_path)?;
+                    let page_count = doc.page_count() as u32;
+                    let file_start = next_num;
+                    apply_bates_numbering(&mut doc, &prefix, file_start, digits, &suffix)?;
+                    let base_name = input_path
+                        .file_name()
+                        .ok_or_else(|| anyhow!("Input path '{}' has no file name", input_path.display()))?
+                        .to_string_lossy()
+                        .to_string();
+                    let out_name = if used_names.insert(base_name.clone()) {
+                        base_name
+                    } else {
+                        let dedup = format!("{}_{}", idx + 1, base_name);
+                        used_names.insert(dedup.clone());
+                        dedup
+                    };
+                    let out_file = out_dir.join(out_name);
+                    doc.save_to_file(&out_file)?;
+                    next_num = next_num.saturating_add(page_count);
+                    file_reports.push(serde_json::json!({
+                        "input": input_path.to_string_lossy(),
+                        "output": out_file.to_string_lossy(),
+                        "start": file_start,
+                        "pages": page_count,
+                    }));
+                }
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "success",
+                            "files": file_reports,
+                            "output_dir": out_dir.to_string_lossy(),
+                            "next_number": next_num,
+                        })
+                    );
+                } else if !cli.quiet {
+                    println!(
+                        "Bates numbering applied across {} files in {} (numbers {}-{})",
+                        inputs.len(),
+                        out_dir.display(),
+                        start,
+                        next_num.saturating_sub(1)
+                    );
+                }
+            }
         }
 
         Commands::Flatten { input, output } => {
             let mut doc = PdfDocument::load_from_file(&input)?;
             flatten_form(&mut doc)?;
             doc.save_to_file(&output)?;
-            println!("Form fields flattened in {}", output.display());
+            if !cli.quiet {
+                println!("Form fields flattened in {}", output.display());
+            }
         }
 
         Commands::ExtractText { input, output } => {
@@ -1926,11 +2044,13 @@ fn main() -> Result<()> {
             let mut doc = PdfDocument::load_from_file(&input)?;
             let count = redact_pattern(&mut doc, &pattern, &replacement)?;
             doc.save_to_file(&output)?;
-            println!(
-                "Redacted {} matching instances; saved to {}",
-                count,
-                output.display()
-            );
+            if !cli.quiet {
+                println!(
+                    "Redacted {} matching instances; saved to {}",
+                    count,
+                    output.display()
+                );
+            }
         }
 
         Commands::Encrypt {
@@ -1939,6 +2059,7 @@ fn main() -> Result<()> {
             password,
             owner_password,
             algorithm,
+            permissions,
         } => {
             let mut doc = PdfDocument::load_from_file(&input)?;
             let owner = if owner_password.is_empty() {
@@ -1950,19 +2071,19 @@ fn main() -> Result<()> {
                 "aes128" | "128" => EncryptionAlgorithm::Aes128,
                 _ => EncryptionAlgorithm::Aes256,
             };
-            encrypt_document_with_algorithm(
-                &mut doc,
-                &password,
-                owner,
-                Permissions::all_permitted(),
-                algo,
-            )?;
+            let perms = match permissions.as_deref() {
+                Some(spec) => parse_permissions(spec)?,
+                None => Permissions::all_permitted(),
+            };
+            encrypt_document_with_algorithm(&mut doc, &password, owner, perms, algo)?;
             doc.save_to_file(&output)?;
-            println!(
-                "Document encrypted with {}: {}",
-                algo.display_name(),
-                output.display()
-            );
+            if !cli.quiet {
+                println!(
+                    "Document encrypted with {}: {}",
+                    algo.display_name(),
+                    output.display()
+                );
+            }
         }
 
         Commands::Decrypt {
@@ -1973,7 +2094,9 @@ fn main() -> Result<()> {
             let mut doc = PdfDocument::load_from_file(&input)?;
             decrypt_document(&mut doc, &password)?;
             doc.save_to_file(&output)?;
-            println!("Document decrypted: {}", output.display());
+            if !cli.quiet {
+                println!("Document decrypted: {}", output.display());
+            }
         }
 
         Commands::Render {
@@ -1998,7 +2121,9 @@ fn main() -> Result<()> {
             let pixmap = render_page(&doc, page - 1, &options)?;
             let png_bytes = pixmap_to_png(&pixmap)?;
             fs::write(&output, png_bytes)?;
-            println!("Rendered page {} to {}", page, output.display());
+            if !cli.quiet {
+                println!("Rendered page {} to {}", page, output.display());
+            }
         }
 
         Commands::Export {
@@ -2014,43 +2139,59 @@ fn main() -> Result<()> {
                 "docx" | "word" => {
                     let bytes = ravpdf_tools::export_pdf_to_docx(&doc)?;
                     fs::write(&output, bytes)?;
-                    println!("Exported Word document (.docx) to {}", output.display());
+                    if !cli.quiet {
+                        println!("Exported Word document (.docx) to {}", output.display());
+                    }
                 }
                 "xlsx" | "excel" => {
                     let bytes = ravpdf_tools::export_pdf_to_xlsx(&doc)?;
                     fs::write(&output, bytes)?;
-                    println!("Exported Excel spreadsheet (.xlsx) to {}", output.display());
+                    if !cli.quiet {
+                        println!("Exported Excel spreadsheet (.xlsx) to {}", output.display());
+                    }
                 }
                 "pptx" | "powerpoint" => {
                     let bytes = ravpdf_tools::export_pdf_to_pptx(&doc)?;
                     fs::write(&output, bytes)?;
-                    println!("Exported PowerPoint presentation (.pptx) to {}", output.display());
+                    if !cli.quiet {
+                        println!("Exported PowerPoint presentation (.pptx) to {}", output.display());
+                    }
                 }
                 "ps" | "postscript" => {
                     let config = ravpdf_tools::PrintJobConfig::default();
                     let ps = ravpdf_tools::generate_postscript(&doc, &config)?;
                     fs::write(&output, ps)?;
-                    println!("Exported PostScript (.ps) to {}", output.display());
+                    if !cli.quiet {
+                        println!("Exported PostScript (.ps) to {}", output.display());
+                    }
                 }
                 "html" => {
                     let html = export_to_html(&doc, None)?;
                     fs::write(&output, html)?;
-                    println!("Exported HTML to {}", output.display());
+                    if !cli.quiet {
+                        println!("Exported HTML to {}", output.display());
+                    }
                 }
                 "txt" | "text" => {
                     let txt = export_to_plain_text(&doc, None)?;
                     fs::write(&output, txt)?;
-                    println!("Exported text to {}", output.display());
+                    if !cli.quiet {
+                        println!("Exported text to {}", output.display());
+                    }
                 }
                 "rtf" => {
                     let rtf = export_to_rtf(&doc, None)?;
                     fs::write(&output, rtf)?;
-                    println!("Exported RTF to {}", output.display());
+                    if !cli.quiet {
+                        println!("Exported RTF to {}", output.display());
+                    }
                 }
                 "csv" => {
                     let csv = export_to_csv_table(&doc, None)?;
                     fs::write(&output, csv)?;
-                    println!("Exported CSV table to {}", output.display());
+                    if !cli.quiet {
+                        println!("Exported CSV table to {}", output.display());
+                    }
                 }
                 "png" => {
                     if page == 0 || page > doc.page_count() {
@@ -2059,12 +2200,14 @@ fn main() -> Result<()> {
                     }
                     let bytes = export_page_to_image(&doc, page - 1, dpi, ExportImageFormat::Png)?;
                     fs::write(&output, bytes)?;
-                    println!(
-                        "Exported page {} as PNG ({:.0} DPI) to {}",
-                        page,
-                        dpi,
-                        output.display()
-                    );
+                    if !cli.quiet {
+                        println!(
+                            "Exported page {} as PNG ({:.0} DPI) to {}",
+                            page,
+                            dpi,
+                            output.display()
+                        );
+                    }
                 }
                 "jpg" | "jpeg" => {
                     if page == 0 || page > doc.page_count() {
@@ -2073,12 +2216,14 @@ fn main() -> Result<()> {
                     }
                     let bytes = export_page_to_image(&doc, page - 1, dpi, ExportImageFormat::Jpeg)?;
                     fs::write(&output, bytes)?;
-                    println!(
-                        "Exported page {} as JPEG ({:.0} DPI) to {}",
-                        page,
-                        dpi,
-                        output.display()
-                    );
+                    if !cli.quiet {
+                        println!(
+                            "Exported page {} as JPEG ({:.0} DPI) to {}",
+                            page,
+                            dpi,
+                            output.display()
+                        );
+                    }
                 }
                 other => {
                     eprintln!(
@@ -2097,13 +2242,16 @@ fn main() -> Result<()> {
         } => {
             let mut doc = PdfDocument::load_from_file(&input)?;
             let report = if auto_fix {
+                let out_path = output.as_ref().ok_or_else(|| {
+                    anyhow!("--output path is required when --auto-fix is specified")
+                })?;
                 let default_title = input
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("Accessible Document");
                 let remediated = remediate_all_automatic(&mut doc, default_title, "en-US")?;
-                if let Some(ref out_path) = output {
-                    doc.save_to_file(out_path)?;
+                doc.save_to_file(out_path)?;
+                if !cli.json && !cli.quiet {
                     println!("Saved remediated PDF to {}", out_path.display());
                 }
                 remediated
@@ -2113,7 +2261,7 @@ fn main() -> Result<()> {
 
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
-            } else {
+            } else if !cli.quiet {
                 println!("=== PDF/UA & WCAG 2.1 Accessibility Audit ===");
                 println!("Document: {}", input.display());
                 println!(
@@ -2147,14 +2295,25 @@ fn main() -> Result<()> {
             if let Some(ref out_path) = output {
                 let csv = export_comments_to_csv(&comments);
                 fs::write(out_path, csv)?;
-                println!(
-                    "Exported {} comments to CSV: {}",
-                    comments.len(),
-                    out_path.display()
-                );
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "success",
+                            "comments": comments.len(),
+                            "output": out_path.to_string_lossy(),
+                        })
+                    );
+                } else if !cli.quiet {
+                    println!(
+                        "Exported {} comments to CSV: {}",
+                        comments.len(),
+                        out_path.display()
+                    );
+                }
             } else if cli.json {
                 println!("{}", serde_json::to_string_pretty(&comments).unwrap());
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "=== Document Review Comments (Total: {}) ===",
                     comments.len()
@@ -2196,12 +2355,14 @@ fn main() -> Result<()> {
             if let Some(ref out_path) = output {
                 add_measurement_line_annotation(&mut doc, page_idx, &dist_res, (0.0, 0.45, 0.85))?;
                 doc.save_to_file(out_path)?;
-                println!("Saved measured and annotated PDF to {}", out_path.display());
+                if !cli.json && !cli.quiet {
+                    println!("Saved measured and annotated PDF to {}", out_path.display());
+                }
             }
 
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&dist_res).unwrap());
-            } else {
+            } else if !cli.quiet {
                 println!("=== RavPDF Dimension Measurement ===");
                 println!("Document: {}", input.display());
                 println!("Page: {}", page);
@@ -2236,11 +2397,13 @@ fn main() -> Result<()> {
 
                 let doc = create_portfolio(&items, port_layout, &title, None)?;
                 doc.save_to_file(&output)?;
-                println!(
-                    "Created PDF Portfolio with {} files: {}",
-                    items.len(),
-                    output.display()
-                );
+                if !cli.quiet {
+                    println!(
+                        "Created PDF Portfolio with {} files: {}",
+                        items.len(),
+                        output.display()
+                    );
+                }
             }
 
             PortfolioCommands::List { input } => {
@@ -2249,7 +2412,7 @@ fn main() -> Result<()> {
 
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&portfolio).unwrap());
-                } else {
+                } else if !cli.quiet {
                     println!("=== PDF Portfolio: \"{}\" ===", portfolio.title);
                     if let Some(ref desc) = portfolio.description {
                         println!("Description: {}", desc);
@@ -2282,7 +2445,9 @@ fn main() -> Result<()> {
                     if let Some(data) = extract_portfolio_item(&doc, target_name)? {
                         let target_path = output.join(target_name);
                         fs::write(&target_path, data)?;
-                        println!("Extracted {} to {}", target_name, target_path.display());
+                        if !cli.quiet {
+                            println!("Extracted {} to {}", target_name, target_path.display());
+                        }
                     } else {
                         eprintln!("Error: File '{}' not found in portfolio", target_name);
                         std::process::exit(1);
@@ -2295,11 +2460,13 @@ fn main() -> Result<()> {
                         fs::write(&target_path, &item.data)?;
                         extracted_count += 1;
                     }
-                    println!(
-                        "Extracted all {} files to {}",
-                        extracted_count,
-                        output.display()
-                    );
+                    if !cli.quiet {
+                        println!(
+                            "Extracted all {} files to {}",
+                            extracted_count,
+                            output.display()
+                        );
+                    }
                 }
             }
         },
@@ -2315,18 +2482,22 @@ fn main() -> Result<()> {
             if linearize {
                 let lin_bytes = linearize_document(&doc)?;
                 fs::write(&output, lin_bytes)?;
-                println!(
-                    "Optimized and linearized PDF written to {}",
-                    output.display()
-                );
+                if !cli.json && !cli.quiet {
+                    println!(
+                        "Optimized and linearized PDF written to {}",
+                        output.display()
+                    );
+                }
             } else {
                 doc.save_to_file(&output)?;
-                println!("Optimized PDF written to {}", output.display());
+                if !cli.json && !cli.quiet {
+                    println!("Optimized PDF written to {}", output.display());
+                }
             }
 
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&stats).unwrap());
-            } else {
+            } else if !cli.quiet {
                 println!("=== Optimization Summary ===");
                 println!("Original Size: {} bytes", stats.original_bytes);
                 println!("Optimized Size: {} bytes", stats.optimized_bytes);
@@ -2352,35 +2523,61 @@ fn main() -> Result<()> {
 
             // Run document-level scripts if any
             let doc_scripts = get_document_javascript(&doc)?;
+            let scripts_count = doc_scripts.len();
             for (name, s) in doc_scripts {
                 execute_script(&mut ctx, &s)?;
-                if !cli.json {
+                if !cli.json && !cli.quiet {
                     println!("Executed document script '{}'", name);
                 }
             }
 
-            if let Some(code) = eval {
+            let eval_result = if let Some(code) = eval {
                 let res = execute_script(&mut ctx, &code)?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&res)?);
-                } else {
+                } else if !cli.quiet {
                     println!("Result: {:?}", res);
+                }
+                Some(res)
+            } else {
+                None
+            };
+
+            let calc_count = if calculate_all {
+                let count = execute_all_field_calculations(&mut ctx)?;
+                if !cli.json && !cli.quiet {
+                    println!("Calculated {} form field(s)", count);
+                }
+                Some(count)
+            } else {
+                None
+            };
+
+            if !cli.json && !cli.quiet {
+                for msg in &ctx.console_log {
+                    println!("[JS Console] {}", msg);
                 }
             }
 
-            if calculate_all {
-                let count = execute_all_field_calculations(&mut ctx)?;
-                println!("Calculated {} form field(s)", count);
-            }
-
-            for msg in &ctx.console_log {
-                println!("[JS Console] {}", msg);
-            }
-
-            if let Some(out_path) = output {
+            if let Some(ref out_path) = output {
                 ctx.sync_to_document(&mut doc)?;
-                doc.save_to_file(&out_path)?;
-                println!("Updated PDF saved to {}", out_path.display());
+                doc.save_to_file(out_path)?;
+                if !cli.json && !cli.quiet {
+                    println!("Updated PDF saved to {}", out_path.display());
+                }
+            }
+
+            if cli.json && eval_result.is_none() {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "success",
+                        "scripts_executed": scripts_count,
+                        "calculations_run": calc_count,
+                        "console_log": ctx.console_log,
+                        "output": output.as_ref().map(|p| p.to_string_lossy().to_string()),
+                    })
+                );
             }
         }
 
@@ -2406,11 +2603,13 @@ fn main() -> Result<()> {
 
             let doc = batch_scan_to_pdf(&images, &config)?;
             doc.save_to_file(&output)?;
-            println!(
-                "Processed {} scanned page(s) -> {}",
-                inputs.len(),
-                output.display()
-            );
+            if !cli.quiet {
+                println!(
+                    "Processed {} scanned page(s) -> {}",
+                    inputs.len(),
+                    output.display()
+                );
+            }
         }
 
         Commands::Print {
@@ -2451,7 +2650,9 @@ fn main() -> Result<()> {
 
             let ps = generate_postscript(&doc, &config)?;
             fs::write(&output, ps)?;
-            println!("PostScript print job written to {}", output.display());
+            if !cli.quiet {
+                println!("PostScript print job written to {}", output.display());
+            }
         }
 
         Commands::Plugins {} => {
@@ -2466,7 +2667,7 @@ fn main() -> Result<()> {
             let plugins = registry.list_plugins();
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&plugins)?);
-            } else {
+            } else if !cli.quiet {
                 println!("=== Registered RavPDF Extensions ===");
                 for p in plugins {
                     println!("ID: {}", p.manifest.id);
@@ -2503,7 +2704,7 @@ fn main() -> Result<()> {
                             "output": output.to_string_lossy(),
                         })
                     );
-                } else {
+                } else if !cli.quiet {
                     println!("Exported form data ({:?}) to {}", fmt, output.display());
                 }
             }
@@ -2536,7 +2737,7 @@ fn main() -> Result<()> {
                             "output": output.to_string_lossy(),
                         })
                     );
-                } else {
+                } else if !cli.quiet {
                     println!(
                         "Imported {} form field(s) ({:?}) -> {}",
                         updated,
@@ -2582,7 +2783,7 @@ fn main() -> Result<()> {
                             "output": output.to_string_lossy(),
                         })
                     );
-                } else {
+                } else if !cli.quiet {
                     println!(
                         "Auto-detected and applied {} form field(s) -> {}",
                         detected_count,
@@ -2625,7 +2826,7 @@ fn main() -> Result<()> {
                             "output": output.to_string_lossy(),
                         })
                     );
-                } else {
+                } else if !cli.quiet {
                     println!(
                         "Applied {:?} tab order and saved to {}",
                         tab_order,
@@ -2716,7 +2917,7 @@ fn main() -> Result<()> {
                             "output": output.to_string_lossy(),
                         })
                     );
-                } else {
+                } else if !cli.quiet {
                     println!(
                         "Embedded rich media annotation ({:?}) on page {} -> {}",
                         annot_id,
@@ -2767,7 +2968,7 @@ fn main() -> Result<()> {
                         })
                         .collect();
                     println!("{}", serde_json::to_string_pretty(&json)?);
-                } else {
+                } else if !cli.quiet {
                     println!(
                         "=== Rich Media Annotations (Total: {}) ===",
                         all_media.len()
@@ -2798,7 +2999,9 @@ fn main() -> Result<()> {
                 if let Some(target) = annots.get(index) {
                     if let Some(bytes) = extract_rich_media_content(&doc, target.id)? {
                         fs::write(&output, bytes)?;
-                        println!("Extracted media stream to {}", output.display());
+                        if !cli.quiet {
+                            println!("Extracted media stream to {}", output.display());
+                        }
                     } else {
                         eprintln!("Error: Annotation does not contain an embedded stream (may be external URL)");
                         std::process::exit(1);
@@ -2868,7 +3071,7 @@ fn main() -> Result<()> {
                             "output": output.to_string_lossy(),
                         })
                     );
-                } else {
+                } else if !cli.quiet {
                     println!(
                         "Embedded 3D model ({:?}) annotation ({:?}) on page {} -> {}",
                         fmt,
@@ -2916,7 +3119,7 @@ fn main() -> Result<()> {
                         })
                         .collect();
                     println!("{}", serde_json::to_string_pretty(&json)?);
-                } else {
+                } else if !cli.quiet {
                     println!("=== 3D Annotations (Total: {}) ===", all_3d.len());
                     for (p, a) in all_3d {
                         println!(
@@ -2939,11 +3142,13 @@ fn main() -> Result<()> {
                 if let Some(target) = annots.get(index) {
                     if let Some(bytes) = extract_3d_stream(&doc, target.id)? {
                         fs::write(&output, &bytes)?;
-                        println!(
-                            "Extracted 3D stream ({} bytes) to {}",
-                            bytes.len(),
-                            output.display()
-                        );
+                        if !cli.quiet {
+                            println!(
+                                "Extracted 3D stream ({} bytes) to {}",
+                                bytes.len(),
+                                output.display()
+                            );
+                        }
                     } else {
                         eprintln!("Error: 3D stream not found on annotation");
                         std::process::exit(1);
@@ -2977,7 +3182,7 @@ fn main() -> Result<()> {
                     actions: seq.actions,
                 };
 
-                if !cli.json {
+                if !cli.json && !cli.quiet {
                     println!("=== Action Wizard Batch Runner ===");
                     println!("Sequence: \"{}\"", seq.name);
                     println!("Description: {}", seq.description);
@@ -2992,7 +3197,7 @@ fn main() -> Result<()> {
                     &job,
                     None,
                     Some(&|current, total, file| {
-                        if !cli.json {
+                        if !cli.json && !cli.quiet {
                             let fname = file.file_name().and_then(|n| n.to_str()).unwrap_or("?");
                             println!("[{}/{}] Processing: {}", current, total, fname);
                         }
@@ -3001,7 +3206,7 @@ fn main() -> Result<()> {
 
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&result)?);
-                } else {
+                } else if !cli.quiet {
                     println!("\n=== Execution Summary ===");
                     println!("Total Files: {}", result.total_files);
                     println!("Succeeded: {}", result.successful_files);
@@ -3045,7 +3250,7 @@ fn main() -> Result<()> {
                             "output": output.to_string_lossy(),
                         })
                     );
-                } else {
+                } else if !cli.quiet {
                     println!(
                         "Saved \"{}\" template recipe to {}",
                         template.name,
@@ -3091,7 +3296,7 @@ fn main() -> Result<()> {
 
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&result)?);
-            } else {
+            } else if !cli.quiet {
                 println!("Successfully performed OCR on '{}'", input.display());
                 println!("  Processed pages: {}", result.pages.len());
                 println!("  Total words recognized: {}", result.total_words);
@@ -3163,7 +3368,7 @@ fn main() -> Result<()> {
                     "output": output.display().to_string(),
                 });
                 println!("{}", serde_json::to_string_pretty(&info)?);
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Successfully digitally signed document '{}'",
                     input.display()
@@ -3197,9 +3402,15 @@ fn main() -> Result<()> {
         } => {
             let mut doc = PdfDocument::load_from_file(&input)?;
             let p_enum = match profile.to_lowercase().as_str() {
+                "pdfa1b" | "pdfa-1b" | "pdf/a-1b" => PreflightProfile::PdfA1b,
                 "print" | "printproduction" => PreflightProfile::PrintProduction,
                 "quality" | "generalquality" => PreflightProfile::GeneralQuality,
-                _ => PreflightProfile::PdfA1b,
+                _ => {
+                    return Err(anyhow!(
+                        "Unknown preflight profile '{}'. Expected one of: pdfa1b, print, quality",
+                        profile
+                    ));
+                }
             };
 
             let report = run_preflight(&doc, p_enum);
@@ -3219,7 +3430,7 @@ fn main() -> Result<()> {
                     val["fixup_applied"] = serde_json::Value::String(s.clone());
                 }
                 println!("{}", serde_json::to_string_pretty(&val)?);
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Preflight Audit for '{}' [{}]",
                     input.display(),
@@ -3244,6 +3455,10 @@ fn main() -> Result<()> {
                 if let Some(ref s) = fixup_summary {
                     println!("\n  Fixups applied: {}", s);
                 }
+            }
+
+            if !report.is_compliant {
+                std::process::exit(1);
             }
         }
 
@@ -3280,7 +3495,7 @@ fn main() -> Result<()> {
                         "output": output.display().to_string(),
                     });
                     println!("{}", serde_json::to_string_pretty(&info)?);
-                } else {
+                } else if !cli.quiet {
                     println!(
                         "Successfully embedded Output Intent in '{}'",
                         input.display()
@@ -3298,7 +3513,7 @@ fn main() -> Result<()> {
 
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&intents)?);
-                } else {
+                } else if !cli.quiet {
                     println!("Output Intents in '{}':", input.display());
                     if intents.is_empty() {
                         println!("  (No output intents configured)");
@@ -3332,7 +3547,7 @@ fn main() -> Result<()> {
                         "output": output.display().to_string(),
                     });
                     println!("{}", serde_json::to_string_pretty(&info)?);
-                } else {
+                } else if !cli.quiet {
                     println!("Converted document colors for '{}'", input.display());
                     println!("  Target Color Space: {}", target);
                     println!("  Modified Content Streams: {}", modified);
@@ -3376,7 +3591,7 @@ fn main() -> Result<()> {
                         "output": output.display().to_string(),
                     });
                     println!("{}", serde_json::to_string_pretty(&res)?);
-                } else {
+                } else if !cli.quiet {
                     println!("Added prepress printer marks to '{}'", input.display());
                     println!("  Pages Marked: {}", pages_marked);
                     println!(
@@ -3393,7 +3608,7 @@ fn main() -> Result<()> {
 
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&inks)?);
-                } else {
+                } else if !cli.quiet {
                     println!("Document Ink Plates in '{}':", input.display());
                     for (i, ink) in inks.iter().enumerate() {
                         let kind = if ink.is_spot {
@@ -3430,7 +3645,7 @@ fn main() -> Result<()> {
 
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&rep)?);
-                } else {
+                } else if !cli.quiet {
                     println!("Flattened document transparency in '{}'", input.display());
                     println!("  ExtGState Flattened: {}", rep.extgstate_flattened);
                     println!("  Transparency Groups Removed: {}", rep.groups_removed);
@@ -3464,7 +3679,7 @@ fn main() -> Result<()> {
                             "output": out.display().to_string(),
                         });
                         println!("{}", serde_json::to_string_pretty(&res)?);
-                    } else {
+                    } else if !cli.quiet {
                         println!("Configured trap preset in '{}'", input.display());
                         println!("  Name: {}", preset.name);
                         println!(
@@ -3477,7 +3692,7 @@ fn main() -> Result<()> {
                     let presets = get_trap_presets(&doc);
                     if cli.json {
                         println!("{}", serde_json::to_string_pretty(&presets)?);
-                    } else {
+                    } else if !cli.quiet {
                         println!("Trap Presets in '{}':", input.display());
                         for (i, p) in presets.iter().enumerate() {
                             println!(
@@ -3501,16 +3716,7 @@ fn main() -> Result<()> {
                 icc,
             } => {
                 let mut doc = PdfDocument::load_from_file(&input)?;
-                let std_enum = match format.to_lowercase().replace(['-', '/'], "").as_str() {
-                    "pdfa1b" | "a1b" => StandardFormat::PdfA1b,
-                    "pdfa2b" | "a2b" => StandardFormat::PdfA2b,
-                    "pdfa3b" | "a3b" => StandardFormat::PdfA3b,
-                    "pdfx1a" | "x1a" => StandardFormat::PdfX1a,
-                    "pdfx3" | "x3" => StandardFormat::PdfX3,
-                    "pdfx4" | "x4" => StandardFormat::PdfX4,
-                    "pdfe1" | "e1" => StandardFormat::PdfE1,
-                    _ => StandardFormat::PdfA1b,
-                };
+                let std_enum = parse_standard_format(&format)?;
 
                 let icc_enum = match icc.to_lowercase().as_str() {
                     "swop" => StandardIccProfile::USWebCoatedSWOP,
@@ -3531,7 +3737,7 @@ fn main() -> Result<()> {
 
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&rep)?);
-                } else {
+                } else if !cli.quiet {
                     println!(
                         "Converted document to standard '{}'",
                         std_enum.display_name()
@@ -3549,22 +3755,13 @@ fn main() -> Result<()> {
 
             StandardsCommands::Validate { input, format } => {
                 let doc = PdfDocument::load_from_file(&input)?;
-                let std_enum = match format.to_lowercase().replace(['-', '/'], "").as_str() {
-                    "pdfa1b" | "a1b" => StandardFormat::PdfA1b,
-                    "pdfa2b" | "a2b" => StandardFormat::PdfA2b,
-                    "pdfa3b" | "a3b" => StandardFormat::PdfA3b,
-                    "pdfx1a" | "x1a" => StandardFormat::PdfX1a,
-                    "pdfx3" | "x3" => StandardFormat::PdfX3,
-                    "pdfx4" | "x4" => StandardFormat::PdfX4,
-                    "pdfe1" | "e1" => StandardFormat::PdfE1,
-                    _ => StandardFormat::PdfA1b,
-                };
+                let std_enum = parse_standard_format(&format)?;
 
                 let rep = validate_standard_compliance(&doc, std_enum);
 
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&rep)?);
-                } else {
+                } else if !cli.quiet {
                     let status = if rep.is_compliant {
                         "COMPLIANT"
                     } else {
@@ -3616,7 +3813,7 @@ fn main() -> Result<()> {
                     "spans": json_spans,
                 });
                 println!("{}", serde_json::to_string_pretty(&json)?);
-            } else {
+            } else if !cli.quiet {
                 println!("=== Extracted Text Spans (Page {}) ===", page);
                 println!("Found {} text spans:", spans.len());
                 for (i, span) in spans.iter().enumerate() {
@@ -3678,7 +3875,7 @@ fn main() -> Result<()> {
                     "replacements_count": count,
                 });
                 println!("{}", serde_json::to_string_pretty(&json)?);
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Replaced {} occurrence(s) of '{}' with '{}' on page {}.",
                     count, find, replace, page
@@ -3715,7 +3912,7 @@ fn main() -> Result<()> {
                     "page_count": count,
                 });
                 println!("{}", serde_json::to_string_pretty(&json)?);
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Generated {} page(s) PDF document from Markdown: {}",
                     count,
@@ -3769,7 +3966,7 @@ fn main() -> Result<()> {
                     })
                     .collect();
                 println!("{}", serde_json::to_string_pretty(&json_items)?);
-            } else {
+            } else if !cli.quiet {
                 println!("=== RavPDF Page Images ({}) ===", all_page_images.len());
                 for (p, im) in &all_page_images {
                     println!(
@@ -3882,7 +4079,7 @@ fn main() -> Result<()> {
                     "deleted": delete,
                 });
                 println!("{}", serde_json::to_string_pretty(&json)?);
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Successfully updated image '/{}' on page {} -> {}",
                     name,
@@ -3944,7 +4141,7 @@ fn main() -> Result<()> {
                     "object_id": format!("{} {} R", stamp_id.number, stamp_id.generation),
                 });
                 println!("{}", serde_json::to_string_pretty(&json)?);
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Applied '{}' stamp on page {} -> {}",
                     s_type.label(),
@@ -3972,7 +4169,7 @@ fn main() -> Result<()> {
                     let name_b = modified.file_name().unwrap_or_default().to_string_lossy();
                     let rep_doc = generate_comparison_pdf_report(&report, &name_a, &name_b)?;
                     rep_doc.save_to_file(out_path)?;
-                    if !cli.json {
+                    if !cli.json && !cli.quiet {
                         println!("Comparison report PDF generated: {}", out_path.display());
                     }
                 } else if out_path
@@ -3981,17 +4178,24 @@ fn main() -> Result<()> {
                 {
                     let json = serde_json::to_string_pretty(&report)?;
                     fs::write(out_path, json)?;
-                    if !cli.json {
+                    if !cli.json && !cli.quiet {
                         println!("Comparison report JSON saved: {}", out_path.display());
                     }
+                } else {
+                    return Err(anyhow!(
+                        "Unsupported comparison output extension for '{}'. Expected .pdf or .json",
+                        out_path.display()
+                    ));
                 }
             }
 
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
-            } else if output.as_ref().map_or(true, |p| {
-                !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
-            }) {
+            } else if !cli.quiet
+                && output.as_ref().map_or(true, |p| {
+                    !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+                })
+            {
                 println!("=== RavPDF Document Comparison ===");
                 println!("Original: {}", original.display());
                 println!("Modified: {}", modified.display());
@@ -4032,7 +4236,7 @@ fn main() -> Result<()> {
                     "files": saved.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
                 });
                 println!("{}", serde_json::to_string_pretty(&json)?);
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Extracted {} images into '{}'",
                     saved.len(),
@@ -4081,6 +4285,11 @@ fn main() -> Result<()> {
                     let bytes = fs::read(&input)?;
                     ravpdf_tools::import_pptx_from_bytes(&bytes, &ravpdf_tools::OfficeImportOptions::default())?
                 }
+                "html" | "htm" => {
+                    return Err(anyhow!(
+                        "HTML/CSS to PDF rendering is not yet supported by 'ravpdf convert'. Convert from .md, .txt, .rtf, .docx, .xlsx, .pptx, or image formats instead."
+                    ));
+                }
                 _ => {
                     let content = fs::read_to_string(&input)?;
                     let opts = TextPdfOptions::default();
@@ -4098,7 +4307,7 @@ fn main() -> Result<()> {
                     "status": "success",
                 });
                 println!("{}", serde_json::to_string_pretty(&json)?);
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Converted '{}' -> '{}' ({} pages)",
                     input.display(),
@@ -4110,21 +4319,12 @@ fn main() -> Result<()> {
 
         Commands::Validate { input, standard } => {
             let doc = PdfDocument::load_from_file(&input)?;
-            let std_enum = match standard.to_lowercase().replace('-', "").as_str() {
-                "pdfa1b" | "a1b" => StandardFormat::PdfA1b,
-                "pdfa2b" | "a2b" => StandardFormat::PdfA2b,
-                "pdfa3b" | "a3b" => StandardFormat::PdfA3b,
-                "pdfx1a" | "x1a" => StandardFormat::PdfX1a,
-                "pdfx3" | "x3" => StandardFormat::PdfX3,
-                "pdfx4" | "x4" => StandardFormat::PdfX4,
-                "pdfe1" | "e1" => StandardFormat::PdfE1,
-                _ => StandardFormat::PdfA1b,
-            };
+            let std_enum = parse_standard_format(&standard)?;
             let rep = validate_standard_compliance(&doc, std_enum);
 
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
-            } else {
+            } else if !cli.quiet {
                 let status = if rep.is_compliant {
                     "COMPLIANT"
                 } else {
@@ -4139,6 +4339,10 @@ fn main() -> Result<()> {
                 for c in &rep.checks {
                     println!("[{}] {} (Passed: {})", c.code, c.description, c.passed);
                 }
+            }
+
+            if !rep.is_compliant {
+                std::process::exit(1);
             }
         }
 
@@ -4239,7 +4443,7 @@ fn main() -> Result<()> {
                     "object_id": format!("{} {} R", obj_id.number, obj_id.generation),
                 });
                 println!("{}", serde_json::to_string_pretty(&json)?);
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Added shape '{}' on page {} -> {}",
                     shape,
@@ -4299,7 +4503,7 @@ fn main() -> Result<()> {
                     "object_id": format!("{} {} R", obj_id.number, obj_id.generation),
                 });
                 println!("{}", serde_json::to_string_pretty(&json)?);
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Added freehand ink on page {} -> {}",
                     page,
@@ -4345,7 +4549,7 @@ fn main() -> Result<()> {
                     "erased": erased_any,
                 });
                 println!("{}", serde_json::to_string_pretty(&json)?);
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Erased ink strokes at ({}, {}) on page {} (modified: {}) -> {}",
                     x,
@@ -4402,7 +4606,7 @@ fn main() -> Result<()> {
                     "object_id": format!("{} {} R", obj_id.number, obj_id.generation),
                 });
                 println!("{}", serde_json::to_string_pretty(&json)?);
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Added callout '{}' on page {} -> {}",
                     text,
@@ -4450,7 +4654,7 @@ fn main() -> Result<()> {
                     "object_id": format!("{} {} R", obj_id.number, obj_id.generation),
                 });
                 println!("{}", serde_json::to_string_pretty(&json)?);
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Added typewriter text '{}' on page {} -> {}",
                     text,
@@ -4509,7 +4713,7 @@ fn main() -> Result<()> {
                     "object_id": format!("{} {} R", obj_id.number, obj_id.generation),
                 });
                 println!("{}", serde_json::to_string_pretty(&json)?);
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Added '{}' annotation on page {} -> {}",
                     annot_type,
@@ -4551,7 +4755,7 @@ fn main() -> Result<()> {
                         "output": output.to_string_lossy(),
                     })
                 );
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Replaced page {} with page {} from '{}' -> {}",
                     target_page,
@@ -4598,7 +4802,7 @@ fn main() -> Result<()> {
                         "output": output.to_string_lossy(),
                     })
                 );
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Inserted {} page(s) at position {} -> {}",
                     count.len(),
@@ -4615,7 +4819,7 @@ fn main() -> Result<()> {
 
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&dests)?);
-                } else {
+                } else if !cli.quiet {
                     println!("=== Named Destinations ({}) ===", dests.len());
                     for (i, d) in dests.iter().enumerate() {
                         let page_str = format!("Page {}", d.page_index + 1);
@@ -4661,7 +4865,7 @@ fn main() -> Result<()> {
                             "output": output.to_string_lossy(),
                         })
                     );
-                } else {
+                } else if !cli.quiet {
                     println!(
                         "Added named destination '{}' on page {} -> {}",
                         name,
@@ -4690,7 +4894,7 @@ fn main() -> Result<()> {
                             "output": output.to_string_lossy(),
                         })
                     );
-                } else {
+                } else if !cli.quiet {
                     println!(
                         "Removed named destination '{}' (found: {}) -> {}",
                         name,
@@ -4746,7 +4950,7 @@ fn main() -> Result<()> {
                             "output": out_path.to_string_lossy(),
                         })
                     );
-                } else {
+                } else if !cli.quiet {
                     println!(
                         "Set {:?} on page {} to {:?} -> {}",
                         box_type,
@@ -4759,7 +4963,7 @@ fn main() -> Result<()> {
                 let boxes = get_page_boxes(&doc, page_idx)?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&boxes)?);
-                } else {
+                } else if !cli.quiet {
                     println!("=== Page {} Boundary Boxes ===", page);
                     println!("MediaBox: {:?}", boxes.media_box);
                     println!("CropBox:  {:?}", boxes.crop_box);
@@ -4772,6 +4976,55 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn parse_standard_format(s: &str) -> Result<StandardFormat> {
+    match s.to_lowercase().replace(['-', '/'], "").as_str() {
+        "pdfa1b" | "a1b" => Ok(StandardFormat::PdfA1b),
+        "pdfa2b" | "a2b" => Ok(StandardFormat::PdfA2b),
+        "pdfa3b" | "a3b" => Ok(StandardFormat::PdfA3b),
+        "pdfx1a" | "x1a" => Ok(StandardFormat::PdfX1a),
+        "pdfx3" | "x3" => Ok(StandardFormat::PdfX3),
+        "pdfx4" | "x4" => Ok(StandardFormat::PdfX4),
+        "pdfe1" | "e1" => Ok(StandardFormat::PdfE1),
+        _ => Err(anyhow!(
+            "Unknown standard format '{}'. Expected one of: pdfa-1b, pdfa-2b, pdfa-3b, pdfx-1a, pdfx-3, pdfx-4, pdfe-1",
+            s
+        )),
+    }
+}
+
+fn parse_permissions(s: &str) -> Result<Permissions> {
+    let trimmed = s.trim();
+    if trimmed.eq_ignore_ascii_case("all") {
+        return Ok(Permissions::all_permitted());
+    }
+    if trimmed.eq_ignore_ascii_case("none") || trimmed.is_empty() {
+        return Ok(Permissions::new(0));
+    }
+    let mut flags: i32 = 0;
+    for token in trimmed.split(',') {
+        match token.trim().to_ascii_lowercase().as_str() {
+            "" => {}
+            "all" => return Ok(Permissions::all_permitted()),
+            "none" => flags = 0,
+            "print" => flags |= Permissions::PRINT,
+            "modify" => flags |= Permissions::MODIFY,
+            "copy" => flags |= Permissions::COPY,
+            "annotate" => flags |= Permissions::ANNOTATE,
+            "forms" | "fill-forms" => flags |= Permissions::FILL_FORMS,
+            "accessibility" => flags |= Permissions::ACCESSIBILITY,
+            "assemble" => flags |= Permissions::ASSEMBLE,
+            "print-high" | "printhigh" => flags |= Permissions::PRINT_HIGH_RES,
+            other => {
+                return Err(anyhow!(
+                    "Unknown permission '{}'. Valid values: print, modify, copy, annotate, forms, accessibility, assemble, print-high, all, none",
+                    other
+                ));
+            }
+        }
+    }
+    Ok(Permissions::new(flags))
 }
 
 fn parse_rect(s: &str) -> Option<[f64; 4]> {

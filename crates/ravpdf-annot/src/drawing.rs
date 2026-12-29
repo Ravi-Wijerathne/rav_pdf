@@ -364,6 +364,11 @@ pub fn erase_ink_strokes(
         return Ok(false);
     }
 
+    // Enforce annotation Locked flag (ISO 32000-1 Table 165, bit 8 = 128)
+    if (annot_dict.get_i64("F").unwrap_or(0) & 128) != 0 {
+        return Ok(false);
+    }
+
     let ink_list = match annot_dict.get("InkList") {
         Some(Object::Array(arr)) => arr.clone(),
         _ => return Ok(false),
@@ -1349,6 +1354,39 @@ fn append_line_ending(
             }
         }
 
+        LineEndingStyle::ROpenArrow => {
+            let apex_x = tip[0] - arrow_size * ux;
+            let apex_y = tip[1] - arrow_size * uy;
+            let left_x = tip[0] + arrow_size * 0.5 * perp_x;
+            let left_y = tip[1] + arrow_size * 0.5 * perp_y;
+            let right_x = tip[0] - arrow_size * 0.5 * perp_x;
+            let right_y = tip[1] - arrow_size * 0.5 * perp_y;
+
+            buf.push_str(&format!(
+                "{:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l S\n",
+                left_x, left_y, apex_x, apex_y, right_x, right_y
+            ));
+        }
+
+        LineEndingStyle::RClosedArrow => {
+            let apex_x = tip[0] - arrow_size * ux;
+            let apex_y = tip[1] - arrow_size * uy;
+            let left_x = tip[0] + arrow_size * 0.5 * perp_x;
+            let left_y = tip[1] + arrow_size * 0.5 * perp_y;
+            let right_x = tip[0] - arrow_size * 0.5 * perp_x;
+            let right_y = tip[1] - arrow_size * 0.5 * perp_y;
+
+            buf.push_str(&format!(
+                "{:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l h ",
+                apex_x, apex_y, left_x, left_y, right_x, right_y
+            ));
+            if fill_color.is_some() || stroke_color.is_some() {
+                buf.push_str("B\n");
+            } else {
+                buf.push_str("S\n");
+            }
+        }
+
         LineEndingStyle::Circle => {
             let r = arrow_size * 0.4;
             let cx = tip[0] - r * ux;
@@ -1569,6 +1607,25 @@ mod tests {
         assert_eq!(dict.get_i64("F"), Some(132)); // 4 (Print) + 128 (Locked)
         assert!(dict.contains_key("AP"));
 
+        // Locked ink annotation must resist erasing (FR-09.12)
+        let erased_locked =
+            erase_ink_strokes(&mut doc, 0, annot_id, [115.0, 125.0], 15.0).expect("erase locked");
+        assert!(!erased_locked);
+        assert_eq!(
+            doc.objects
+                .get(&annot_id)
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .get_array("InkList")
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Unlock before erasing strokes
+        set_annotation_locked(&mut doc, annot_id, false).expect("unlock ink");
+
         // Test eraser on stroke 1
         let erased =
             erase_ink_strokes(&mut doc, 0, annot_id, [115.0, 125.0], 15.0).expect("erase stroke");
@@ -1659,5 +1716,46 @@ mod tests {
         // Orthogonal snapping
         let ortho = snap_angle_orthogonal([0.0, 0.0], [100.0, 2.0], 5.0);
         assert!((ortho[1]).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_reverse_arrow_line_endings_rendered() {
+        let mut doc = PdfDocument::new();
+        doc.add_blank_page(612.0, 792.0);
+
+        let line_cfg = ShapeAnnotationConfig {
+            shape_type: ShapeType::Line {
+                start: [100.0, 200.0],
+                end: [300.0, 200.0],
+                start_style: LineEndingStyle::ROpenArrow,
+                end_style: LineEndingStyle::RClosedArrow,
+            },
+            rect: [100.0, 200.0, 300.0, 200.0],
+            stroke_color: Some((0.0, 0.0, 0.0)),
+            fill_color: Some((0.2, 0.2, 0.2)),
+            stroke_width: 2.0,
+            ..Default::default()
+        };
+
+        let id = add_shape_annotation(&mut doc, 0, &line_cfg).expect("add reverse arrow line");
+        let dict = doc.objects.get(&id).unwrap().as_dict().unwrap();
+        let le = dict.get_array("LE").unwrap();
+        assert_eq!(le[0].as_name(), Some("ROpenArrow"));
+        assert_eq!(le[1].as_name(), Some("RClosedArrow"));
+
+        let ap_id = dict.get_dict("AP").unwrap().get_ref("N").unwrap();
+        let decoded = String::from_utf8_lossy(
+            &doc.objects
+                .get(&ap_id)
+                .unwrap()
+                .as_stream()
+                .unwrap()
+                .decode()
+                .unwrap(),
+        )
+        .into_owned();
+        // Reverse open arrow uses "m ... l ... l S" and reverse closed arrow uses "m ... l ... l h B"
+        assert!(decoded.contains(" h B\n"), "RClosedArrow must close and fill+stroke: {}", decoded);
+        assert!(decoded.matches(" l S\n").count() >= 2, "ROpenArrow must stroke two arms plus main line: {}", decoded);
     }
 }

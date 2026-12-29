@@ -262,6 +262,11 @@ pub fn extract_page_images(doc: &PdfDocument, page_index: usize) -> Result<Vec<P
                                     let rot_rad = base_b.atan2(base_a);
                                     let rot_deg = rot_rad.to_degrees().rem_euclid(360.0);
 
+                                    let cx = e + 0.5 * (a + c);
+                                    let cy = f + 0.5 * (b + d);
+                                    let display_x = cx - 0.5 * sx;
+                                    let display_y = cy - 0.5 * sy;
+
                                     images.push(PageImage {
                                         name: name.clone(),
                                         obj_id,
@@ -271,8 +276,8 @@ pub fn extract_page_images(doc: &PdfDocument, page_index: usize) -> Result<Vec<P
                                         bits_per_component: bpc,
                                         filter,
                                         matrix: m,
-                                        display_x: e,
-                                        display_y: f,
+                                        display_x,
+                                        display_y,
                                         display_width: sx,
                                         display_height: sy,
                                         rotation_deg: rot_deg,
@@ -504,23 +509,34 @@ pub fn delete_page_image(
     page_index: usize,
     image_name: &str,
 ) -> Result<()> {
+    let page_ids = doc.page_ids();
+    let page_id = *page_ids
+        .get(page_index)
+        .ok_or_else(|| PdfError::InvalidStructure(format!("Page {} out of range", page_index)))?;
     let page = doc
         .get_page(page_index)
         .ok_or_else(|| PdfError::InvalidStructure(format!("Page {} out of range", page_index)))?;
 
     let contents_ids = page.contents_ids;
-    let target_do = format!("/{} Do", image_name);
+    let clean_name = image_name.strip_prefix('/').unwrap_or(image_name);
 
     for content_id in contents_ids {
         if let Some(Object::Stream(ref mut stream)) = doc.objects.get_mut(&content_id) {
             let decoded = stream.decode()?;
-            let new_bytes = remove_image_drawing_block(&decoded, &target_do);
-            if new_bytes.len() != decoded.len() {
+            let new_bytes = remove_image_drawing_block(&decoded, clean_name);
+            if new_bytes != decoded {
                 stream.raw_data = new_bytes;
                 let _ = stream.compress_flate();
                 stream.update_length();
             }
         }
+    }
+
+    // Remove the XObject entry from /Resources /XObject if no longer referenced on the page
+    let remaining_content = doc.get_page_content(page_index).unwrap_or_default();
+    let still_referenced = stream_contains_do(&remaining_content, clean_name);
+    if !still_referenced {
+        remove_xobject_resource(doc, page_id, clean_name);
     }
 
     Ok(())
@@ -567,11 +583,14 @@ pub fn transform_page_image(
     let b = sx * sin_r;
     let c = -sy * sin_r;
     let d = sy * cos_r;
-    let e = new_pos.0;
-    let f = new_pos.1;
+    // Anchor rotation and flip around the image center rather than bottom-left (e, f)
+    let cx = new_pos.0 + new_size.0 * 0.5;
+    let cy = new_pos.1 + new_size.1 * 0.5;
+    let e = cx - 0.5 * (a + c);
+    let f = cy - 0.5 * (b + d);
 
-    let target_do = format!("/{} Do", image_name);
-    let new_cm_str = format!("{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} cm\n", a, b, c, d, e, f);
+    let clean_name = image_name.strip_prefix('/').unwrap_or(image_name);
+    let new_cm_str = format!("{:.4} {:.4} {:.4} {:.4} {:.4} {:.4} cm\n", a, b, c, d, e, f);
 
     let page = doc.get_page(page_index).unwrap();
     let contents_ids = page.contents_ids;
@@ -579,8 +598,8 @@ pub fn transform_page_image(
     for content_id in contents_ids {
         if let Some(Object::Stream(ref mut stream)) = doc.objects.get_mut(&content_id) {
             let decoded = stream.decode()?;
-            let modified = update_image_matrix(&decoded, &target_do, &new_cm_str);
-            if modified.len() != decoded.len() || modified != decoded {
+            let modified = update_image_matrix(&decoded, clean_name, &new_cm_str);
+            if modified != decoded {
                 stream.raw_data = modified;
                 let _ = stream.compress_flate();
                 stream.update_length();
@@ -600,7 +619,7 @@ pub fn crop_page_image(
     image_name: &str,
     crop_rect: [f64; 4],
 ) -> Result<()> {
-    let target_do = format!("/{} Do", image_name);
+    let clean_name = image_name.strip_prefix('/').unwrap_or(image_name);
     let crop_cmd = format!(
         "{:.2} {:.2} {:.2} {:.2} re W n\n",
         crop_rect[0], crop_rect[1], crop_rect[2], crop_rect[3]
@@ -615,7 +634,7 @@ pub fn crop_page_image(
     for content_id in contents_ids {
         if let Some(Object::Stream(ref mut stream)) = doc.objects.get_mut(&content_id) {
             let decoded = stream.decode()?;
-            let modified = insert_or_update_image_crop(&decoded, &target_do, &crop_cmd);
+            let modified = insert_or_update_image_crop(&decoded, clean_name, &crop_cmd);
             if modified != decoded {
                 stream.raw_data = modified;
                 let _ = stream.compress_flate();
@@ -680,13 +699,13 @@ pub fn set_page_image_opacity(
     // 2. Insert `/GS_ca... gs` before `/ImageName Do` in content stream
     let page = doc.get_page(page_index).unwrap();
     let contents_ids = page.contents_ids;
-    let target_do = format!("/{} Do", image_name);
+    let clean_name = image_name.strip_prefix('/').unwrap_or(image_name);
     let gs_cmd = format!("/{} gs\n", gs_name);
 
     for content_id in contents_ids {
         if let Some(Object::Stream(ref mut stream)) = doc.objects.get_mut(&content_id) {
             let decoded = stream.decode()?;
-            let modified = insert_or_update_image_gs(&decoded, &target_do, &gs_cmd);
+            let modified = insert_or_update_image_gs(&decoded, clean_name, &gs_cmd);
             if modified != decoded {
                 stream.raw_data = modified;
                 let _ = stream.compress_flate();
@@ -707,51 +726,84 @@ pub fn reorder_page_image(
     image_name: &str,
     action: ZOrderAction,
 ) -> Result<()> {
+    let page_ids = doc.page_ids();
+    let page_id = *page_ids
+        .get(page_index)
+        .ok_or_else(|| PdfError::InvalidStructure(format!("Page {} out of range", page_index)))?;
     let page = doc
         .get_page(page_index)
         .ok_or_else(|| PdfError::InvalidStructure(format!("Page {} out of range", page_index)))?;
 
-    let target_do = format!("/{} Do", image_name);
+    let clean_name = image_name.strip_prefix('/').unwrap_or(image_name);
     let contents_ids = page.contents_ids;
+    if contents_ids.is_empty() {
+        return Ok(());
+    }
 
-    // Consolidate into the active content stream
-    for content_id in contents_ids {
-        if let Some(Object::Stream(ref mut stream)) = doc.objects.get_mut(&content_id) {
+    // Consolidate all /Contents streams so images spread across multiple streams can be reordered
+    let mut combined = Vec::new();
+    for content_id in &contents_ids {
+        if let Some(Object::Stream(stream)) = doc.objects.get(content_id) {
             let decoded = stream.decode()?;
-            let mut blocks = split_into_drawing_blocks(&decoded);
-            if let Some(target_idx) = blocks.iter().position(|b| b.contains(&target_do)) {
-                match action {
-                    ZOrderAction::BringToFront => {
-                        let b = blocks.remove(target_idx);
-                        blocks.push(b);
-                    }
-                    ZOrderAction::SendToBack => {
-                        let b = blocks.remove(target_idx);
-                        blocks.insert(0, b);
-                    }
-                    ZOrderAction::MoveForward => {
-                        if target_idx + 1 < blocks.len() {
-                            blocks.swap(target_idx, target_idx + 1);
-                        }
-                    }
-                    ZOrderAction::MoveBackward => {
-                        if target_idx > 0 {
-                            blocks.swap(target_idx, target_idx - 1);
-                        }
-                    }
-                }
-                let mut reassembled = Vec::new();
-                for b in blocks {
-                    reassembled.extend_from_slice(b.as_bytes());
-                    if !b.ends_with('\n') {
-                        reassembled.push(b'\n');
-                    }
-                }
-                stream.raw_data = reassembled;
-                let _ = stream.compress_flate();
-                stream.update_length();
-                break;
+            if !combined.is_empty() && !combined.ends_with(b"\n") {
+                combined.push(b'\n');
             }
+            combined.extend_from_slice(&decoded);
+        }
+    }
+
+    let mut blocks = split_into_drawing_blocks(&combined);
+    let Some(target_idx) = blocks
+        .iter()
+        .position(|b| stream_contains_do(b.as_bytes(), clean_name))
+    else {
+        return Ok(());
+    };
+
+    match action {
+        ZOrderAction::BringToFront => {
+            let b = blocks.remove(target_idx);
+            blocks.push(b);
+        }
+        ZOrderAction::SendToBack => {
+            let b = blocks.remove(target_idx);
+            blocks.insert(0, b);
+        }
+        ZOrderAction::MoveForward => {
+            if target_idx + 1 < blocks.len() {
+                blocks.swap(target_idx, target_idx + 1);
+            }
+        }
+        ZOrderAction::MoveBackward => {
+            if target_idx > 0 {
+                blocks.swap(target_idx, target_idx - 1);
+            }
+        }
+    }
+
+    let mut reassembled = Vec::new();
+    for b in blocks {
+        reassembled.extend_from_slice(b.as_bytes());
+        if !b.ends_with('\n') {
+            reassembled.push(b'\n');
+        }
+    }
+
+    if contents_ids.len() == 1 {
+        if let Some(Object::Stream(ref mut stream)) = doc.objects.get_mut(&contents_ids[0]) {
+            stream.raw_data = reassembled;
+            let _ = stream.compress_flate();
+            stream.update_length();
+        }
+    } else {
+        let new_stream_id = doc.next_object_id();
+        let mut new_stream =
+            ravpdf_core::object::PdfStream::with_plain_data(PdfDictionary::new(), reassembled);
+        let _ = new_stream.compress_flate();
+        doc.objects.insert(new_stream_id, Object::Stream(new_stream));
+
+        if let Some(page_dict) = doc.objects.get_mut(&page_id).and_then(Object::as_dict_mut) {
+            page_dict.insert("Contents", new_stream_id);
         }
     }
 
@@ -974,12 +1026,80 @@ fn split_into_drawing_blocks(data: &[u8]) -> Vec<String> {
     blocks
 }
 
-fn remove_image_drawing_block(data: &[u8], target_do: &str) -> Vec<u8> {
+fn stream_contains_do(data: &[u8], image_name: &str) -> bool {
+    let clean = image_name.strip_prefix('/').unwrap_or(image_name);
+    let mut lexer = Lexer::new(data);
+    let mut prev_name: Option<String> = None;
+
+    while let Ok(tok) = lexer.next_token() {
+        match tok {
+            Token::Eof => break,
+            Token::Name(n) => {
+                prev_name = Some(n);
+            }
+            Token::Keyword(kw) if kw == "Do" => {
+                if prev_name.as_deref() == Some(clean) {
+                    return true;
+                }
+                prev_name = None;
+            }
+            _ => {
+                prev_name = None;
+            }
+        }
+    }
+
+    false
+}
+
+fn remove_xobject_resource(doc: &mut PdfDocument, page_id: ObjectId, clean_name: &str) {
+    let res_ref = doc
+        .objects
+        .get(&page_id)
+        .and_then(Object::as_dict)
+        .and_then(|pd| pd.get("Resources"))
+        .and_then(Object::as_reference);
+
+    let xobj_ref = if let Some(rid) = res_ref {
+        doc.objects
+            .get(&rid)
+            .and_then(Object::as_dict)
+            .and_then(|rd| rd.get("XObject"))
+            .and_then(Object::as_reference)
+    } else {
+        doc.objects
+            .get(&page_id)
+            .and_then(Object::as_dict)
+            .and_then(|pd| pd.get_dict("Resources"))
+            .and_then(|rd| rd.get("XObject"))
+            .and_then(Object::as_reference)
+    };
+
+    if let Some(xid) = xobj_ref {
+        if let Some(xobj_dict) = doc.objects.get_mut(&xid).and_then(Object::as_dict_mut) {
+            xobj_dict.map.remove(&PdfName::new(clean_name));
+        }
+    } else if let Some(rid) = res_ref {
+        if let Some(res_dict) = doc.objects.get_mut(&rid).and_then(Object::as_dict_mut) {
+            if let Some(xobj_dict) = res_dict.get_dict_mut("XObject") {
+                xobj_dict.map.remove(&PdfName::new(clean_name));
+            }
+        }
+    } else if let Some(page_dict) = doc.objects.get_mut(&page_id).and_then(Object::as_dict_mut) {
+        if let Some(res_dict) = page_dict.get_dict_mut("Resources") {
+            if let Some(xobj_dict) = res_dict.get_dict_mut("XObject") {
+                xobj_dict.map.remove(&PdfName::new(clean_name));
+            }
+        }
+    }
+}
+
+fn remove_image_drawing_block(data: &[u8], image_name: &str) -> Vec<u8> {
     let blocks = split_into_drawing_blocks(data);
     let mut out = Vec::new();
 
     for block in blocks {
-        if !block.contains(target_do) {
+        if !stream_contains_do(block.as_bytes(), image_name) {
             out.extend_from_slice(block.as_bytes());
         }
     }
@@ -987,12 +1107,12 @@ fn remove_image_drawing_block(data: &[u8], target_do: &str) -> Vec<u8> {
     out
 }
 
-fn update_image_matrix(data: &[u8], target_do: &str, new_cm: &str) -> Vec<u8> {
+fn update_image_matrix(data: &[u8], image_name: &str, new_cm: &str) -> Vec<u8> {
     let blocks = split_into_drawing_blocks(data);
     let mut out = Vec::new();
 
     for block in blocks {
-        if block.contains(target_do) {
+        if stream_contains_do(block.as_bytes(), image_name) {
             // Find existing `... cm` in this block and replace it
             let mut lines = Vec::new();
             let mut replaced_cm = false;
@@ -1011,7 +1131,7 @@ fn update_image_matrix(data: &[u8], target_do: &str, new_cm: &str) -> Vec<u8> {
                 // Prepend cm before the Do operator
                 let mut new_lines = Vec::new();
                 for l in &lines {
-                    if l.contains(target_do) {
+                    if stream_contains_do(l.as_bytes(), image_name) {
                         new_lines.push(new_cm.trim().to_string());
                     }
                     new_lines.push(l.clone());
@@ -1031,12 +1151,12 @@ fn update_image_matrix(data: &[u8], target_do: &str, new_cm: &str) -> Vec<u8> {
     out
 }
 
-fn insert_or_update_image_crop(data: &[u8], target_do: &str, crop_cmd: &str) -> Vec<u8> {
+fn insert_or_update_image_crop(data: &[u8], image_name: &str, crop_cmd: &str) -> Vec<u8> {
     let blocks = split_into_drawing_blocks(data);
     let mut out = Vec::new();
 
     for block in blocks {
-        if block.contains(target_do) {
+        if stream_contains_do(block.as_bytes(), image_name) {
             let mut lines = Vec::new();
             let mut has_re = false;
 
@@ -1079,12 +1199,12 @@ fn insert_or_update_image_crop(data: &[u8], target_do: &str, crop_cmd: &str) -> 
     out
 }
 
-fn insert_or_update_image_gs(data: &[u8], target_do: &str, gs_cmd: &str) -> Vec<u8> {
+fn insert_or_update_image_gs(data: &[u8], image_name: &str, gs_cmd: &str) -> Vec<u8> {
     let blocks = split_into_drawing_blocks(data);
     let mut out = Vec::new();
 
     for block in blocks {
-        if block.contains(target_do) {
+        if stream_contains_do(block.as_bytes(), image_name) {
             let mut lines = Vec::new();
             let mut has_gs = false;
 
@@ -1218,5 +1338,103 @@ mod tests {
         assert_eq!(snapped.active_guides.len(), 2);
         assert_eq!(snapped.active_guides[0].label, "Left Margin (1.0 in)");
         assert_eq!(snapped.active_guides[1].label, "Object Top");
+    }
+
+    #[test]
+    fn test_delete_image_token_boundary_and_resource_cleanup() {
+        let mut doc = PdfDocument::new();
+        doc.add_blank_page(612.0, 792.0);
+        let id1 = doc.next_object_id();
+        let id10 = doc.next_object_id();
+        let mut d1 = PdfDictionary::new();
+        d1.insert("Type", PdfName::new("XObject"));
+        d1.insert("Subtype", PdfName::new("Image"));
+        d1.insert("Width", 1i64);
+        d1.insert("Height", 1i64);
+        d1.insert("ColorSpace", PdfName::new("DeviceRGB"));
+        d1.insert("BitsPerComponent", 8i64);
+        let s1 = ravpdf_core::object::PdfStream::with_plain_data(d1.clone(), vec![255, 0, 0]);
+        let s10 = ravpdf_core::object::PdfStream::with_plain_data(d1, vec![0, 0, 255]);
+        doc.objects.insert(id1, Object::Stream(s1));
+        doc.objects.insert(id10, Object::Stream(s10));
+
+        let c_id = doc.next_object_id();
+        let content = b"q\n100 0 0 100 10 10 cm\n/Im1 Do\nQ\nq\n50 0 0 50 200 200 cm\n/Im10 Do\nQ\n";
+        doc.objects.insert(
+            c_id,
+            Object::Stream(ravpdf_core::object::PdfStream::with_plain_data(
+                PdfDictionary::new(),
+                content.to_vec(),
+            )),
+        );
+        let page_id = doc.page_ids()[0];
+        let mut xobjs = PdfDictionary::new();
+        xobjs.insert("Im1", id1);
+        xobjs.insert("Im10", id10);
+        let mut res = PdfDictionary::new();
+        res.insert("XObject", xobjs);
+        let page_dict = doc.objects.get_mut(&page_id).unwrap().as_dict_mut().unwrap();
+        page_dict.insert("Contents", c_id);
+        page_dict.insert("Resources", res);
+
+        delete_page_image(&mut doc, 0, "Im1").expect("delete Im1");
+        let remaining = extract_page_images(&doc, 0).expect("extract remaining");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].name, "Im10");
+
+        let xobj_dict = doc
+            .objects
+            .get(&page_id)
+            .and_then(Object::as_dict)
+            .and_then(|d| d.get_dict("Resources"))
+            .and_then(|r| r.get_dict("XObject"))
+            .expect("xobject dict");
+        assert!(!xobj_dict.contains_key("Im1"));
+        assert!(xobj_dict.contains_key("Im10"));
+    }
+
+    #[test]
+    fn test_reorder_images_across_multiple_content_streams() {
+        let mut doc = PdfDocument::new();
+        doc.add_blank_page(612.0, 792.0);
+        let px = vec![128u8; 2 * 2 * 3];
+        insert_raw_image(&mut doc, 0, px.clone(), 2, 2, 10.0, 10.0, 50.0, 50.0).expect("img1");
+        insert_raw_image(&mut doc, 0, px, 2, 2, 20.0, 20.0, 50.0, 50.0).expect("img2");
+
+        let before = extract_page_images(&doc, 0).expect("before");
+        assert_eq!(before.len(), 2);
+        let first_name = before[0].name.clone();
+        let second_name = before[1].name.clone();
+
+        reorder_page_image(&mut doc, 0, &first_name, ZOrderAction::BringToFront)
+            .expect("bring to front");
+        let after = extract_page_images(&doc, 0).expect("after");
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0].name, second_name);
+        assert_eq!(after[1].name, first_name);
+    }
+
+    #[test]
+    fn test_transform_image_rotates_around_center() {
+        let mut doc = PdfDocument::new();
+        doc.add_blank_page(612.0, 792.0);
+        let px = vec![200u8; 2 * 2 * 3];
+        insert_raw_image(&mut doc, 0, px, 2, 2, 100.0, 200.0, 200.0, 100.0).expect("img");
+        let im = extract_page_images(&doc, 0).expect("extract")[0].clone();
+
+        let opts = ImageTransformOptions {
+            rotation_deg: Some(90.0),
+            ..Default::default()
+        };
+        transform_page_image(&mut doc, 0, &im.name, &opts).expect("rotate");
+        let up = extract_page_images(&doc, 0).expect("extract rotated")[0].clone();
+
+        let m = up.matrix;
+        let cx = m[4] + 0.5 * (m[0] + m[2]);
+        let cy = m[5] + 0.5 * (m[1] + m[3]);
+        assert!((cx - 200.0).abs() < 0.01, "expected cx=200, got {}", cx);
+        assert!((cy - 250.0).abs() < 0.01, "expected cy=250, got {}", cy);
+        assert!((m[4] - 250.0).abs() < 0.01, "expected rotated e=250, got {}", m[4]);
+        assert!((m[5] - 150.0).abs() < 0.01, "expected rotated f=150, got {}", m[5]);
     }
 }

@@ -3,12 +3,13 @@
 //! Traceability: FR-14.1 - FR-14.5, NFR-04.4, NFR-04.7.
 
 use aes::cipher::block_padding::Pkcs7;
-use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit};
+use aes::cipher::{BlockDecrypt, BlockDecryptMut, BlockEncrypt, BlockEncryptMut, KeyInit, KeyIvInit};
 use aes::{Aes128, Aes256};
 use md5::{Digest, Md5};
 use ravpdf_core::error::{PdfError, Result};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Sha256, Sha384, Sha512};
+use zeroize::Zeroize;
 
 type Aes128CbcEnc = cbc::Encryptor<Aes128>;
 type Aes128CbcDec = cbc::Decryptor<Aes128>;
@@ -61,7 +62,7 @@ pub fn pad_password(password: &str) -> [u8; 32] {
     buf
 }
 
-/// Computes the 16-byte encryption key for Revision 2/3/4 standard security handler.
+/// Computes the 16-byte encryption key for Revision 2/3/4 standard security handler (ISO 32000-1 Alg. 2).
 pub fn compute_encryption_key(
     password: &str,
     o_hash: &[u8],
@@ -72,18 +73,120 @@ pub fn compute_encryption_key(
     let padded = pad_password(password);
     hasher.update(padded);
     hasher.update(o_hash);
-
-    let p_bytes = p_flags.to_le_bytes();
-    hasher.update(p_bytes);
+    hasher.update(p_flags.to_le_bytes());
     hasher.update(id_first);
 
-    let digest = hasher.finalize();
-    let mut key = [0u8; 16];
-    key.copy_from_slice(&digest);
-    key
+    let mut digest: [u8; 16] = hasher.finalize().into();
+    // ISO 32000-1 Algorithm 2 step h: 50 additional MD5 rounds for R >= 3
+    for _ in 0..50 {
+        digest = Md5::digest(digest).into();
+    }
+    digest
 }
 
-/// Computes the 32-byte encryption key for Revision 5/6 standard security handler (ISO 32000-2 Clause 7.6.4).
+/// Computes the ISO 32000-2 §7.6.4.3.4 Algorithm 2.B hardened hash used by AES-256 Revision 6.
+pub fn compute_r6_hash(password: &[u8], salt: &[u8], user_key: &[u8]) -> [u8; 32] {
+    let pw = &password[..password.len().min(127)];
+    let mut h256 = Sha256::new();
+    h256.update(pw);
+    h256.update(salt);
+    h256.update(user_key);
+    let mut k: Vec<u8> = h256.finalize().to_vec();
+
+    let mut round: usize = 0;
+    loop {
+        let mut k1_single = Vec::with_capacity(pw.len() + k.len() + user_key.len());
+        k1_single.extend_from_slice(pw);
+        k1_single.extend_from_slice(&k);
+        k1_single.extend_from_slice(user_key);
+
+        let mut e = Vec::with_capacity(k1_single.len() * 64);
+        for _ in 0..64 {
+            e.extend_from_slice(&k1_single);
+        }
+
+        let key16: &[u8; 16] = k[0..16].try_into().expect("k >= 32 bytes");
+        let iv16: &[u8; 16] = k[16..32].try_into().expect("k >= 32 bytes");
+        encrypt_aes128_cbc_nopad(key16, iv16, &mut e);
+
+        // Sum first 16 bytes mod 3 (equivalent to 128-bit BE integer mod 3 since 256 ≡ 1 mod 3)
+        let mod3: usize = e[..16].iter().map(|&b| b as usize).sum::<usize>() % 3;
+        k = match mod3 {
+            0 => Sha256::digest(&e).to_vec(),
+            1 => Sha384::digest(&e).to_vec(),
+            _ => Sha512::digest(&e).to_vec(),
+        };
+
+        round += 1;
+        if round >= 64 && (*e.last().unwrap_or(&0) as usize) <= round - 32 {
+            break;
+        }
+    }
+
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&k[..32]);
+    k.zeroize();
+    out
+}
+
+/// Encrypts a multiple-of-16 buffer in place with AES-128-CBC (no padding).
+pub(crate) fn encrypt_aes128_cbc_nopad(key: &[u8; 16], iv: &[u8; 16], data: &mut [u8]) {
+    let mut enc = Aes128CbcEnc::new(key.into(), iv.into());
+    for chunk in data.chunks_exact_mut(16) {
+        enc.encrypt_block_mut(chunk.into());
+    }
+}
+
+/// Encrypts a 32-byte key with AES-256-CBC (zero IV, no padding) per ISO 32000-2 Alg. 8/9.
+pub(crate) fn encrypt_aes256_zero_iv_nopad(key: &[u8; 32], plaintext32: &[u8; 32]) -> [u8; 32] {
+    let mut buf = *plaintext32;
+    let mut enc = Aes256CbcEnc::new(key.into(), &[0u8; 16].into());
+    for chunk in buf.chunks_exact_mut(16) {
+        enc.encrypt_block_mut(chunk.into());
+    }
+    buf
+}
+
+/// Decrypts a 32-byte wrapped key with AES-256-CBC (zero IV, no padding) per ISO 32000-2 Alg. 8/9.
+pub(crate) fn decrypt_aes256_zero_iv_nopad(key: &[u8; 32], ct32: &[u8; 32]) -> [u8; 32] {
+    let mut buf = *ct32;
+    let mut dec = Aes256CbcDec::new(key.into(), &[0u8; 16].into());
+    for chunk in buf.chunks_exact_mut(16) {
+        dec.decrypt_block_mut(chunk.into());
+    }
+    buf
+}
+
+/// Encrypts a 16-byte `/Perms` block with AES-256-ECB (no padding) per ISO 32000-2 Alg. 10.
+pub(crate) fn encrypt_aes256_ecb_block(key: &[u8; 32], block16: &[u8; 16]) -> [u8; 16] {
+    let cipher = Aes256::new(key.into());
+    let mut block = (*block16).into();
+    cipher.encrypt_block(&mut block);
+    block.into()
+}
+
+/// Decrypts a 16-byte `/Perms` block with AES-256-ECB (no padding) per ISO 32000-2 Alg. 10.
+#[allow(dead_code)]
+pub(crate) fn decrypt_aes256_ecb_block(key: &[u8; 32], block16: &[u8; 16]) -> [u8; 16] {
+    let cipher = Aes256::new(key.into());
+    let mut block = (*block16).into();
+    cipher.decrypt_block(&mut block);
+    block.into()
+}
+
+/// Constant-time byte slice equality check.
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Computes the 32-byte key for AES-256 legacy helper (uses Algorithm 2.B with empty salt).
 pub fn compute_encryption_key_aes256(
     password: &str,
     o_hash: &[u8],
@@ -95,12 +198,8 @@ pub fn compute_encryption_key_aes256(
     hasher.update(o_hash);
     hasher.update(p_flags.to_le_bytes());
     hasher.update(id_first);
-    hasher.update(b"AESV3_REV6_KEY");
-
-    let digest = hasher.finalize();
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&digest);
-    key
+    let salt: [u8; 32] = hasher.finalize().into();
+    compute_r6_hash(password.as_bytes(), &salt[..8], &[])
 }
 
 /// Encrypts data using AES-128-CBC with PKCS#7 padding.

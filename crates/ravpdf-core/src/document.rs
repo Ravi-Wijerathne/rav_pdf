@@ -6,7 +6,7 @@ use crate::error::{PdfError, Result};
 use crate::object::{ObjectId, Object, PdfDictionary, PdfName, PdfStream};
 use crate::parser::{Parser, XRefEntry};
 use crate::writer::PdfWriter;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -93,25 +93,25 @@ impl PdfDocument {
 
     /// Loads and parses a PDF document from a byte buffer.
     pub fn load_from_bytes(data: &[u8]) -> Result<Self> {
-        // Validate header
-        if !data.starts_with(b"%PDF-") {
-            return Err(PdfError::InvalidHeader(
-                "Missing %PDF- header magic bytes".into(),
-            ));
-        }
+        // Scan first 1024 bytes for %PDF- header (ISO 32000-1 Appendix H / ISO 32000-2 Clause 7.5.2)
+        let header_window = &data[..1024.min(data.len())];
+        let pdf_pos = header_window
+            .windows(5)
+            .position(|w| w == b"%PDF-")
+            .ok_or_else(|| PdfError::InvalidHeader("Missing %PDF- header magic bytes".into()))?;
 
-        let header_str = String::from_utf8_lossy(&data[..8.min(data.len())]);
         let mut version = (1, 7);
-        if let Some(pos) = header_str.find("%PDF-") {
-            let ver_part = &header_str[pos + 5..];
-            if ver_part.len() >= 3 {
-                let major = ver_part.chars().next().and_then(|c| c.to_digit(10)).unwrap_or(1) as u8;
-                let minor = ver_part.chars().nth(2).and_then(|c| c.to_digit(10)).unwrap_or(7) as u8;
-                version = (major, minor);
-            }
+        let ver_bytes = &data[pdf_pos + 5..];
+        if ver_bytes.len() >= 3
+            && ver_bytes[0].is_ascii_digit()
+            && ver_bytes[1] == b'.'
+            && ver_bytes[2].is_ascii_digit()
+        {
+            version = (ver_bytes[0] - b'0', ver_bytes[2] - b'0');
         }
 
-        let parser = Parser::new(data);
+        let pdf_data = &data[pdf_pos..];
+        let parser = Parser::new(pdf_data);
         let startxref_offset = parser.find_startxref()?;
         let (xref_map, trailer) = parser.parse_xref_and_trailer(startxref_offset)?;
 
@@ -122,7 +122,7 @@ impl PdfDocument {
         for (&_id, entry) in &xref_map {
             match entry {
                 XRefEntry::Uncompressed { offset, .. } => {
-                    if *offset < data.len() {
+                    if *offset < pdf_data.len() {
                         if let Ok((parsed_id, obj)) = parser.parse_indirect_object_at(*offset) {
                             objects.insert(parsed_id, obj);
                         }
@@ -169,7 +169,7 @@ impl PdfDocument {
             info_id,
             objects,
             trailer,
-            original_bytes: Some(data.to_vec()),
+            original_bytes: Some(pdf_data.to_vec()),
             prev_startxref: Some(startxref_offset),
             dirty_objects: BTreeSet::new(),
         })
@@ -226,13 +226,22 @@ impl PdfDocument {
     /// Retrieves an ordered list of all Page object IDs by traversing the Pages tree hierarchy.
     pub fn page_ids(&self) -> Vec<ObjectId> {
         let mut ids = Vec::new();
+        let mut visited = HashSet::new();
         if let Some(pages_id) = self.pages_root_id() {
-            self.collect_page_ids(pages_id, &mut ids);
+            self.collect_page_ids(pages_id, &mut visited, &mut ids);
         }
         ids
     }
 
-    fn collect_page_ids(&self, node_id: ObjectId, out: &mut Vec<ObjectId>) {
+    fn collect_page_ids(
+        &self,
+        node_id: ObjectId,
+        visited: &mut HashSet<ObjectId>,
+        out: &mut Vec<ObjectId>,
+    ) {
+        if !visited.insert(node_id) {
+            return;
+        }
         if let Some(obj) = self.get_object(node_id) {
             if let Some(dict) = obj.as_dict() {
                 let node_type = dict.get_name("Type").unwrap_or("");
@@ -242,7 +251,7 @@ impl PdfDocument {
                     if let Some(kids) = dict.get_array("Kids") {
                         for kid in kids {
                             if let Some(kid_id) = kid.as_reference() {
-                                self.collect_page_ids(kid_id, out);
+                                self.collect_page_ids(kid_id, visited, out);
                             }
                         }
                     }
@@ -310,6 +319,16 @@ impl PdfDocument {
     }
 
     pub fn resolve_box(&self, page_dict: &PdfDictionary, box_name: &str) -> Option<[f64; 4]> {
+        let mut visited = HashSet::new();
+        self.resolve_box_inner(page_dict, box_name, &mut visited)
+    }
+
+    fn resolve_box_inner(
+        &self,
+        page_dict: &PdfDictionary,
+        box_name: &str,
+        visited: &mut HashSet<ObjectId>,
+    ) -> Option<[f64; 4]> {
         if let Some(arr) = page_dict.get_array(box_name) {
             if arr.len() >= 4 {
                 let x1 = arr[0].as_f64()?;
@@ -319,10 +338,13 @@ impl PdfDocument {
                 return Some([x1, y1, x2, y2]);
             }
         }
-        // Fallback to parent /Pages node
+        // Fallback to parent /Pages node with cycle guard (NFR-04.2)
         if let Some(parent_id) = page_dict.get_ref("Parent") {
+            if !visited.insert(parent_id) {
+                return None;
+            }
             if let Some(parent_dict) = self.get_object(parent_id).and_then(Object::as_dict) {
-                return self.resolve_box(parent_dict, box_name);
+                return self.resolve_box_inner(parent_dict, box_name, visited);
             }
         }
         None
@@ -330,18 +352,40 @@ impl PdfDocument {
 
     /// Resolves an inheritable integer property (e.g. /Rotate) searching upward through parent /Pages nodes (ISO 32000-1 Clause 7.7.3.3).
     pub fn resolve_i64(&self, page_dict: &PdfDictionary, key: &str) -> Option<i64> {
+        let mut visited = HashSet::new();
+        self.resolve_i64_inner(page_dict, key, &mut visited)
+    }
+
+    fn resolve_i64_inner(
+        &self,
+        page_dict: &PdfDictionary,
+        key: &str,
+        visited: &mut HashSet<ObjectId>,
+    ) -> Option<i64> {
         if let Some(val) = page_dict.get_i64(key) {
             return Some(val);
         }
         if let Some(parent_id) = page_dict.get_ref("Parent") {
+            if !visited.insert(parent_id) {
+                return None;
+            }
             if let Some(parent_dict) = self.get_object(parent_id).and_then(Object::as_dict) {
-                return self.resolve_i64(parent_dict, key);
+                return self.resolve_i64_inner(parent_dict, key, visited);
             }
         }
         None
     }
 
     fn resolve_resources(&self, page_dict: &PdfDictionary) -> Option<PdfDictionary> {
+        let mut visited = HashSet::new();
+        self.resolve_resources_inner(page_dict, &mut visited)
+    }
+
+    fn resolve_resources_inner(
+        &self,
+        page_dict: &PdfDictionary,
+        visited: &mut HashSet<ObjectId>,
+    ) -> Option<PdfDictionary> {
         if let Some(res) = page_dict.get_dict("Resources") {
             return Some(res.clone());
         }
@@ -350,10 +394,13 @@ impl PdfDocument {
                 return Some(res_dict.clone());
             }
         }
-        // Inherit from parent
+        // Inherit from parent with cycle guard (NFR-04.2)
         if let Some(parent_id) = page_dict.get_ref("Parent") {
+            if !visited.insert(parent_id) {
+                return None;
+            }
             if let Some(parent_dict) = self.get_object(parent_id).and_then(Object::as_dict) {
-                return self.resolve_resources(parent_dict);
+                return self.resolve_resources_inner(parent_dict, visited);
             }
         }
         None
@@ -469,9 +516,15 @@ impl PdfDocument {
         }
     }
 
-    /// Serializes this document into standard PDF bytes.
+    /// Serializes this document into standard PDF bytes preserving `self.version`.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
-        PdfWriter::write_document(&self.objects, self.root_id, self.info_id)
+        PdfWriter::write_document_with_version_and_trailer(
+            &self.objects,
+            self.root_id,
+            self.info_id,
+            self.version,
+            Some(&self.trailer),
+        )
     }
 
     /// Saves this document to a file path.
@@ -668,5 +721,52 @@ mod tests {
         assert_eq!(doc.page_count(), 1);
         let p = doc.get_page(0).expect("page 0");
         assert_eq!(p.media_box, [0.0, 0.0, 612.0, 792.0]);
+    }
+
+    #[test]
+    fn test_cyclic_pages_and_parent_do_not_overflow() {
+        let mut doc = PdfDocument::new();
+        let pages_id = doc.pages_root_id().unwrap();
+        let sub_pages_id = ObjectId::new(3, 0);
+        let page_id = ObjectId::new(4, 0);
+
+        // Root /Pages -> sub_pages -> root /Pages (cycle) plus a real Page
+        let mut root_pages = PdfDictionary::new();
+        root_pages.insert("Type", PdfName::new("Pages"));
+        root_pages.insert("Count", 1);
+        root_pages.insert("Kids", vec![Object::Reference(sub_pages_id), Object::Reference(page_id)]);
+        root_pages.insert("Parent", sub_pages_id);
+        doc.objects.insert(pages_id, Object::Dictionary(root_pages));
+
+        let mut sub_pages = PdfDictionary::new();
+        sub_pages.insert("Type", PdfName::new("Pages"));
+        sub_pages.insert("Count", 0);
+        sub_pages.insert("Kids", vec![Object::Reference(pages_id)]);
+        sub_pages.insert("Parent", pages_id);
+        doc.objects.insert(sub_pages_id, Object::Dictionary(sub_pages));
+
+        let mut page = PdfDictionary::new();
+        page.insert("Type", PdfName::new("Page"));
+        page.insert("Parent", pages_id);
+        doc.objects.insert(page_id, Object::Dictionary(page));
+
+        assert_eq!(doc.page_ids(), vec![page_id]);
+        let p = doc.get_page(0).expect("page 0");
+        assert_eq!(p.rotate, 0);
+        assert!(p.resources.is_none());
+    }
+
+    #[test]
+    fn test_offset_pdf_header_and_version_roundtrip() {
+        let mut doc = PdfDocument::new();
+        doc.version = (2, 0);
+        doc.add_blank_page(paper_sizes::A4.0, paper_sizes::A4.1);
+        let bytes = doc.to_bytes().expect("serialize PDF 2.0");
+        assert!(bytes.starts_with(b"%PDF-2.0\n"));
+
+        let mut with_prefix = b"leading-junk-bytes\n".to_vec();
+        with_prefix.extend_from_slice(&bytes);
+        let loaded = PdfDocument::load_from_bytes(&with_prefix).expect("load offset header PDF");
+        assert_eq!(loaded.version, (2, 0));
     }
 }

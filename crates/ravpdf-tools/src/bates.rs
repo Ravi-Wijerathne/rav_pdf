@@ -29,9 +29,10 @@ pub fn apply_bates_numbering(
         let x = width - 130.0;
         let y = 30.0; // 30 points above bottom edge
 
+        let escaped_bates = escape_pdf_literal(&bates_str);
         let bates_cmd = format!(
             "\nq\nBT\n/F_BATES 10 Tf\n0 0 0 rg\n{:.2} {:.2} Td\n({}) Tj\nET\nQ\n",
-            x, y, bates_str
+            x, y, escaped_bates
         );
 
         let stream_id = doc.next_object_id();
@@ -87,4 +88,37 @@ pub fn apply_bates_numbering(
     }
 
     Ok(())
+}
+
+fn escape_pdf_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '(' => out.push_str("\\("),
+            ')' => out.push_str("\\)"),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bates_escapes_pdf_literal_chars() {
+        let mut doc = PdfDocument::new();
+        doc.add_blank_page(612.0, 792.0);
+
+        apply_bates_numbering(&mut doc, "DOC(A)\\", 7, 4, ")\r\n")
+            .expect("apply bates");
+
+        let content = doc.get_page_content(0).expect("page content");
+        let content_str = String::from_utf8_lossy(&content);
+        assert!(content_str.contains(r"(DOC\(A\)\\0007\)\r\n) Tj"));
+    }
 }

@@ -206,6 +206,7 @@ pub fn add_bookmark(doc: &mut PdfDocument, title: &str, page_index: usize) -> Re
                 root_dict.insert("Outlines", new_id);
             }
         }
+        doc.mark_dirty(root_id);
         new_id
     };
 
@@ -251,6 +252,7 @@ pub fn add_bookmark(doc: &mut PdfDocument, title: &str, page_index: usize) -> Re
                 prev_dict.insert("Next", item_id);
             }
         }
+        doc.mark_dirty(prev_last_id);
     } else {
         // First item
         outlines_dict.insert("First", item_id);
@@ -258,6 +260,8 @@ pub fn add_bookmark(doc: &mut PdfDocument, title: &str, page_index: usize) -> Re
         outlines_dict.insert("Count", 1);
         doc.objects.insert(item_id, Object::Dictionary(item_dict));
     }
+    doc.mark_dirty(outlines_id);
+    doc.mark_dirty(item_id);
 
     Ok(item_id)
 }
@@ -422,5 +426,21 @@ mod tests {
         assert_eq!(bookmarks.len(), 2);
         assert_eq!(bookmarks[0].title, "Section 1: Setup");
         assert_eq!(bookmarks[1].title, "Section 2: Results");
+    }
+
+    #[test]
+    fn test_add_bookmark_survives_incremental_save() {
+        let mut doc = PdfDocument::new();
+        doc.add_blank_page(612.0, 792.0);
+        let initial_bytes = doc.to_bytes().expect("initial bytes");
+
+        let mut loaded = PdfDocument::load_from_bytes(&initial_bytes).expect("load");
+        add_bookmark(&mut loaded, "Saved Incrementally", 0).expect("add bookmark");
+        let inc_bytes = loaded.save_incremental().expect("incremental save");
+
+        let reloaded = PdfDocument::load_from_bytes(&inc_bytes).expect("reload");
+        let bms = get_document_bookmarks(&reloaded).expect("get bookmarks");
+        assert_eq!(bms.len(), 1);
+        assert_eq!(bms[0].title, "Saved Incrementally");
     }
 }

@@ -397,6 +397,14 @@ impl Annotation {
 
     /// Deserializes an annotation from a PDF dictionary.
     pub fn from_dictionary(id: ObjectId, dict: &PdfDictionary) -> Option<Self> {
+        Self::from_dictionary_with_pages(id, dict, &[])
+    }
+
+    fn from_dictionary_with_pages(
+        id: ObjectId,
+        dict: &PdfDictionary,
+        page_ids: &[ObjectId],
+    ) -> Option<Self> {
         let subtype = dict.get_name("Subtype")?;
         let stamp_name = dict.get_name("Name").map(|s| s.to_string());
 
@@ -413,25 +421,27 @@ impl Annotation {
                 .unwrap_or(0.0);
 
             let action = if let Some(Object::Dictionary(a_dict)) = dict.get("A") {
-                let s = a_dict.get_name("S").unwrap_or("");
+                let s = a_dict.get_name("S")?;
                 if s == "URI" {
-                    LinkAction::Uri(a_dict.get_str("URI").unwrap_or_default())
+                    LinkAction::Uri(a_dict.get_str("URI")?)
                 } else if s == "GoTo" {
-                    let page_idx = if let Some(Object::Array(d_arr)) = a_dict.get("D") {
-                        d_arr.first().and_then(Object::as_i64).unwrap_or(0).max(0) as usize
+                    let d_arr = a_dict.get_array("D")?;
+                    let first = d_arr.first()?;
+                    let page_idx = if let Some(page_ref) = first.as_reference() {
+                        page_ids.iter().position(|&pid| pid == page_ref)?
                     } else {
-                        0
+                        first.as_i64()?.max(0) as usize
                     };
                     LinkAction::GoToPage(page_idx)
                 } else if s == "Launch" {
-                    LinkAction::OpenFile(a_dict.get_str("F").unwrap_or_default())
+                    LinkAction::OpenFile(a_dict.get_str("F")?)
                 } else if s == "JavaScript" {
-                    LinkAction::JavaScript(a_dict.get_str("JS").unwrap_or_default())
+                    LinkAction::JavaScript(a_dict.get_str("JS")?)
                 } else if s == "SubmitForm" {
                     let url = if let Some(Object::Dictionary(f_dict)) = a_dict.get("F") {
-                        f_dict.get_str("F").unwrap_or_default()
+                        f_dict.get_str("F")?
                     } else {
-                        a_dict.get_str("F").unwrap_or_default()
+                        a_dict.get_str("F")?
                     };
                     let flags = a_dict.get_i64("Flags").unwrap_or(0).max(0) as u32;
                     LinkAction::SubmitForm { url, flags }
@@ -449,21 +459,23 @@ impl Annotation {
                     let exclude = (flags & 1) != 0;
                     LinkAction::ResetForm { fields, exclude }
                 } else {
-                    LinkAction::Uri("https://".into())
+                    return None;
                 }
-            } else if let Some(dest) = dict.get("Dest") {
-                match dest {
+            } else {
+                match dict.get("Dest")? {
                     Object::Array(d_arr) => {
-                        let page_idx =
-                            d_arr.first().and_then(Object::as_i64).unwrap_or(0).max(0) as usize;
+                        let first = d_arr.first()?;
+                        let page_idx = if let Some(page_ref) = first.as_reference() {
+                            page_ids.iter().position(|&pid| pid == page_ref)?
+                        } else {
+                            first.as_i64()?.max(0) as usize
+                        };
                         LinkAction::GoToPage(page_idx)
                     }
                     Object::String(s) => LinkAction::Named(s.to_string_lossy()),
                     Object::Name(n) => LinkAction::Named(n.as_str().to_string()),
-                    _ => LinkAction::Uri("https://".into()),
+                    _ => return None,
                 }
-            } else {
-                LinkAction::Uri("https://".into())
             };
 
             AnnotationType::Link {
@@ -546,11 +558,19 @@ pub fn get_page_annotations(doc: &PdfDocument, page_index: usize) -> Result<Vec<
 
     let mut annotations = Vec::new();
 
-    if let Some(annots_arr) = page_dict.get_array("Annots") {
-        for item in annots_arr {
+    let annots_arr = match page_dict.get("Annots") {
+        Some(Object::Array(arr)) => Some(arr.as_slice()),
+        Some(Object::Reference(arr_id)) => doc.objects.get(arr_id).and_then(Object::as_array),
+        _ => None,
+    };
+
+    if let Some(arr) = annots_arr {
+        for item in arr {
             if let Some(annot_id) = item.as_reference() {
                 if let Some(annot_dict) = doc.objects.get(&annot_id).and_then(Object::as_dict) {
-                    if let Some(annot) = Annotation::from_dictionary(annot_id, annot_dict) {
+                    if let Some(annot) =
+                        Annotation::from_dictionary_with_pages(annot_id, annot_dict, &page_ids)
+                    {
                         annotations.push(annot);
                     }
                 }
@@ -573,26 +593,66 @@ pub fn add_annotation_to_page(
         .ok_or_else(|| PdfError::InvalidStructure(format!("Page {} out of range", page_index)))?;
 
     let annot_id = doc.next_object_id();
-    let annot_dict = annot.to_dictionary();
+    let mut annot_dict = annot.to_dictionary();
+    // Resolve GoToPage target index into an indirect page object reference per ISO 32000-1
+    if let AnnotationType::Link {
+        action: LinkAction::GoToPage(target_page),
+        ..
+    } = annot.annot_type
+    {
+        if let Some(&target_page_id) = page_ids.get(target_page) {
+            if let Some(Object::Dictionary(ref mut a_dict)) = annot_dict.get_mut("A") {
+                a_dict.insert(
+                    "D",
+                    vec![
+                        Object::Reference(target_page_id),
+                        Object::Name(PdfName::new("Fit")),
+                    ],
+                );
+            }
+        }
+    }
     doc.objects.insert(annot_id, Object::Dictionary(annot_dict));
 
-    // Append to page's /Annots array
-    let page_obj = doc
+    // Append to page's /Annots array (direct or indirect)
+    let indirect_annots_id = doc
         .objects
-        .get_mut(&page_id)
-        .ok_or(PdfError::ObjectNotFound(page_id.number, page_id.generation))?;
+        .get(&page_id)
+        .and_then(Object::as_dict)
+        .and_then(|d| d.get("Annots"))
+        .and_then(Object::as_reference);
 
-    let page_dict = page_obj
-        .as_dict_mut()
-        .ok_or_else(|| PdfError::InvalidStructure("Expected page dictionary".into()))?;
+    if let Some(arr_id) = indirect_annots_id {
+        let arr_obj = doc
+            .objects
+            .get_mut(&arr_id)
+            .ok_or(PdfError::ObjectNotFound(arr_id.number, arr_id.generation))?;
+        match arr_obj {
+            Object::Array(ref mut arr) => arr.push(Object::Reference(annot_id)),
+            _ => {
+                return Err(PdfError::InvalidStructure(
+                    "Indirect /Annots does not resolve to an array".into(),
+                ))
+            }
+        }
+    } else {
+        let page_obj = doc
+            .objects
+            .get_mut(&page_id)
+            .ok_or(PdfError::ObjectNotFound(page_id.number, page_id.generation))?;
 
-    let annots = page_dict
-        .map
-        .entry(PdfName::new("Annots"))
-        .or_insert_with(|| Object::Array(Vec::new()));
+        let page_dict = page_obj
+            .as_dict_mut()
+            .ok_or_else(|| PdfError::InvalidStructure("Expected page dictionary".into()))?;
 
-    if let Object::Array(arr) = annots {
-        arr.push(Object::Reference(annot_id));
+        let annots = page_dict
+            .map
+            .entry(PdfName::new("Annots"))
+            .or_insert_with(|| Object::Array(Vec::new()));
+
+        if let Object::Array(arr) = annots {
+            arr.push(Object::Reference(annot_id));
+        }
     }
 
     Ok(annot_id)
@@ -846,6 +906,7 @@ pub fn import_annotations_from_xfdf(doc: &mut PdfDocument, xfdf_content: &str) -
         "text",
         "highlight",
         "underline",
+        "squiggly",
         "strikeout",
         "freetext",
         "square",
@@ -984,4 +1045,100 @@ fn extract_xml_inner<'a>(block: &'a str, tag_name: &str) -> Option<&'a str> {
     let rest = &block[start..];
     let end = rest.find(&close)?;
     Some(rest[..end].trim())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_xfdf_roundtrip_includes_squiggly() {
+        let mut doc = PdfDocument::new();
+        doc.add_blank_page(612.0, 792.0);
+        let mut sq = Annotation::new(AnnotationType::Squiggly, [10.0, 20.0, 100.0, 40.0]);
+        sq.contents = Some("typo here".into());
+        add_annotation_to_page(&mut doc, 0, &sq).expect("add squiggly");
+
+        let xfdf = export_annotations_to_xfdf(&doc).expect("export");
+        assert!(xfdf.contains("<squiggly "));
+
+        let mut target = PdfDocument::new();
+        target.add_blank_page(612.0, 792.0);
+        let count = import_annotations_from_xfdf(&mut target, &xfdf).expect("import");
+        assert_eq!(count, 1);
+        let annots = get_page_annotations(&target, 0).expect("get annots");
+        assert_eq!(annots.len(), 1);
+        assert_eq!(annots[0].annot_type, AnnotationType::Squiggly);
+        assert_eq!(annots[0].contents.as_deref(), Some("typo here"));
+    }
+
+    #[test]
+    fn test_goto_link_writes_page_ref_and_unknown_link_returns_none() {
+        let mut doc = PdfDocument::new();
+        doc.add_blank_page(612.0, 792.0);
+        doc.add_blank_page(612.0, 792.0);
+        let target_page_id = doc.page_ids()[1];
+
+        let link = Annotation::new_link_goto([50.0, 50.0, 150.0, 70.0], 1);
+        let id = add_annotation_to_page(&mut doc, 0, &link).expect("add goto link");
+        let dict = doc.objects.get(&id).unwrap().as_dict().unwrap();
+        let d_arr = dict.get_dict("A").unwrap().get_array("D").unwrap();
+        assert_eq!(d_arr[0].as_reference(), Some(target_page_id));
+        assert_eq!(d_arr[1].as_name(), Some("Fit"));
+
+        let loaded = get_page_annotations(&doc, 0).expect("get annotations");
+        assert_eq!(loaded.len(), 1);
+        assert!(matches!(
+            loaded[0].annot_type,
+            AnnotationType::Link {
+                action: LinkAction::GoToPage(1),
+                ..
+            }
+        ));
+
+        let mut bogus = PdfDictionary::new();
+        bogus.insert("Type", PdfName::new("Annot"));
+        bogus.insert("Subtype", PdfName::new("Link"));
+        bogus.insert(
+            "Rect",
+            vec![
+                Object::Real(0.0),
+                Object::Real(0.0),
+                Object::Real(10.0),
+                Object::Real(10.0),
+            ],
+        );
+        assert!(Annotation::from_dictionary(ObjectId::new(99, 0), &bogus).is_none());
+
+        let mut unknown_action = bogus.clone();
+        let mut act = PdfDictionary::new();
+        act.insert("S", PdfName::new("UnknownAction"));
+        unknown_action.insert("A", Object::Dictionary(act));
+        assert!(Annotation::from_dictionary(ObjectId::new(100, 0), &unknown_action).is_none());
+    }
+
+    #[test]
+    fn test_indirect_annots_array_supported() {
+        let mut doc = PdfDocument::new();
+        doc.add_blank_page(612.0, 792.0);
+        let arr_id = doc.next_object_id();
+        doc.objects.insert(arr_id, Object::Array(Vec::new()));
+        let page_id = doc.page_ids()[0];
+        doc.objects
+            .get_mut(&page_id)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .insert("Annots", arr_id);
+
+        let note = Annotation::new(AnnotationType::Text, [10.0, 10.0, 30.0, 30.0]);
+        let note_id = add_annotation_to_page(&mut doc, 0, &note).expect("add to indirect annots");
+        let arr = doc.objects.get(&arr_id).unwrap().as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0].as_reference(), Some(note_id));
+
+        let annots = get_page_annotations(&doc, 0).expect("read indirect annots");
+        assert_eq!(annots.len(), 1);
+        assert_eq!(annots[0].annot_type, AnnotationType::Text);
+    }
 }

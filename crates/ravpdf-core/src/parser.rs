@@ -34,6 +34,9 @@ impl XRefEntry {
 
 pub type XRefMap = BTreeMap<ObjectId, XRefEntry>;
 
+/// Maximum nesting depth for recursive array/dictionary parsing (NFR-04.2).
+const MAX_PARSE_DEPTH: usize = 128;
+
 pub struct Parser<'a> {
     data: &'a [u8],
 }
@@ -45,6 +48,17 @@ impl<'a> Parser<'a> {
 
     /// Parses an object at the current lexer position.
     pub fn parse_object(&self, lexer: &mut Lexer<'a>) -> Result<Object> {
+        self.parse_object_with_depth(lexer, 0)
+    }
+
+    fn parse_object_with_depth(&self, lexer: &mut Lexer<'a>, depth: usize) -> Result<Object> {
+        if depth > MAX_PARSE_DEPTH {
+            return Err(PdfError::ParseError(format!(
+                "Maximum object nesting depth ({}) exceeded",
+                MAX_PARSE_DEPTH
+            )));
+        }
+
         let token = lexer.next_token()?;
 
         match token {
@@ -60,7 +74,25 @@ impl<'a> Parser<'a> {
                 if let Ok(Token::Integer(gen)) = lexer.next_token() {
                     if let Ok(Token::Keyword(r)) = lexer.next_token() {
                         if r == "R" {
-                            return Ok(Object::Reference(ObjectId::new(val as u32, gen as u16)));
+                            if val < 0 || gen < 0 {
+                                return Err(PdfError::ParseError(format!(
+                                    "Negative indirect reference identifier: {} {} R",
+                                    val, gen
+                                )));
+                            }
+                            let num = u32::try_from(val).map_err(|_| {
+                                PdfError::ParseError(format!(
+                                    "Indirect reference object number out of range: {}",
+                                    val
+                                ))
+                            })?;
+                            let gen_u16 = u16::try_from(gen).map_err(|_| {
+                                PdfError::ParseError(format!(
+                                    "Indirect reference generation number out of range: {}",
+                                    gen
+                                ))
+                            })?;
+                            return Ok(Object::Reference(ObjectId::new(num, gen_u16)));
                         }
                     }
                 }
@@ -72,9 +104,9 @@ impl<'a> Parser<'a> {
             Token::StringLiteral(bytes) => Ok(Object::String(PdfString::from_bytes(bytes))),
             Token::HexString(bytes) => Ok(Object::String(PdfString::from_hex(bytes))),
             Token::Name(name) => Ok(Object::Name(PdfName::new(name))),
-            Token::ArrayOpen => self.parse_array(lexer),
+            Token::ArrayOpen => self.parse_array(lexer, depth + 1),
             Token::DictOpen => {
-                let dict = self.parse_dictionary(lexer)?;
+                let dict = self.parse_dictionary(lexer, depth + 1)?;
 
                 // Check if this dictionary is followed by a `stream` keyword
                 let saved_pos = lexer.pos();
@@ -95,7 +127,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses an array: `[ item1 item2 ... ]`
-    fn parse_array(&self, lexer: &mut Lexer<'a>) -> Result<Object> {
+    fn parse_array(&self, lexer: &mut Lexer<'a>, depth: usize) -> Result<Object> {
         let mut items = Vec::new();
 
         loop {
@@ -105,7 +137,7 @@ impl<'a> Parser<'a> {
                 break;
             }
 
-            let item = self.parse_object(lexer)?;
+            let item = self.parse_object_with_depth(lexer, depth)?;
             items.push(item);
         }
 
@@ -113,7 +145,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Parses a dictionary: `<< /Key1 Val1 /Key2 Val2 ... >>`
-    fn parse_dictionary(&self, lexer: &mut Lexer<'a>) -> Result<PdfDictionary> {
+    fn parse_dictionary(&self, lexer: &mut Lexer<'a>, depth: usize) -> Result<PdfDictionary> {
         let mut dict = PdfDictionary::new();
 
         loop {
@@ -138,7 +170,7 @@ impl<'a> Parser<'a> {
                 }
             };
 
-            let val = self.parse_object(lexer)?;
+            let val = self.parse_object_with_depth(lexer, depth)?;
             dict.insert(key, val);
         }
 
@@ -206,7 +238,12 @@ impl<'a> Parser<'a> {
         let mut lexer = Lexer::new_at(self.data, offset);
 
         let num = match lexer.next_token()? {
-            Token::Integer(n) => n as u32,
+            Token::Integer(n) => u32::try_from(n).map_err(|_| {
+                PdfError::ParseError(format!(
+                    "Object number out of range at offset {}: {}",
+                    offset, n
+                ))
+            })?,
             other => {
                 return Err(PdfError::ParseError(format!(
                     "Expected object number at offset {}, found {}",
@@ -216,7 +253,12 @@ impl<'a> Parser<'a> {
         };
 
         let gen = match lexer.next_token()? {
-            Token::Integer(g) => g as u16,
+            Token::Integer(g) => u16::try_from(g).map_err(|_| {
+                PdfError::ParseError(format!(
+                    "Generation number out of range at offset {}: {}",
+                    offset, g
+                ))
+            })?,
             other => {
                 return Err(PdfError::ParseError(format!(
                     "Expected generation number at offset {}, found {}",
@@ -254,7 +296,12 @@ impl<'a> Parser<'a> {
             let abs_pos = (self.data.len() - search_window) + idx + marker.len();
             let mut lexer = Lexer::new_at(self.data, abs_pos);
             match lexer.next_token()? {
-                Token::Integer(offset) => Ok(offset as usize),
+                Token::Integer(offset) => usize::try_from(offset).map_err(|_| {
+                    PdfError::InvalidXRef(format!(
+                        "startxref offset out of range: {}",
+                        offset
+                    ))
+                }),
                 other => Err(PdfError::InvalidXRef(format!(
                     "Expected startxref offset, found {}",
                     other
@@ -297,13 +344,21 @@ impl<'a> Parser<'a> {
             }
             Token::Integer(num) => {
                 // XRef stream: N G obj << /Type /XRef ... >> stream ... endstream
+                let num_u32 = u32::try_from(num).map_err(|_| {
+                    PdfError::InvalidXRef(format!("Invalid XRef stream object number: {}", num))
+                })?;
                 let gen = match lexer.next_token()? {
-                    Token::Integer(g) => g as u16,
+                    Token::Integer(g) => u16::try_from(g).map_err(|_| {
+                        PdfError::InvalidXRef(format!(
+                            "Invalid XRef stream generation number: {}",
+                            g
+                        ))
+                    })?,
                     _ => return Err(PdfError::InvalidXRef("Invalid XRef stream header".into())),
                 };
                 let _ = lexer.next_token(); // consume 'obj'
                 let obj = self.parse_object(&mut lexer)?;
-                self.parse_xref_stream(ObjectId::new(num as u32, gen), obj, visited)
+                self.parse_xref_stream(ObjectId::new(num_u32, gen), obj, visited)
             }
             other => Err(PdfError::InvalidXRef(format!(
                 "Expected 'xref' or XRef stream object, found {}",
@@ -345,7 +400,9 @@ impl<'a> Parser<'a> {
                         }
                     };
                     let count = match lexer.next_token()? {
-                        Token::Integer(c) if c >= 0 => c as usize,
+                        Token::Integer(c) if c >= 0 => usize::try_from(c).map_err(|_| {
+                            PdfError::InvalidXRef("XRef section count exceeds usize".into())
+                        })?,
                         Token::Integer(_) => {
                             return Err(PdfError::InvalidXRef(
                                 "Negative xref section count".into(),
@@ -369,7 +426,12 @@ impl<'a> Parser<'a> {
                             }
                         };
                         let offset = match lexer.next_token()? {
-                            Token::Integer(off) => off as usize,
+                            Token::Integer(off) => usize::try_from(off).map_err(|_| {
+                                PdfError::InvalidXRef(format!(
+                                    "XRef entry offset out of range: {}",
+                                    off
+                                ))
+                            })?,
                             other => {
                                 return Err(PdfError::InvalidXRef(format!(
                                     "Expected xref entry offset, found {}",
@@ -378,7 +440,12 @@ impl<'a> Parser<'a> {
                             }
                         };
                         let gen = match lexer.next_token()? {
-                            Token::Integer(g) => g as u16,
+                            Token::Integer(g) => u16::try_from(g).map_err(|_| {
+                                PdfError::InvalidXRef(format!(
+                                    "XRef entry generation out of range: {}",
+                                    g
+                                ))
+                            })?,
                             other => {
                                 return Err(PdfError::InvalidXRef(format!(
                                     "Expected xref entry gen, found {}",
@@ -427,31 +494,59 @@ impl<'a> Parser<'a> {
         };
 
         // If /Prev exists, recursively merge earlier xref entries (incremental saves)
+        self.merge_prev_xref(&mut xref_map, &mut tombstoned, &mut trailer_dict, visited)?;
+
+        Ok((xref_map, trailer_dict))
+    }
+
+    fn merge_prev_xref(
+        &self,
+        xref_map: &mut XRefMap,
+        tombstoned: &mut BTreeSet<u32>,
+        trailer_dict: &mut PdfDictionary,
+        visited: &mut HashSet<usize>,
+    ) -> Result<()> {
         if let Some(prev_offset) = trailer_dict.get_i64("Prev") {
-            if prev_offset > 0 && (prev_offset as usize) < self.data.len() {
-                if let Ok((prev_map, prev_trailer)) =
-                    self.parse_xref_and_trailer_inner(prev_offset as usize, visited)
-                {
-                    // ISO 32000-1 Section 7.5.6: For each object number, the entry from the most
-                    // recent cross-reference section takes precedence over older entries.
-                    let mut seen_numbers: BTreeSet<u32> = xref_map.keys().map(|k| k.number).collect();
-                    seen_numbers.extend(&tombstoned);
-                    for (id, entry) in prev_map {
-                        if seen_numbers.insert(id.number) {
-                            xref_map.insert(id, entry);
-                        }
-                    }
-                    // ISO 32000-1 Section 7.5.5: Inherit earlier trailer entries if not overridden
-                    for (key, val) in prev_trailer.map.iter() {
-                        if !trailer_dict.map.contains_key(key) && key.as_str() != "Prev" {
-                            trailer_dict.map.insert(key.clone(), val.clone());
+            if prev_offset > 0 {
+                if let Ok(prev_usize) = usize::try_from(prev_offset) {
+                    if prev_usize < self.data.len() {
+                        match self.parse_xref_and_trailer_inner(prev_usize, visited) {
+                            Ok((prev_map, prev_trailer)) => {
+                                // ISO 32000-1 Section 7.5.6: Most recent xref entry takes precedence.
+                                let mut seen_numbers: BTreeSet<u32> =
+                                    xref_map.keys().map(|k| k.number).collect();
+                                seen_numbers.extend(tombstoned.iter().copied());
+                                for (id, entry) in prev_map {
+                                    if seen_numbers.insert(id.number) {
+                                        xref_map.insert(id, entry);
+                                    }
+                                }
+                                // ISO 32000-1 Section 7.5.5: Inherit earlier trailer entries if not overridden.
+                                for (key, val) in &prev_trailer.map {
+                                    if !trailer_dict.map.contains_key(key)
+                                        && key.as_str() != "Prev"
+                                    {
+                                        trailer_dict.map.insert(key.clone(), val.clone());
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                if matches!(e, PdfError::InvalidXRef(ref msg) if msg.contains("Circular /Prev"))
+                                {
+                                    return Err(e);
+                                }
+                                tracing::warn!(
+                                    "Failed to parse earlier /Prev xref section at {}: {}",
+                                    prev_usize,
+                                    e
+                                );
+                            }
                         }
                     }
                 }
             }
         }
-
-        Ok((xref_map, trailer_dict))
+        Ok(())
     }
 
     /// Parses an ISO 32000-1 Section 7.5.8 Cross-Reference Stream (`/Type /XRef`).
@@ -486,9 +581,12 @@ impl<'a> Parser<'a> {
             ));
         }
 
-        let w0 = w0_val as usize;
-        let w1 = w1_val as usize;
-        let w2 = w2_val as usize;
+        let w0 = usize::try_from(w0_val)
+            .map_err(|_| PdfError::InvalidXRef("XRef stream /W[0] exceeds usize".into()))?;
+        let w1 = usize::try_from(w1_val)
+            .map_err(|_| PdfError::InvalidXRef("XRef stream /W[1] exceeds usize".into()))?;
+        let w2 = usize::try_from(w2_val)
+            .map_err(|_| PdfError::InvalidXRef("XRef stream /W[2] exceeds usize".into()))?;
 
         let entry_size = match w0.checked_add(w1).and_then(|sum| sum.checked_add(w2)) {
             Some(sum) if sum > 0 => sum,
@@ -560,11 +658,11 @@ impl<'a> Parser<'a> {
                 let entry_type = if w0 == 0 {
                     1 // Default entry type is 1
                 } else {
-                    read_big_endian_uint(&entry[..w0])
+                    read_big_endian_uint(&entry[..w0])?
                 };
 
-                let f1 = read_big_endian_uint(&entry[w0..w0 + w1]);
-                let f2 = read_big_endian_uint(&entry[w0 + w1..entry_size]);
+                let f1 = read_big_endian_uint(&entry[w0..w0 + w1])?;
+                let f2 = read_big_endian_uint(&entry[w0 + w1..entry_size])?;
 
                 let obj_num = match u32::try_from(i).ok().and_then(|idx| start_id.checked_add(idx)) {
                     Some(num) => num,
@@ -582,8 +680,12 @@ impl<'a> Parser<'a> {
                     }
                     1 => {
                         // Uncompressed object at byte offset f1, generation f2
-                        let offset = f1 as usize;
-                        let gen = f2 as u16;
+                        let offset = usize::try_from(f1).map_err(|_| {
+                            PdfError::InvalidXRef("XRef stream offset exceeds usize".into())
+                        })?;
+                        let gen = u16::try_from(f2).map_err(|_| {
+                            PdfError::InvalidXRef("XRef stream generation exceeds u16".into())
+                        })?;
                         xref_map.insert(
                             ObjectId::new(obj_num, gen),
                             XRefEntry::Uncompressed {
@@ -595,8 +697,14 @@ impl<'a> Parser<'a> {
                     2 => {
                         // Compressed object inside object stream f1 at index f2
                         // ISO 32000-1 7.5.8: Generation number of compressed objects is implicitly 0
-                        let container_obj_num = f1 as u32;
-                        let index_in_stream = f2 as usize;
+                        let container_obj_num = u32::try_from(f1).map_err(|_| {
+                            PdfError::InvalidXRef(
+                                "XRef stream container object number exceeds u32".into(),
+                            )
+                        })?;
+                        let index_in_stream = usize::try_from(f2).map_err(|_| {
+                            PdfError::InvalidXRef("XRef stream object index exceeds usize".into())
+                        })?;
                         xref_map.insert(
                             ObjectId::new(obj_num, 0),
                             XRefEntry::Compressed {
@@ -611,28 +719,7 @@ impl<'a> Parser<'a> {
         }
 
         // Follow /Prev if present
-        if let Some(prev_offset) = dict.get_i64("Prev") {
-            if prev_offset > 0 && (prev_offset as usize) < self.data.len() {
-                if let Ok((prev_map, prev_trailer)) =
-                    self.parse_xref_and_trailer_inner(prev_offset as usize, visited)
-                {
-                    // ISO 32000-1 Section 7.5.6 precedence
-                    let mut seen_numbers: BTreeSet<u32> = xref_map.keys().map(|k| k.number).collect();
-                    seen_numbers.extend(&tombstoned);
-                    for (id, entry) in prev_map {
-                        if seen_numbers.insert(id.number) {
-                            xref_map.insert(id, entry);
-                        }
-                    }
-                    // Inherit earlier trailer entries if not overridden
-                    for (key, val) in prev_trailer.map.iter() {
-                        if !dict.map.contains_key(key) && key.as_str() != "Prev" {
-                            dict.map.insert(key.clone(), val.clone());
-                        }
-                    }
-                }
-            }
-        }
+        self.merge_prev_xref(&mut xref_map, &mut tombstoned, &mut dict, visited)?;
 
         Ok((xref_map, dict))
     }
@@ -662,11 +749,13 @@ impl<'a> Parser<'a> {
             return Ok(Vec::new());
         }
 
-        let first = stream_obj
+        let first_i64 = stream_obj
             .dict
             .get_i64("First")
-            .ok_or_else(|| PdfError::InvalidStructure("Missing /First in /ObjStm stream".into()))?
-            as usize;
+            .ok_or_else(|| PdfError::InvalidStructure("Missing /First in /ObjStm stream".into()))?;
+        let first = usize::try_from(first_i64).map_err(|_| {
+            PdfError::InvalidStructure(format!("Invalid /First in /ObjStm stream: {}", first_i64))
+        })?;
 
         let decoded = stream_obj.decode()?;
         if first > decoded.len() {
@@ -677,18 +766,20 @@ impl<'a> Parser<'a> {
             )));
         }
 
+        let n_usize = usize::try_from(n).map_err(|_| {
+            PdfError::InvalidStructure(format!("/N exceeds usize in /ObjStm stream: {}", n))
+        })?;
         let mut header_lexer = Lexer::new(&decoded[..first]);
-        let mut pairs = Vec::with_capacity((n as usize).min(65536));
+        let mut pairs = Vec::with_capacity(n_usize.min(65536));
 
-        for _ in 0..n {
+        for _ in 0..n_usize {
             let obj_num = match header_lexer.next_token()? {
-                Token::Integer(num) if num >= 0 => num as u32,
-                Token::Integer(num) => {
-                    return Err(PdfError::ParseError(format!(
-                        "Negative object number in /ObjStm header: {}",
+                Token::Integer(num) => u32::try_from(num).map_err(|_| {
+                    PdfError::ParseError(format!(
+                        "Object number out of range in /ObjStm header: {}",
                         num
-                    )))
-                }
+                    ))
+                })?,
                 other => {
                     return Err(PdfError::ParseError(format!(
                         "Expected object number integer in /ObjStm header, found {}",
@@ -698,13 +789,12 @@ impl<'a> Parser<'a> {
             };
 
             let rel_offset = match header_lexer.next_token()? {
-                Token::Integer(off) if off >= 0 => off as usize,
-                Token::Integer(off) => {
-                    return Err(PdfError::ParseError(format!(
-                        "Negative relative offset in /ObjStm header: {}",
+                Token::Integer(off) => usize::try_from(off).map_err(|_| {
+                    PdfError::ParseError(format!(
+                        "Relative offset out of range in /ObjStm header: {}",
                         off
-                    )))
-                }
+                    ))
+                })?,
                 other => {
                     return Err(PdfError::ParseError(format!(
                         "Expected offset integer in /ObjStm header, found {}",
@@ -750,12 +840,18 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn read_big_endian_uint(bytes: &[u8]) -> u64 {
+fn read_big_endian_uint(bytes: &[u8]) -> Result<u64> {
+    if bytes.len() > 8 {
+        return Err(PdfError::InvalidXRef(format!(
+            "XRef stream field width {} exceeds 8 bytes",
+            bytes.len()
+        )));
+    }
     let mut val = 0u64;
     for &b in bytes {
         val = (val << 8) | (b as u64);
     }
-    val
+    Ok(val)
 }
 
 #[cfg(test)]
@@ -940,5 +1036,69 @@ mod tests {
         let raw_overflow = b"1 0 obj\n<< /Type /XRef /Size 10 /W [1 1 0] /Index [4294967295 5] >>\nstream\n\x01\x00\x01\x00endstream\nendobj\nstartxref\n0\n%%EOF";
         let p_overflow = Parser::new(raw_overflow);
         assert!(matches!(p_overflow.parse_xref_and_trailer(0), Err(PdfError::InvalidXRef(_))));
+    }
+
+    #[test]
+    fn test_parse_object_depth_limit() {
+        let depth = MAX_PARSE_DEPTH + 10;
+        let mut nested = vec![b'['; depth];
+        nested.push(b'1');
+        nested.extend(vec![b']'; depth]);
+
+        let parser = Parser::new(&nested);
+        let mut lexer = Lexer::new(&nested);
+        assert!(matches!(
+            parser.parse_object(&mut lexer),
+            Err(PdfError::ParseError(_))
+        ));
+    }
+
+    #[test]
+    fn test_parse_object_rejects_negative_and_overflow_reference() {
+        for raw in [b"-1 0 R".as_slice(), b"1 -2 R".as_slice(), b"5000000000 0 R".as_slice()] {
+            let parser = Parser::new(raw);
+            let mut lexer = Lexer::new(raw);
+            assert!(matches!(
+                parser.parse_object(&mut lexer),
+                Err(PdfError::ParseError(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn test_read_big_endian_uint_rejects_wide_field() {
+        let nine = [0u8; 9];
+        assert!(matches!(
+            read_big_endian_uint(&nine),
+            Err(PdfError::InvalidXRef(_))
+        ));
+        assert_eq!(read_big_endian_uint(&[0x01, 0x02]).unwrap(), 0x0102);
+    }
+
+    #[test]
+    fn test_circular_prev_returns_error() {
+        let mut buf = b"%PDF-1.7\n".to_vec();
+        let a_pos = buf.len();
+        let template =
+            "xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 1 /Prev 0000000000 /Root 1 0 R >>\n";
+        let b_pos = a_pos + template.len();
+        buf.extend_from_slice(
+            format!(
+                "xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 1 /Prev {:010} /Root 1 0 R >>\n",
+                b_pos
+            )
+            .as_bytes(),
+        );
+        buf.extend_from_slice(
+            format!(
+                "xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Size 1 /Prev {} /Root 1 0 R >>\n",
+                a_pos
+            )
+            .as_bytes(),
+        );
+
+        let parser = Parser::new(&buf);
+        let res = parser.parse_xref_and_trailer(b_pos);
+        assert!(matches!(res, Err(PdfError::InvalidXRef(_))));
     }
 }

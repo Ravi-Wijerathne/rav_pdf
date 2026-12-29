@@ -136,6 +136,24 @@ impl StandardStamp {
         }
     }
 
+    /// Returns whether this stamp is a dynamic stamp that automatically embeds a timestamp (FR-10.3).
+    pub fn is_dynamic(&self) -> bool {
+        match self {
+            StandardStamp::Approved
+            | StandardStamp::NotApproved
+            | StandardStamp::Confidential
+            | StandardStamp::Accepted => true,
+            StandardStamp::Custom(name) => {
+                let lower = name.to_lowercase();
+                lower.contains("dynamic")
+                    || lower.contains("received")
+                    || lower.contains("reviewed")
+                    || lower.contains("revised")
+            }
+            _ => false,
+        }
+    }
+
     /// Standard user category organizing stamps (FR-10.5).
     pub fn category(&self) -> &'static str {
         match self {
@@ -239,22 +257,49 @@ pub fn add_stamp_annotation(
 
     let w = config.rect[2].max(40.0);
     let h = config.rect[3].max(20.0);
+    let alpha = config.opacity.clamp(0.0, 1.0);
+    let effective_date = config
+        .dynamic_date
+        .or_else(|| config.stamp_type.is_dynamic().then(Utc::now));
+
+    // Compute rotated bounding box so corners are never clipped in /Rect or /BBox
+    let is_rotated = config.rotation_deg.abs() > 0.01;
+    let rad = config.rotation_deg.to_radians();
+    let cos_r = rad.cos();
+    let sin_r = rad.sin();
+    let (bbox_w, bbox_h) = if is_rotated {
+        (
+            w * cos_r.abs() + h * sin_r.abs(),
+            w * sin_r.abs() + h * cos_r.abs(),
+        )
+    } else {
+        (w, h)
+    };
+    let orig_cx = config.rect[0] + w * 0.5;
+    let orig_cy = config.rect[1] + h * 0.5;
+    let annot_rect = [
+        orig_cx - bbox_w * 0.5,
+        orig_cy - bbox_h * 0.5,
+        orig_cx + bbox_w * 0.5,
+        orig_cy + bbox_h * 0.5,
+    ];
 
     // 1. Generate ISO 32000-1 Appearance Stream for the stamp
     let mut app_stream_content = String::new();
     app_stream_content.push_str("q\n");
 
-    // Optional rotation around center
-    if config.rotation_deg.abs() > 0.01 {
-        let rad = config.rotation_deg.to_radians();
-        let cos_r = rad.cos();
-        let sin_r = rad.sin();
+    if alpha < 1.0 {
+        app_stream_content.push_str("/GS0 gs\n");
+    }
+
+    // Optional rotation around center into expanded /BBox
+    if is_rotated {
         let cx = w / 2.0;
         let cy = h / 2.0;
-        // Translate to center, rotate, translate back:
-        // CTM = [cos, sin, -sin, cos, cx - cx*cos + cy*sin, cy - cx*sin - cy*cos]
-        let e = cx - cx * cos_r + cy * sin_r;
-        let f = cy - cx * sin_r - cy * cos_r;
+        let bbox_cx = bbox_w / 2.0;
+        let bbox_cy = bbox_h / 2.0;
+        let e = bbox_cx - cx * cos_r + cy * sin_r;
+        let f = bbox_cy - cx * sin_r - cy * cos_r;
         app_stream_content.push_str(&format!(
             "{:.4} {:.4} {:.4} {:.4} {:.2} {:.2} cm\n",
             cos_r, sin_r, -sin_r, cos_r, e, f
@@ -282,7 +327,7 @@ pub fn add_stamp_annotation(
     // Text placement
     app_stream_content.push_str(&format!(
         "BT\n/F1 {:.2} Tf\n{:.3} {:.3} {:.3} rg\n",
-        if config.dynamic_date.is_some() {
+        if effective_date.is_some() {
             h * 0.38
         } else {
             h * 0.48
@@ -292,7 +337,7 @@ pub fn add_stamp_annotation(
         color.2
     ));
 
-    let main_font_size = if config.dynamic_date.is_some() {
+    let main_font_size = if effective_date.is_some() {
         (h * 0.38).clamp(8.0, 28.0)
     } else {
         (h * 0.48).clamp(9.0, 32.0)
@@ -301,7 +346,7 @@ pub fn add_stamp_annotation(
     let est_char_w = main_font_size * 0.55;
     let text_w = label.len() as f64 * est_char_w;
     let text_x = ((w - text_w) / 2.0).max(8.0);
-    let text_y = if config.dynamic_date.is_some() {
+    let text_y = if effective_date.is_some() {
         h * 0.52
     } else {
         (h - main_font_size) / 2.0 + 2.0
@@ -314,7 +359,7 @@ pub fn add_stamp_annotation(
     ));
 
     // Dynamic subtitle (FR-10.3: Date, Time, User)
-    if let Some(date) = config.dynamic_date {
+    if let Some(date) = effective_date {
         let sub_font_size = (main_font_size * 0.48).clamp(6.0, 12.0);
         let author_str = config.author.as_deref().unwrap_or("Authorized");
         let date_str = date.format("%Y-%m-%d %H:%M UTC").to_string();
@@ -342,12 +387,12 @@ pub fn add_stamp_annotation(
         vec![
             Object::Real(0.0),
             Object::Real(0.0),
-            Object::Real(w),
-            Object::Real(h),
+            Object::Real(bbox_w),
+            Object::Real(bbox_h),
         ],
     );
 
-    // Register font in Form XObject resources
+    // Register font (and optional ExtGState for opacity) in Form XObject resources
     let mut form_res = PdfDictionary::new();
     let mut form_fonts = PdfDictionary::new();
     let mut f1_dict = PdfDictionary::new();
@@ -356,6 +401,15 @@ pub fn add_stamp_annotation(
     f1_dict.insert("BaseFont", PdfName::new("Helvetica-Bold"));
     form_fonts.insert("F1", f1_dict);
     form_res.insert("Font", form_fonts);
+    if alpha < 1.0 {
+        let mut ext_gstate = PdfDictionary::new();
+        let mut gs0 = PdfDictionary::new();
+        gs0.insert("Type", PdfName::new("ExtGState"));
+        gs0.insert("ca", Object::Real(alpha as f64));
+        gs0.insert("CA", Object::Real(alpha as f64));
+        ext_gstate.insert("GS0", Object::Dictionary(gs0));
+        form_res.insert("ExtGState", Object::Dictionary(ext_gstate));
+    }
     app_dict.insert("Resources", form_res);
 
     let mut app_stream = PdfStream::with_plain_data(app_dict, app_stream_content.into_bytes());
@@ -370,10 +424,10 @@ pub fn add_stamp_annotation(
     annot_dict.insert(
         "Rect",
         vec![
-            Object::Real(config.rect[0]),
-            Object::Real(config.rect[1]),
-            Object::Real(config.rect[0] + w),
-            Object::Real(config.rect[1] + h),
+            Object::Real(annot_rect[0]),
+            Object::Real(annot_rect[1]),
+            Object::Real(annot_rect[2]),
+            Object::Real(annot_rect[3]),
         ],
     );
     annot_dict.insert("Name", PdfName::new(config.stamp_type.pdf_name()));
@@ -382,8 +436,8 @@ pub fn add_stamp_annotation(
     ap_dict.insert("N", app_obj_id);
     annot_dict.insert("AP", ap_dict);
 
-    if (config.opacity - 1.0).abs() > 0.001 {
-        annot_dict.insert("CA", config.opacity as f64);
+    if (alpha - 1.0).abs() > 0.001 {
+        annot_dict.insert("CA", alpha as f64);
     }
 
     if let Some(ref auth) = config.author {
@@ -906,5 +960,50 @@ mod tests {
             tw_obj.get_str("Contents").as_deref(),
             Some("Certified Copy - Document Ref #4092")
         );
+    }
+
+    #[test]
+    fn test_dynamic_stamp_auto_date_rotated_bbox_and_opacity_extgstate() {
+        let mut doc = PdfDocument::new();
+        doc.add_blank_page(612.0, 792.0);
+
+        let cfg = StampConfig {
+            stamp_type: StandardStamp::Approved,
+            rect: [100.0, 500.0, 180.0, 60.0],
+            author: Some("QA".to_string()),
+            dynamic_date: None,
+            opacity: 0.6,
+            rotation_deg: 90.0,
+            ..Default::default()
+        };
+        assert!(cfg.stamp_type.is_dynamic());
+        let id = add_stamp_annotation(&mut doc, 0, &cfg).expect("add rotated dynamic stamp");
+        let annot = doc.objects.get(&id).unwrap().as_dict().unwrap();
+        let rect = annot.get_array("Rect").unwrap();
+        let w = rect[2].as_f64().unwrap() - rect[0].as_f64().unwrap();
+        let h = rect[3].as_f64().unwrap() - rect[1].as_f64().unwrap();
+        assert!((w - 60.0).abs() < 0.01, "expected expanded width 60, got {}", w);
+        assert!((h - 180.0).abs() < 0.01, "expected expanded height 180, got {}", h);
+
+        let ap_id = annot.get_dict("AP").unwrap().get_ref("N").unwrap();
+        let ap_stream = doc.objects.get(&ap_id).unwrap().as_stream().unwrap();
+        let bbox = ap_stream.dict.get_array("BBox").unwrap();
+        assert!((bbox[2].as_f64().unwrap() - 60.0).abs() < 0.01);
+        assert!((bbox[3].as_f64().unwrap() - 180.0).abs() < 0.01);
+
+        let gs0 = ap_stream
+            .dict
+            .get_dict("Resources")
+            .unwrap()
+            .get_dict("ExtGState")
+            .unwrap()
+            .get_dict("GS0")
+            .unwrap();
+        assert!((gs0.get_f64("ca").unwrap() - 0.6).abs() < 0.01);
+        assert!((gs0.get_f64("CA").unwrap() - 0.6).abs() < 0.01);
+
+        let decoded = String::from_utf8_lossy(&ap_stream.decode().unwrap()).into_owned();
+        assert!(decoded.contains("/GS0 gs"));
+        assert!(decoded.contains("By: QA | "), "dynamic date should auto-populate: {}", decoded);
     }
 }

@@ -32,6 +32,7 @@ pub fn extract_page_text(doc: &PdfDocument, page_index: usize) -> Result<String>
     let mut lexer = Lexer::new(&content_bytes);
     let mut page_text = String::new();
     let mut last_was_text = false;
+    let mut array_depth: usize = 0;
     let mut cur_font = String::new();
     let mut operands: Vec<Token> = Vec::new();
 
@@ -82,6 +83,28 @@ pub fn extract_page_text(doc: &PdfDocument, page_index: usize) -> Result<String>
                 page_text.push_str(&s);
                 last_was_text = true;
                 operands.push(Token::HexString(bytes));
+            }
+            Token::ArrayOpen => {
+                array_depth += 1;
+                operands.push(Token::ArrayOpen);
+                last_was_text = false;
+            }
+            Token::ArrayClose => {
+                array_depth = array_depth.saturating_sub(1);
+                operands.push(Token::ArrayClose);
+                last_was_text = false;
+            }
+            Token::Integer(n) => {
+                operands.push(Token::Integer(n));
+                if array_depth == 0 {
+                    last_was_text = false;
+                }
+            }
+            Token::Real(r) => {
+                operands.push(Token::Real(r));
+                if array_depth == 0 {
+                    last_was_text = false;
+                }
             }
             other => {
                 operands.push(other);
@@ -138,22 +161,30 @@ pub fn build_search_regex(
         .map_err(|e| PdfError::ParseError(format!("Invalid search regex: {}", e)))
 }
 
-/// Searches for occurrences of a string or regular expression across all document pages.
-pub fn search_document(
+/// Searches for occurrences of a string or regular expression across all document pages,
+/// with optional whole-word matching (FR-34.1 - FR-34.3).
+pub fn search_document_with_options(
     doc: &PdfDocument,
     pattern: &str,
     is_regex: bool,
     case_sensitive: bool,
+    whole_word: bool,
 ) -> Result<Vec<SearchMatch>> {
     let mut matches = Vec::new();
-    let regex = build_search_regex(pattern, case_sensitive, false, is_regex)?;
+    let regex = build_search_regex(pattern, case_sensitive, whole_word, is_regex)?;
     let total_pages = doc.page_count();
 
     for page_idx in 0..total_pages {
         let text = extract_page_text(doc, page_idx)?;
         for mat in regex.find_iter(&text) {
-            let start = mat.start().saturating_sub(30);
-            let end = (mat.end() + 30).min(text.len());
+            let mut start = mat.start().saturating_sub(30);
+            while start > 0 && !text.is_char_boundary(start) {
+                start -= 1;
+            }
+            let mut end = (mat.end() + 30).min(text.len());
+            while end < text.len() && !text.is_char_boundary(end) {
+                end += 1;
+            }
             let context_snippet = format!("...{}...", &text[start..end]);
 
             matches.push(SearchMatch {
@@ -165,6 +196,16 @@ pub fn search_document(
     }
 
     Ok(matches)
+}
+
+/// Searches for occurrences of a string or regular expression across all document pages.
+pub fn search_document(
+    doc: &PdfDocument,
+    pattern: &str,
+    is_regex: bool,
+    case_sensitive: bool,
+) -> Result<Vec<SearchMatch>> {
+    search_document_with_options(doc, pattern, is_regex, case_sensitive, false)
 }
 
 /// Replaces occurrences of a search pattern with replacement text on a specific page.
@@ -453,6 +494,43 @@ mod tests {
         assert_eq!(replaced, 1);
         let updated_text = extract_page_text(&doc, 0).expect("extract updated");
         assert_eq!(updated_text, "Hello RavPDF Developer");
+    }
+
+    #[test]
+    fn test_search_multibyte_utf8_snippet_no_panic() {
+        let mut doc = PdfDocument::new();
+        let prefix = "é".repeat(25);
+        let content = format!("BT /F1 12 Tf 72 720 Td ({}needle{}) Tj ET", prefix, prefix);
+        doc.add_page_with_content(612.0, 792.0, content.into_bytes());
+
+        let matches = search_document(&doc, "needle", false, true).expect("search utf8");
+        assert_eq!(matches.len(), 1);
+        assert!(matches[0].context_snippet.contains("needle"));
+    }
+
+    #[test]
+    fn test_tj_kerning_numbers_do_not_insert_spaces() {
+        let mut doc = PdfDocument::new();
+        let content = b"BT /F1 12 Tf 72 720 Td [(He) -20 (ll) 15.5 (o)] TJ 100 0 Td (World) Tj ET".to_vec();
+        doc.add_page_with_content(612.0, 792.0, content);
+
+        let text = extract_page_text(&doc, 0).expect("extract TJ text");
+        assert_eq!(text, "Hello World");
+    }
+
+    #[test]
+    fn test_search_document_with_options_whole_word() {
+        let mut doc = PdfDocument::new();
+        let content = b"BT /F1 12 Tf 72 720 Td (cat and catalog) Tj ET".to_vec();
+        doc.add_page_with_content(612.0, 792.0, content);
+
+        let substring_matches = search_document(&doc, "cat", false, true).expect("substring");
+        assert_eq!(substring_matches.len(), 2);
+
+        let whole_word_matches =
+            search_document_with_options(&doc, "cat", false, true, true).expect("whole word");
+        assert_eq!(whole_word_matches.len(), 1);
+        assert_eq!(whole_word_matches[0].match_text, "cat");
     }
 }
 

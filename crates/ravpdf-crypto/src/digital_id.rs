@@ -6,6 +6,7 @@
 
 use anyhow::{anyhow, Result};
 use chrono::{Duration, Utc};
+use rand::RngCore;
 use rsa::pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey, EncodeRsaPrivateKey, EncodeRsaPublicKey};
 use rsa::pkcs1v15::SigningKey;
 use rsa::signature::hazmat::PrehashSigner;
@@ -13,6 +14,7 @@ use rsa::signature::{SignatureEncoding, Signer};
 use rsa::{RsaPrivateKey, RsaPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
 
 use crate::asn1::*;
 
@@ -27,6 +29,12 @@ pub struct DigitalId {
     pub private_key_der: Vec<u8>,
 }
 
+impl Drop for DigitalId {
+    fn drop(&mut self) {
+        self.private_key_der.zeroize();
+    }
+}
+
 impl DigitalId {
     /// Creates and self-signs a new Digital ID certificate (FR-13.13).
     pub fn generate(
@@ -35,12 +43,11 @@ impl DigitalId {
         email: &str,
         validity_days: i64,
     ) -> Result<Self> {
-        let serial_number: u64 = (Utc::now().timestamp_millis() as u64) & 0x7FFF_FFFF_FFFF_FFFF;
+        // Generate authentic 2048-bit RSA key and random positive 63-bit serial using OS entropy
+        let mut rng = rand::rngs::OsRng;
+        let serial_number: u64 = (rng.next_u64() & 0x7FFF_FFFF_FFFF_FFFF).max(1);
         let not_before = Utc::now();
         let not_after = not_before + Duration::days(validity_days.max(1));
-
-        // Generate authentic 2048-bit RSA key using OS entropy
-        let mut rng = rand::rngs::OsRng;
         let private_key = RsaPrivateKey::new(&mut rng, 2048)
             .map_err(|e| anyhow!("Failed to generate 2048-bit RSA key: {}", e))?;
         let public_key = RsaPublicKey::from(&private_key);
@@ -85,11 +92,11 @@ impl DigitalId {
             rdn_seq.push(encode_set(&[o_atv]));
         }
 
-        // Email Address (1.2.840.113549.1.9.1)
+        // Email Address (1.2.840.113549.1.9.1) — IA5String per RFC 5280
         if !email.is_empty() {
             let email_atv = encode_sequence(&[
                 encode_oid("1.2.840.113549.1.9.1")?,
-                encode_utf8_string(email),
+                encode_ia5_string(email),
             ]);
             rdn_seq.push(encode_set(&[email_atv]));
         }
@@ -142,6 +149,7 @@ impl DigitalId {
     }
 
     /// Signs an arbitrary 32-byte SHA-256 document digest using PKCS#1 v1.5 padding (FR-13.1).
+    /// Returns an empty `Vec` if the private key cannot be decoded or signing fails.
     pub fn sign_sha256(&self, digest: &[u8; 32]) -> Vec<u8> {
         if let Ok(private_key) = RsaPrivateKey::from_pkcs1_der(&self.private_key_der) {
             let signing_key = SigningKey::<Sha256>::new(private_key);
@@ -149,14 +157,16 @@ impl DigitalId {
                 return sig.to_vec();
             }
         }
-        vec![0u8; 256]
+        Vec::new()
     }
 
-    /// Serializes this Digital ID into a PKCS#12 (.p12/.pfx) compatible DER bundle.
+    /// Serializes this Digital ID into RavPDF's internal keystore DER bundle.
+    ///
+    /// Note: This is not yet a full RFC 7292 encrypted PKCS#12 (`.p12`/`.pfx`) container.
     pub fn to_pkcs12_bytes(&self, password: &str) -> Vec<u8> {
         let pw_hash = Sha256::digest(password.as_bytes());
         encode_sequence(&[
-            encode_integer_u64(3), // PKCS#12 version 3
+            encode_integer_u64(3), // Internal bundle version 3
             encode_sequence(&[
                 encode_oid("1.2.840.113549.1.7.1").unwrap_or_default(), // id-data
                 encode_octet_string(&self.certificate_der),
@@ -168,7 +178,7 @@ impl DigitalId {
         ])
     }
 
-    /// Loads a Digital ID from a PKCS#12 (.p12/.pfx) or serialized DER bundle.
+    /// Loads a Digital ID from a RavPDF keystore DER bundle, validating the password and key/cert match.
     pub fn from_pkcs12_bytes(bytes: &[u8], password: &str) -> Result<Self> {
         let (tag, val, _) = parse_tlv(bytes)?;
         if tag != TAG_SEQUENCE {
@@ -190,31 +200,88 @@ impl DigitalId {
         let (_, expected_pw_hash, _) = parse_tlv(rem_key)?;
 
         let given_pw_hash = Sha256::digest(password.as_bytes());
-        if expected_pw_hash != given_pw_hash.as_slice() {
+        if !constant_time_eq(expected_pw_hash, given_pw_hash.as_slice()) {
             return Err(anyhow!("Invalid PKCS#12 keystore password"));
         }
 
-        // Extract CommonName from Certificate DER
-        let cn = extract_common_name_from_cert(cert_der).unwrap_or_else(|_| "Digital Signer".into());
+        // Verify the private key matches the certificate's public key
+        let cert_pub = extract_rsa_public_key_from_cert(cert_der)?;
+        let priv_key = RsaPrivateKey::from_pkcs1_der(key_der)
+            .map_err(|e| anyhow!("Invalid RSA private key in keystore: {}", e))?;
+        if RsaPublicKey::from(&priv_key) != cert_pub {
+            return Err(anyhow!(
+                "Keystore private key does not match certificate public key"
+            ));
+        }
+
+        let (cn, org, email) = extract_subject_attrs_from_cert(cert_der)?;
+        let serial_number = extract_serial_from_cert(cert_der)?;
 
         Ok(Self {
             common_name: cn,
-            organization: "Authenticated Organization".into(),
-            email: String::new(),
-            serial_number: 1001,
+            organization: org,
+            email,
+            serial_number,
             certificate_der: cert_der.to_vec(),
             private_key_der: key_der.to_vec(),
         })
     }
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Skips the optional X.509 v3 `[0]` explicit version field and returns `(serial_val, after_serial)`.
+fn parse_tbs_from_serial(tbs_children: &[u8]) -> Result<(&[u8], &[u8])> {
+    let (first_tag, first_val, first_rem) = parse_tlv(tbs_children)?;
+    if first_tag == 0xA0 {
+        let (_, serial_val, rem) = parse_tlv(first_rem)?;
+        Ok((serial_val, rem))
+    } else if first_tag == TAG_INTEGER {
+        Ok((first_val, first_rem))
+    } else {
+        Err(anyhow!("Invalid X.509 TBSCertificate: expected version or serial"))
+    }
+}
+
+fn extract_serial_from_cert(cert_der: &[u8]) -> Result<u64> {
+    let (_, cert_children, _) = parse_tlv(cert_der)?;
+    let (_, tbs_children, _) = parse_tlv(cert_children)?;
+    let (serial_val, _) = parse_tbs_from_serial(tbs_children)?;
+    let mut serial = 0u64;
+    for &b in serial_val {
+        serial = (serial << 8) | (b as u64);
+    }
+    Ok(serial)
+}
+
+/// Extracts the raw DER-encoded `issuer` Name TLV from an X.509 certificate.
+pub(crate) fn extract_issuer_dn_tlv_from_cert(cert_der: &[u8]) -> Result<Vec<u8>> {
+    let (_, cert_children, _) = parse_tlv(cert_der)?;
+    let (_, tbs_children, _) = parse_tlv(cert_children)?;
+    let (_, after_serial) = parse_tbs_from_serial(tbs_children)?;
+    let (_, _, rem_after_sigalg) = parse_tlv(after_serial)?;
+    let (issuer_tag, issuer_val, _) = parse_tlv(rem_after_sigalg)?;
+    if issuer_tag != TAG_SEQUENCE {
+        return Err(anyhow!("Invalid X.509 issuer DN: expected SEQUENCE"));
+    }
+    Ok(encode_tlv(issuer_tag, issuer_val))
+}
+
 /// Extracts the RSA public key from an X.509 certificate DER buffer.
 pub fn extract_rsa_public_key_from_cert(cert_der: &[u8]) -> Result<RsaPublicKey> {
     let (_, cert_children, _) = parse_tlv(cert_der)?;
     let (_, tbs_children, _) = parse_tlv(cert_children)?;
-    let (_, _, rem1) = parse_tlv(tbs_children)?; // version
-    let (_, _, rem2) = parse_tlv(rem1)?; // serial
-    let (_, _, rem3) = parse_tlv(rem2)?; // sig alg
+    let (_, after_serial) = parse_tbs_from_serial(tbs_children)?;
+    let (_, _, rem3) = parse_tlv(after_serial)?; // sig alg
     let (_, _, rem4) = parse_tlv(rem3)?; // issuer
     let (_, _, rem5) = parse_tlv(rem4)?; // validity
     let (_, _, spki_val) = parse_tlv(rem5)?; // subject DN -> remaining is spki
@@ -226,34 +293,44 @@ pub fn extract_rsa_public_key_from_cert(cert_der: &[u8]) -> Result<RsaPublicKey>
     if tag_bit != TAG_BIT_STRING || bit_string_val.is_empty() {
         return Err(anyhow!("Invalid SubjectPublicKeyInfo: expected BIT STRING"));
     }
+    if bit_string_val[0] != 0 {
+        return Err(anyhow!("Invalid SubjectPublicKeyInfo BIT STRING unused bits"));
+    }
 
-    // Skip the first byte of BIT STRING (number of unused bits, typically 0)
+    // Skip the first byte of BIT STRING (number of unused bits, verified 0)
     let pkcs1_der = &bit_string_val[1..];
     RsaPublicKey::from_pkcs1_der(pkcs1_der)
         .map_err(|e| anyhow!("Failed to parse RSA public key from certificate: {}", e))
 }
 
-fn extract_common_name_from_cert(cert_der: &[u8]) -> Result<String> {
+fn extract_subject_attrs_from_cert(cert_der: &[u8]) -> Result<(String, String, String)> {
     let (_, cert_children, _) = parse_tlv(cert_der)?;
     let (_, tbs_children, _) = parse_tlv(cert_children)?;
-    let (_, _, rem1) = parse_tlv(tbs_children)?; // version
-    let (_, _, rem2) = parse_tlv(rem1)?; // serial
-    let (_, _, rem3) = parse_tlv(rem2)?; // sig alg
+    let (_, after_serial) = parse_tbs_from_serial(tbs_children)?;
+    let (_, _, rem3) = parse_tlv(after_serial)?; // sig alg
     let (_, _, rem4) = parse_tlv(rem3)?; // issuer
     let (_, _, rem5) = parse_tlv(rem4)?; // validity
     let (_, subject_val, _) = parse_tlv(rem5)?; // subject DN
 
-    // Scan subject DN for CN (2.5.4.3)
+    let mut cn = None;
+    let mut org = String::new();
+    let mut email = String::new();
+
     let mut cur = subject_val;
     while !cur.is_empty() {
         if let Ok((TAG_SET, set_val, rem_set)) = parse_tlv(cur) {
             cur = rem_set;
             if let Ok((TAG_SEQUENCE, atv_val, _)) = parse_tlv(set_val) {
                 if let Ok((TAG_OID, oid_val, rem_atv)) = parse_tlv(atv_val) {
-                    if oid_val == [0x55, 0x04, 0x03] {
-                        // 2.5.4.3
-                        if let Ok((_, str_val, _)) = parse_tlv(rem_atv) {
-                            return Ok(String::from_utf8_lossy(str_val).into_owned());
+                    if let Ok((_, str_val, _)) = parse_tlv(rem_atv) {
+                        let s = String::from_utf8_lossy(str_val).into_owned();
+                        if oid_val == [0x55, 0x04, 0x03] {
+                            cn = Some(s);
+                        } else if oid_val == [0x55, 0x04, 0x0A] {
+                            org = s;
+                        } else if oid_val == [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x01]
+                        {
+                            email = s;
                         }
                     }
                 }
@@ -263,7 +340,7 @@ fn extract_common_name_from_cert(cert_der: &[u8]) -> Result<String> {
         }
     }
 
-    Ok("Digital Signer".into())
+    Ok((cn.unwrap_or_else(|| "Digital Signer".into()), org, email))
 }
 
 #[cfg(test)]

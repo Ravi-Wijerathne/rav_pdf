@@ -7,7 +7,24 @@ use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::io::{Cursor, Read, Write};
+
+/// Maximum permitted size of a single decoded PDF stream (256 MiB) to guard against decompression bombs (NFR-04.2).
+pub const MAX_DECODED_STREAM_SIZE: usize = 256 * 1024 * 1024;
+
+fn checked_output_len(current: usize, add: usize, max_size: usize, filter: &str) -> Result<usize> {
+    let new_len = current
+        .checked_add(add)
+        .ok_or_else(|| PdfError::FilterError(format!("{} output size overflow", filter)))?;
+    if new_len > max_size {
+        return Err(PdfError::FilterError(format!(
+            "{} output exceeds maximum allowed size of {} bytes",
+            filter, max_size
+        )));
+    }
+    Ok(new_len)
+}
 
 /// Decodes raw stream data using the named PDF filter.
 /// Supports standard names and ISO 32000-1 Table 6 abbreviations.
@@ -16,7 +33,7 @@ pub fn decode_stream(filter_name: &str, data: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Decodes raw stream data with an optional `/DecodeParms` dictionary.
-/// Conforms to ISO 32000-1 Section 7.4 (Table 6, Table 11).
+/// Conforms to ISO 32000-1 Section 7.4 (Table 6, Table 8, Table 9, Table 10, Table 11).
 pub fn decode_stream_with_dict(
     filter_name: &str,
     data: &[u8],
@@ -24,17 +41,42 @@ pub fn decode_stream_with_dict(
 ) -> Result<Vec<u8>> {
     let name = filter_name.strip_prefix('/').unwrap_or(filter_name);
     match name {
-        "FlateDecode" | "Fl" => decode_flate(data),
+        "FlateDecode" | "Fl" => {
+            let decoded = decode_flate(data)?;
+            apply_predictor(decoded, params)
+        }
         "ASCIIHexDecode" | "AHx" => decode_ascii_hex(data),
         "ASCII85Decode" | "A85" => decode_ascii85(data),
         "RunLengthDecode" | "RL" => decode_run_length(data),
-        "LZWDecode" | "LZW" => decode_lzw(data, true),
+        "LZWDecode" | "LZW" => {
+            let early_change = params
+                .and_then(|p| {
+                    p.get_i64("EarlyChange")
+                        .map(|v| v != 0)
+                        .or_else(|| p.get_bool("EarlyChange"))
+                })
+                .unwrap_or(true);
+            let decoded = decode_lzw(data, early_change)?;
+            apply_predictor(decoded, params)
+        }
         "DCTDecode" | "DCT" => decode_dct(data),
         "CCITTFaxDecode" | "CCF" => {
             let p = params.map(CcittFaxParams::from_dict).unwrap_or_default();
             decode_ccitt_fax(data, &p)
         }
-        "JBIG2Decode" => decode_jbig2(data, None),
+        "JBIG2Decode" => {
+            let globals = match params.and_then(|p| p.get("JBIG2Globals")) {
+                Some(crate::object::Object::Stream(s)) => Some(s.decode()?),
+                Some(crate::object::Object::Reference(_)) => {
+                    tracing::warn!(
+                        "JBIG2Globals indirect reference cannot be resolved without document context"
+                    );
+                    None
+                }
+                _ => None,
+            };
+            decode_jbig2(data, globals.as_deref())
+        }
         other => Err(PdfError::FilterError(format!(
             "Unsupported or unhandled stream filter: {}",
             other
@@ -65,14 +107,264 @@ pub fn encode_stream(filter_name: &str, data: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
-/// FlateDecode (Zlib/Deflate) decompression.
+/// FlateDecode (Zlib/Deflate) decompression with decompression bomb guard.
 pub fn decode_flate(data: &[u8]) -> Result<Vec<u8>> {
-    let mut decoder = ZlibDecoder::new(data);
+    decode_flate_limited(data, MAX_DECODED_STREAM_SIZE)
+}
+
+fn decode_flate_limited(data: &[u8], max_size: usize) -> Result<Vec<u8>> {
+    let decoder = ZlibDecoder::new(data);
     let mut output = Vec::new();
+    let limit = (max_size as u64).saturating_add(1);
     decoder
+        .take(limit)
         .read_to_end(&mut output)
         .map_err(|e| PdfError::FilterError(format!("FlateDecode error: {}", e)))?;
+    if output.len() > max_size {
+        return Err(PdfError::FilterError(format!(
+            "FlateDecode output exceeds maximum allowed size of {} bytes",
+            max_size
+        )));
+    }
     Ok(output)
+}
+
+/// Applies inverse TIFF (2) or PNG (10..=15) prediction per ISO 32000-1 Section 7.4.4.4.
+fn apply_predictor(
+    mut data: Vec<u8>,
+    params: Option<&crate::object::PdfDictionary>,
+) -> Result<Vec<u8>> {
+    let params = match params {
+        Some(p) => p,
+        None => return Ok(data),
+    };
+
+    let predictor = params.get_i64("Predictor").unwrap_or(1);
+    if predictor == 1 {
+        return Ok(data);
+    }
+
+    let colors_i64 = params.get_i64("Colors").unwrap_or(1);
+    let bpc_i64 = params.get_i64("BitsPerComponent").unwrap_or(8);
+    let columns_i64 = params.get_i64("Columns").unwrap_or(1);
+
+    if colors_i64 < 1 {
+        return Err(PdfError::FilterError(format!(
+            "Invalid /Colors value in /DecodeParms: {}",
+            colors_i64
+        )));
+    }
+    if columns_i64 < 1 {
+        return Err(PdfError::FilterError(format!(
+            "Invalid /Columns value in /DecodeParms: {}",
+            columns_i64
+        )));
+    }
+    if !matches!(bpc_i64, 1 | 2 | 4 | 8 | 16) {
+        return Err(PdfError::FilterError(format!(
+            "Invalid /BitsPerComponent value in /DecodeParms: {}",
+            bpc_i64
+        )));
+    }
+
+    let colors = usize::try_from(colors_i64)
+        .map_err(|_| PdfError::FilterError("/Colors exceeds usize".into()))?;
+    let bpc = bpc_i64 as usize;
+    let columns = usize::try_from(columns_i64)
+        .map_err(|_| PdfError::FilterError("/Columns exceeds usize".into()))?;
+
+    let bits_per_pixel = colors
+        .checked_mul(bpc)
+        .ok_or_else(|| PdfError::FilterError("Predictor bits_per_pixel overflow".into()))?;
+    let bpp = bits_per_pixel.div_ceil(8).max(1);
+    let row_bits = columns
+        .checked_mul(bits_per_pixel)
+        .ok_or_else(|| PdfError::FilterError("Predictor row width overflow".into()))?;
+    let row_bytes = row_bits.div_ceil(8);
+
+    if row_bytes == 0 || row_bytes > MAX_DECODED_STREAM_SIZE {
+        return Err(PdfError::FilterError(format!(
+            "Predictor row size {} bytes is invalid or exceeds limit",
+            row_bytes
+        )));
+    }
+
+    match predictor {
+        2 => {
+            decode_tiff_predictor_2(&mut data, colors, bpc, columns, row_bytes)?;
+            Ok(data)
+        }
+        10..=15 => decode_png_predictor(&data, bpp, row_bytes),
+        other => Err(PdfError::FilterError(format!(
+            "Unsupported /Predictor value: {}",
+            other
+        ))),
+    }
+}
+
+fn decode_tiff_predictor_2(
+    data: &mut [u8],
+    colors: usize,
+    bpc: usize,
+    columns: usize,
+    row_bytes: usize,
+) -> Result<()> {
+    let samples_per_row = columns
+        .checked_mul(colors)
+        .ok_or_else(|| PdfError::FilterError("TIFF predictor samples_per_row overflow".into()))?;
+
+    for row in data.chunks_mut(row_bytes) {
+        match bpc {
+            8 => {
+                for i in colors..row.len() {
+                    row[i] = row[i].wrapping_add(row[i - colors]);
+                }
+            }
+            16 => {
+                let stride = colors.checked_mul(2).ok_or_else(|| {
+                    PdfError::FilterError("TIFF predictor 16-bit stride overflow".into())
+                })?;
+                let mut i = stride;
+                while i + 1 < row.len() {
+                    let cur = u16::from_be_bytes([row[i], row[i + 1]]);
+                    let prev = u16::from_be_bytes([row[i - stride], row[i - stride + 1]]);
+                    let sum = cur.wrapping_add(prev).to_be_bytes();
+                    row[i] = sum[0];
+                    row[i + 1] = sum[1];
+                    i += 2;
+                }
+            }
+            1 | 2 | 4 => {
+                let mask = (1u8 << bpc) - 1;
+                let total_samples = (row.len() * 8 / bpc).min(samples_per_row);
+                let mut samples = vec![0u8; total_samples];
+                for (s, sample) in samples.iter_mut().enumerate() {
+                    let bit_off = s * bpc;
+                    let byte_idx = bit_off / 8;
+                    let shift = 8 - bpc - (bit_off % 8);
+                    *sample = (row[byte_idx] >> shift) & mask;
+                }
+                for s in colors..total_samples {
+                    samples[s] = samples[s].wrapping_add(samples[s - colors]) & mask;
+                }
+                row.fill(0);
+                for (s, &sample) in samples.iter().enumerate() {
+                    let bit_off = s * bpc;
+                    let byte_idx = bit_off / 8;
+                    let shift = 8 - bpc - (bit_off % 8);
+                    row[byte_idx] |= (sample & mask) << shift;
+                }
+            }
+            _ => {
+                return Err(PdfError::FilterError(format!(
+                    "Unsupported /BitsPerComponent {} for TIFF predictor 2",
+                    bpc
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn decode_png_predictor(data: &[u8], bpp: usize, row_bytes: usize) -> Result<Vec<u8>> {
+    if data.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let encoded_row_len = row_bytes
+        .checked_add(1)
+        .ok_or_else(|| PdfError::FilterError("PNG predictor encoded row length overflow".into()))?;
+    let prev_row_len = row_bytes.min(data.len());
+    let mut prev_row = vec![0u8; prev_row_len];
+    let est_rows = data.len().div_ceil(encoded_row_len);
+    let mut output = Vec::with_capacity(est_rows.saturating_mul(row_bytes).min(data.len()));
+
+    for chunk in data.chunks(encoded_row_len) {
+        if chunk.len() < 2 {
+            break;
+        }
+        let filter_type = chunk[0];
+        let raw = &chunk[1..];
+        let row_start = output.len();
+        output.resize(row_start + raw.len(), 0);
+        let cur_row = &mut output[row_start..row_start + raw.len()];
+
+        match filter_type {
+            0 => {
+                // None
+                cur_row.copy_from_slice(raw);
+            }
+            1 => {
+                // Sub
+                for (i, &src) in raw.iter().enumerate() {
+                    let left = if i >= bpp { cur_row[i - bpp] } else { 0 };
+                    cur_row[i] = src.wrapping_add(left);
+                }
+            }
+            2 => {
+                // Up
+                for (i, &src) in raw.iter().enumerate() {
+                    let up = prev_row.get(i).copied().unwrap_or(0);
+                    cur_row[i] = src.wrapping_add(up);
+                }
+            }
+            3 => {
+                // Average
+                for (i, &src) in raw.iter().enumerate() {
+                    let left = if i >= bpp { cur_row[i - bpp] as u16 } else { 0 };
+                    let up = prev_row.get(i).copied().unwrap_or(0) as u16;
+                    cur_row[i] = src.wrapping_add(((left + up) / 2) as u8);
+                }
+            }
+            4 => {
+                // Paeth
+                for (i, &src) in raw.iter().enumerate() {
+                    let left = if i >= bpp { cur_row[i - bpp] } else { 0 };
+                    let up = prev_row.get(i).copied().unwrap_or(0);
+                    let up_left = if i >= bpp {
+                        prev_row.get(i - bpp).copied().unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    cur_row[i] = src.wrapping_add(paeth_predictor(left, up, up_left));
+                }
+            }
+            other => {
+                return Err(PdfError::FilterError(format!(
+                    "Invalid PNG predictor filter tag: {}",
+                    other
+                )));
+            }
+        }
+
+        if cur_row.len() <= prev_row.len() {
+            prev_row[..cur_row.len()].copy_from_slice(cur_row);
+            prev_row[cur_row.len()..].fill(0);
+        } else {
+            let n = prev_row.len();
+            prev_row.copy_from_slice(&cur_row[..n]);
+        }
+    }
+
+    Ok(output)
+}
+
+#[inline]
+fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let a = a as i32;
+    let b = b as i32;
+    let c = c as i32;
+    let p = a + b - c;
+    let pa = (p - a).abs();
+    let pb = (p - b).abs();
+    let pc = (p - c).abs();
+    if pa <= pb && pa <= pc {
+        a as u8
+    } else if pb <= pc {
+        b as u8
+    } else {
+        c as u8
+    }
 }
 
 /// FlateEncode (Zlib/Deflate) compression with standard compression level.
@@ -254,6 +546,10 @@ pub fn encode_ascii85(data: &[u8]) -> Result<Vec<u8>> {
 
 /// RunLengthDecode: Decodes run-length encoded stream conforming to ISO 32000-1 Section 7.4.5.
 pub fn decode_run_length(data: &[u8]) -> Result<Vec<u8>> {
+    decode_run_length_limited(data, MAX_DECODED_STREAM_SIZE)
+}
+
+fn decode_run_length_limited(data: &[u8], max_size: usize) -> Result<Vec<u8>> {
     let mut output = Vec::new();
     let mut i = 0;
 
@@ -266,13 +562,17 @@ pub fn decode_run_length(data: &[u8]) -> Result<Vec<u8>> {
             break;
         } else if length < 128 {
             let count = (length as usize) + 1;
-            if i + count > data.len() {
+            let end = i.checked_add(count).ok_or_else(|| {
+                PdfError::FilterError("Offset overflow in RunLengthDecode copy".into())
+            })?;
+            if end > data.len() {
                 return Err(PdfError::FilterError(
                     "Unexpected EOF in RunLengthDecode copy".into(),
                 ));
             }
-            output.extend_from_slice(&data[i..i + count]);
-            i += count;
+            checked_output_len(output.len(), count, max_size, "RunLengthDecode")?;
+            output.extend_from_slice(&data[i..end]);
+            i = end;
         } else {
             let count = 257 - (length as usize);
             if i >= data.len() {
@@ -282,7 +582,8 @@ pub fn decode_run_length(data: &[u8]) -> Result<Vec<u8>> {
             }
             let byte_to_repeat = data[i];
             i += 1;
-            output.resize(output.len() + count, byte_to_repeat);
+            let new_len = checked_output_len(output.len(), count, max_size, "RunLengthDecode")?;
+            output.resize(new_len, byte_to_repeat);
         }
     }
 
@@ -422,6 +723,10 @@ fn init_lzw_decode_table() -> Vec<Vec<u8>> {
 /// LZWDecode: Decodes an LZW-compressed byte stream conforming to ISO 32000-1 Section 7.4.4.
 /// `early_change` indicates whether code length increments 1 code early (PDF standard default: true).
 pub fn decode_lzw(data: &[u8], early_change: bool) -> Result<Vec<u8>> {
+    decode_lzw_limited(data, early_change, MAX_DECODED_STREAM_SIZE)
+}
+
+fn decode_lzw_limited(data: &[u8], early_change: bool, max_size: usize) -> Result<Vec<u8>> {
     let mut reader = MsbBitReader::new(data);
     let mut table = init_lzw_decode_table();
     let mut code_size = 9u32;
@@ -458,6 +763,7 @@ pub fn decode_lzw(data: &[u8], early_change: bool) -> Result<Vec<u8>> {
             )));
         };
 
+        checked_output_len(output.len(), entry.len(), max_size, "LZWDecode")?;
         output.extend_from_slice(&entry);
 
         if let Some(ref prev) = prev_entry {
@@ -641,7 +947,7 @@ impl CcittFaxParams {
     pub fn from_dict(dict: &crate::object::PdfDictionary) -> Self {
         let mut params = Self::default();
         if let Some(k) = dict.get_i64("K") {
-            params.k = k as i32;
+            params.k = k.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         }
         if let Some(eol) = dict.get_bool("EndOfLine") {
             params.end_of_line = eol;
@@ -650,10 +956,10 @@ impl CcittFaxParams {
             params.encoded_byte_align = eba;
         }
         if let Some(cols) = dict.get_i64("Columns") {
-            params.columns = cols.max(1) as u32;
+            params.columns = cols.clamp(1, u32::MAX as i64) as u32;
         }
         if let Some(rows) = dict.get_i64("Rows") {
-            params.rows = rows.max(0) as u32;
+            params.rows = rows.clamp(0, u32::MAX as i64) as u32;
         }
         if let Some(eob) = dict.get_bool("EndOfBlock") {
             params.end_of_block = eob;
@@ -665,37 +971,133 @@ impl CcittFaxParams {
     }
 }
 
-/// CCITTFaxDecode: Decompresses facsimile bi-level image data conforming to ISO 32000-1 Section 7.4.6.
-pub fn decode_ccitt_fax(data: &[u8], params: &CcittFaxParams) -> Result<Vec<u8>> {
-    let width = params.columns.max(1);
-    let height = if params.rows > 0 { Some(params.rows) } else { None };
-    let bytes_per_row = (width as usize).div_ceil(8);
-    let mut output = Vec::new();
-
-    let mut line_decoder = |line: &[u32]| {
-        let mut row = vec![0u8; bytes_per_row];
-        for (i, c) in fax::decoder::pels(line, width).enumerate() {
-            let is_one = match c {
-                fax::Color::Black => params.black_is_1,
-                fax::Color::White => !params.black_is_1,
-            };
-            if is_one {
-                let byte_idx = i / 8;
-                let bit_idx = 7 - (i % 8);
-                if byte_idx < row.len() {
-                    row[byte_idx] |= 1 << bit_idx;
-                }
+fn push_fax_line(
+    line: &[u32],
+    width: u32,
+    bytes_per_row: usize,
+    black_is_1: bool,
+    output: &mut Vec<u8>,
+) {
+    let start = output.len();
+    output.resize(start + bytes_per_row, 0u8);
+    let row = &mut output[start..start + bytes_per_row];
+    for (i, c) in fax::decoder::pels(line, width).enumerate() {
+        let is_one = match c {
+            fax::Color::Black => black_is_1,
+            fax::Color::White => !black_is_1,
+        };
+        if is_one {
+            let byte_idx = i / 8;
+            let bit_idx = 7 - (i % 8);
+            if byte_idx < row.len() {
+                row[byte_idx] |= 1 << bit_idx;
             }
         }
-        output.extend_from_slice(&row);
-    };
+    }
+}
+
+/// CCITTFaxDecode: Decompresses facsimile bi-level image data conforming to ISO 32000-1 Section 7.4.6.
+pub fn decode_ccitt_fax(data: &[u8], params: &CcittFaxParams) -> Result<Vec<u8>> {
+    decode_ccitt_fax_limited(data, params, MAX_DECODED_STREAM_SIZE)
+}
+
+fn decode_ccitt_fax_limited(
+    data: &[u8],
+    params: &CcittFaxParams,
+    max_size: usize,
+) -> Result<Vec<u8>> {
+    let width = params.columns.max(1);
+    let height = if params.rows > 0 { Some(params.rows) } else { None };
+    let width_usize = usize::try_from(width)
+        .map_err(|_| PdfError::FilterError("CCITTFaxDecode width exceeds usize".into()))?;
+    let bytes_per_row = width_usize.div_ceil(8);
+    if bytes_per_row > max_size {
+        return Err(PdfError::FilterError(format!(
+            "CCITTFaxDecode row size {} exceeds maximum allowed size of {} bytes",
+            bytes_per_row, max_size
+        )));
+    }
+
+    let mut output = Vec::new();
+    let max_lines = height.unwrap_or(u32::MAX);
+    let mut lines_emitted: u32 = 0;
+    let mut decode_err: Option<String> = None;
 
     if params.k < 0 {
         // Group 4 (2D MMR)
-        let _ = fax::decoder::decode_g4(data.iter().copied(), width, height, &mut line_decoder);
+        let reader = data.iter().copied().map(std::result::Result::<u8, Infallible>::Ok);
+        let mut decoder = fax::decoder::Group4Decoder::new(reader, width)
+            .map_err(|e| PdfError::FilterError(format!("CCITTFax G4 init error: {:?}", e)))?;
+
+        while lines_emitted < max_lines {
+            match decoder.advance() {
+                Ok(fax::decoder::DecodeStatus::End) => break,
+                Ok(fax::decoder::DecodeStatus::Incomplete) => {
+                    checked_output_len(output.len(), bytes_per_row, max_size, "CCITTFaxDecode")?;
+                    push_fax_line(
+                        decoder.transition(),
+                        width,
+                        bytes_per_row,
+                        params.black_is_1,
+                        &mut output,
+                    );
+                    lines_emitted += 1;
+                }
+                Err(e) => {
+                    decode_err = Some(format!("CCITTFax G4 decode error: {:?}", e));
+                    break;
+                }
+            }
+        }
+
+        if let Some(err) = decode_err {
+            if output.is_empty() {
+                return Err(PdfError::FilterError(err));
+            }
+            tracing::warn!("{}", err);
+        } else if let Some(h) = height {
+            // Pad omitted trailing all-white lines up to declared height.
+            while lines_emitted < h {
+                checked_output_len(output.len(), bytes_per_row, max_size, "CCITTFaxDecode")?;
+                push_fax_line(&[], width, bytes_per_row, params.black_is_1, &mut output);
+                lines_emitted += 1;
+            }
+        }
     } else {
         // Group 3 (1D)
-        let _ = fax::decoder::decode_g3(data.iter().copied(), &mut line_decoder);
+        let reader = data.iter().copied().map(std::result::Result::<u8, Infallible>::Ok);
+        let mut decoder = fax::decoder::Group3Decoder::new(reader)
+            .map_err(|e| PdfError::FilterError(format!("CCITTFax G3 init error: {:?}", e)))?;
+
+        while lines_emitted < max_lines {
+            match decoder.advance() {
+                Ok(status) => {
+                    checked_output_len(output.len(), bytes_per_row, max_size, "CCITTFaxDecode")?;
+                    push_fax_line(
+                        decoder.transitions(),
+                        width,
+                        bytes_per_row,
+                        params.black_is_1,
+                        &mut output,
+                    );
+                    lines_emitted += 1;
+                    if status == fax::decoder::DecodeStatus::End {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    decode_err = Some(format!("CCITTFax G3 decode error: {:?}", e));
+                    break;
+                }
+            }
+        }
+
+        if let Some(err) = decode_err {
+            if output.is_empty() {
+                return Err(PdfError::FilterError(err));
+            }
+            tracing::warn!("{}", err);
+        }
     }
 
     Ok(output)
@@ -1131,5 +1533,143 @@ mod tests {
         let bad_data = b"NOT_A_VALID_JBIG2_STREAM";
         let res = decode_jbig2(bad_data, None);
         assert!(res.is_err(), "Invalid JBIG2 stream should return an error");
+    }
+
+    #[test]
+    fn test_lzw_early_change_zero_via_decode_parms() {
+        let mut data = Vec::new();
+        for i in 0..1200 {
+            data.extend_from_slice(format!("Item_{:04}_abc_", i % 80).as_bytes());
+        }
+        let encoded = encode_lzw(&data, false).expect("encode lzw EarlyChange=false");
+
+        let mut parms = crate::object::PdfDictionary::new();
+        parms.insert("EarlyChange", 0i64);
+
+        let decoded = decode_stream_with_dict("LZWDecode", &encoded, Some(&parms))
+            .expect("decode LZW with EarlyChange=0");
+        assert_eq!(decoded, data);
+    }
+
+    #[test]
+    fn test_flate_png_predictors_all_filters() {
+        // 4 columns, 1 byte per pixel (Colors=1, BitsPerComponent=8), 3 rows
+        let row0 = [10u8, 20, 30, 40];
+        let row1 = [15u8, 25, 35, 45];
+        let row2 = [12u8, 30, 33, 50];
+        let expected: Vec<u8> = [row0, row1, row2].concat();
+
+        let mut encoded_rows = Vec::new();
+        // Row 0: filter 1 (Sub)
+        encoded_rows.push(1u8);
+        for i in 0..4 {
+            let left = if i > 0 { row0[i - 1] } else { 0 };
+            encoded_rows.push(row0[i].wrapping_sub(left));
+        }
+        // Row 1: filter 2 (Up)
+        encoded_rows.push(2u8);
+        for i in 0..4 {
+            encoded_rows.push(row1[i].wrapping_sub(row0[i]));
+        }
+        // Row 2: filter 4 (Paeth)
+        encoded_rows.push(4u8);
+        for i in 0..4 {
+            let left = if i > 0 { row2[i - 1] } else { 0 };
+            let up = row1[i];
+            let up_left = if i > 0 { row1[i - 1] } else { 0 };
+            encoded_rows.push(row2[i].wrapping_sub(paeth_predictor(left, up, up_left)));
+        }
+
+        let compressed = encode_flate(&encoded_rows).expect("encode flate png predictor");
+        let mut parms = crate::object::PdfDictionary::new();
+        parms.insert("Predictor", 15i64);
+        parms.insert("Columns", 4i64);
+        parms.insert("Colors", 1i64);
+        parms.insert("BitsPerComponent", 8i64);
+
+        let decoded = decode_stream_with_dict("FlateDecode", &compressed, Some(&parms))
+            .expect("decode flate with PNG predictor 15");
+        assert_eq!(decoded, expected);
+
+        // Also exercise filter 0 (None) and filter 3 (Average)
+        let mut avg_rows = Vec::new();
+        avg_rows.push(0u8);
+        avg_rows.extend_from_slice(&row0);
+        avg_rows.push(3u8);
+        for i in 0..4 {
+            let left = if i > 0 { row1[i - 1] as u16 } else { 0 };
+            let up = row0[i] as u16;
+            avg_rows.push(row1[i].wrapping_sub(((left + up) / 2) as u8));
+        }
+        let avg_compressed = encode_flate(&avg_rows).expect("encode avg");
+        let avg_decoded = decode_stream_with_dict("FlateDecode", &avg_compressed, Some(&parms))
+            .expect("decode avg");
+        assert_eq!(avg_decoded, [row0, row1].concat());
+    }
+
+    #[test]
+    fn test_flate_tiff_predictor_2() {
+        let row0 = [10u8, 20, 30, 50, 70, 100]; // 3 columns, RGB? No, 2 columns * 3 colors
+        let expected = row0.to_vec();
+        let mut diff = row0;
+        for i in (3..6).rev() {
+            diff[i] = diff[i].wrapping_sub(diff[i - 3]);
+        }
+        let compressed = encode_flate(&diff).expect("encode tiff diff");
+        let mut parms = crate::object::PdfDictionary::new();
+        parms.insert("Predictor", 2i64);
+        parms.insert("Columns", 2i64);
+        parms.insert("Colors", 3i64);
+        parms.insert("BitsPerComponent", 8i64);
+
+        let decoded = decode_stream_with_dict("FlateDecode", &compressed, Some(&parms))
+            .expect("decode tiff predictor 2");
+        assert_eq!(decoded, expected);
+    }
+
+    #[test]
+    fn test_decompression_bomb_guards() {
+        let zeros = vec![0u8; 4096];
+
+        let flate_bomb = encode_flate(&zeros).expect("encode flate");
+        assert!(decode_flate_limited(&flate_bomb, 1024).is_err());
+
+        let lzw_bomb = encode_lzw(&zeros, true).expect("encode lzw");
+        assert!(decode_lzw_limited(&lzw_bomb, true, 1024).is_err());
+
+        let rl_bomb = encode_run_length(&zeros).expect("encode rl");
+        assert!(decode_run_length_limited(&rl_bomb, 1024).is_err());
+
+        let fax_data = encode_ccitt_fax(&vec![0u8; 8 * 64], 64, 64, false).expect("encode fax");
+        let fax_params = CcittFaxParams {
+            k: -1,
+            columns: 64,
+            rows: 64,
+            ..Default::default()
+        };
+        assert!(decode_ccitt_fax_limited(&fax_data, &fax_params, 128).is_err());
+    }
+
+    #[test]
+    fn test_ccitt_fax_invalid_data_returns_error() {
+        // G4 (k=-1): 001 = Horizontal mode followed by invalid Huffman bits -> DecodeError::Invalid
+        let bad_g4 = vec![0x20u8, 0x00, 0x00, 0x00];
+        let g4_params = CcittFaxParams {
+            k: -1,
+            columns: 32,
+            rows: 4,
+            ..Default::default()
+        };
+        assert!(decode_ccitt_fax(&bad_g4, &g4_params).is_err());
+
+        // G3 (k=0): all-zero bytes lack the terminating '1' bit of an EOL marker -> DecodeError::Invalid
+        let bad_g3 = vec![0x00u8; 4];
+        let g3_params = CcittFaxParams {
+            k: 0,
+            columns: 32,
+            rows: 4,
+            ..Default::default()
+        };
+        assert!(decode_ccitt_fax(&bad_g3, &g3_params).is_err());
     }
 }

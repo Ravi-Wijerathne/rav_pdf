@@ -93,10 +93,10 @@ impl PreflightReport {
 pub fn run_preflight(doc: &PdfDocument, profile: PreflightProfile) -> PreflightReport {
     let mut report = PreflightReport::new(profile);
 
-    // Rule 1: PDF Specification Version Check
+    // Rule 1: PDF Specification Version Check (ISO 32000-1 1.0..1.7 and ISO 32000-2 2.0)
     let (major, minor) = doc.version;
     let version_str = format!("%PDF-{}.{}", major, minor);
-    let version_ok = major == 1 && minor <= 7;
+    let version_ok = (major == 1 && minor <= 7) || (major == 2 && minor == 0);
     report.add_check(PreflightCheck {
         id: "RULE-SPEC-01".into(),
         category: "Specification".into(),
@@ -308,33 +308,20 @@ pub fn execute_preflight_fixup(
     }
 
     if fixup == PreflightFixup::SetPdfAOutputIntent || fixup == PreflightFixup::FixAll {
-        let cat_id = doc.root_id;
-        let oi_id = doc.next_object_id();
-        let mut oi_dict = ravpdf_core::object::PdfDictionary::new();
-        oi_dict.insert("Type", ravpdf_core::object::PdfName::new("OutputIntent"));
-        oi_dict.insert("S", ravpdf_core::object::PdfName::new("GTS_PDFA1"));
-        oi_dict.insert(
-            "OutputConditionIdentifier",
-            ravpdf_core::object::PdfString::from_str("sRGB IEC61966-2.1"),
-        );
-        oi_dict.insert(
-            "Info",
-            ravpdf_core::object::PdfString::from_str("sRGB IEC61966-2.1"),
-        );
-        doc.objects
-            .insert(oi_id, ravpdf_core::object::Object::Dictionary(oi_dict));
-
-        if let Some(cat) = doc
-            .objects
-            .get_mut(&cat_id)
-            .and_then(ravpdf_core::object::Object::as_dict_mut)
-        {
-            cat.insert(
-                "OutputIntents",
-                vec![ravpdf_core::object::Object::Reference(oi_id)],
+        let has_valid_oi = crate::color_management::get_output_intents(doc)
+            .map(|intents| intents.iter().any(|oi| oi.dest_output_profile_id.is_some()))
+            .unwrap_or(false);
+        if !has_valid_oi {
+            crate::color_management::embed_output_intent(
+                doc,
+                crate::color_management::StandardIccProfile::SRgb,
+                "sRGB IEC61966-2.1",
+                "http://www.color.org",
+            )?;
+            actions_taken.push(
+                "Configured ISO 19005-1 PDF/A OutputIntent (/GTS_PDFA1) with embedded sRGB ICC profile"
+                    .to_string(),
             );
-            actions_taken
-                .push("Configured ISO 19005-1 PDF/A OutputIntent (/GTS_PDFA1)".to_string());
         }
     }
 
@@ -416,7 +403,11 @@ pub fn execute_preflight_fixup(
     }
 
     if fixup == PreflightFixup::ConvertRgbToCmyk || fixup == PreflightFixup::FixAll {
-        actions_taken.push("Enforced DeviceCMYK prepress output transformation".to_string());
+        let converted = crate::color_management::convert_document_colors(doc, "DeviceCMYK")?;
+        actions_taken.push(format!(
+            "Converted RGB color operators to DeviceCMYK in {} stream(s)",
+            converted
+        ));
     }
 
     if actions_taken.is_empty() {
@@ -453,5 +444,51 @@ mod tests {
         assert!(rep_after.is_compliant);
         assert_eq!(rep_after.total_errors, 0);
         assert!(rep_after.total_passed >= 4);
+    }
+
+    #[test]
+    fn test_preflight_accepts_pdf_2_0_and_fixups() {
+        let mut doc = PdfDocument::new();
+        doc.version = (2, 0);
+        doc.add_page_with_content(612.0, 792.0, b"1.0 0.0 0.0 rg\n0 0 100 100 re f\n".to_vec());
+
+        let rep = run_preflight(&doc, PreflightProfile::GeneralQuality);
+        let spec_check = rep
+            .checks
+            .iter()
+            .find(|c| c.id == "RULE-SPEC-01")
+            .expect("RULE-SPEC-01");
+        assert!(spec_check.passed, "PDF 2.0 should pass version check");
+
+        // ConvertRgbToCmyk should actually rewrite content stream color operators
+        let cmyk_msg = execute_preflight_fixup(&mut doc, PreflightFixup::ConvertRgbToCmyk)
+            .expect("convert rgb to cmyk");
+        assert!(cmyk_msg.contains("1 stream(s)"));
+        let content = doc.get_page_content(0).expect("page content");
+        let content_str = String::from_utf8_lossy(&content);
+        assert!(content_str.contains(" k"));
+        assert!(!content_str.contains(" rg"));
+
+        // SetPdfAOutputIntent should embed a valid ICC profile stream if missing
+        execute_preflight_fixup(&mut doc, PreflightFixup::SetPdfAOutputIntent)
+            .expect("set output intent");
+        let intents = crate::color_management::get_output_intents(&doc).expect("get intents");
+        assert_eq!(intents.len(), 1);
+        let icc_id = intents[0]
+            .dest_output_profile_id
+            .expect("DestOutputProfile should be embedded");
+        if let Some(Object::Stream(s)) = doc.objects.get(&icc_id) {
+            let decoded = s.decode().expect("decode ICC stream");
+            assert!(decoded.len() >= 128);
+            assert_eq!(&decoded[36..40], b"acsp");
+        } else {
+            panic!("Expected ICC profile stream object");
+        }
+
+        // Calling again should not duplicate an already-valid output intent
+        execute_preflight_fixup(&mut doc, PreflightFixup::SetPdfAOutputIntent)
+            .expect("idempotent output intent");
+        let intents_after = crate::color_management::get_output_intents(&doc).expect("get intents");
+        assert_eq!(intents_after.len(), 1);
     }
 }

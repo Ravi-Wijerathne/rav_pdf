@@ -187,23 +187,25 @@ impl CMap {
                                             if let CMapToken::Hex(dst_hex) = &tokens[idx] {
                                                 let dst_str = hex_to_unicode_string(dst_hex);
                                                 cmap.code_to_unicode.insert(cur_code, dst_str);
-                                                cur_code += 1;
+                                                match cur_code.checked_add(1) {
+                                                    Some(next) => cur_code = next,
+                                                    None => {
+                                                        idx += 1;
+                                                        break;
+                                                    }
+                                                }
                                             }
                                             idx += 1;
                                         }
                                         continue;
                                     } else if let CMapToken::Hex(dst_start_hex) = &tokens[idx + 2] {
-                                        if let Ok(dst_start_code) =
-                                            u32::from_str_radix(dst_start_hex, 16)
-                                        {
-                                            for offset in 0..=(end_code.saturating_sub(start_code)) {
-                                                let cur_code = start_code + offset;
-                                                let cur_dst = dst_start_code + offset;
-                                                if let Some(ch) = char::from_u32(cur_dst) {
-                                                    cmap.code_to_unicode
-                                                        .insert(cur_code, ch.to_string());
-                                                }
-                                            }
+                                        if end_code >= start_code {
+                                            insert_bfrange_entries(
+                                                &mut cmap.code_to_unicode,
+                                                start_code,
+                                                end_code,
+                                                dst_start_hex,
+                                            );
                                         }
                                         idx += 3;
                                         continue;
@@ -256,6 +258,78 @@ impl CMap {
             }
         }
         out
+    }
+}
+
+fn insert_bfrange_entries(
+    map: &mut HashMap<u32, String>,
+    start_code: u32,
+    end_code: u32,
+    dst_start_hex: &str,
+) {
+    const MAX_BFRANGE_SPAN: u32 = 65535;
+    let span = end_code.saturating_sub(start_code).min(MAX_BFRANGE_SPAN);
+
+    // Handle 4-byte UTF-16BE destination values (surrogate pairs for U+10000+ or 2-char sequences)
+    if dst_start_hex.len() == 8 {
+        if let (Ok(hi), Ok(lo)) = (
+            u16::from_str_radix(&dst_start_hex[0..4], 16),
+            u16::from_str_radix(&dst_start_hex[4..8], 16),
+        ) {
+            if (0xD800..=0xDBFF).contains(&hi) && (0xDC00..=0xDFFF).contains(&lo) {
+                let base_scalar =
+                    0x10000 + (((hi - 0xD800) as u32) << 10) + ((lo - 0xDC00) as u32);
+                for offset in 0..=span {
+                    let cur_code = match start_code.checked_add(offset) {
+                        Some(c) => c,
+                        None => break,
+                    };
+                    let cur_scalar = match base_scalar.checked_add(offset) {
+                        Some(s) => s,
+                        None => break,
+                    };
+                    if let Some(ch) = char::from_u32(cur_scalar) {
+                        map.insert(cur_code, ch.to_string());
+                    }
+                }
+                return;
+            }
+            for offset in 0..=span {
+                let cur_code = match start_code.checked_add(offset) {
+                    Some(c) => c,
+                    None => break,
+                };
+                let offset_u16 = match u16::try_from(offset) {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                let cur_lo = match lo.checked_add(offset_u16) {
+                    Some(v) => v,
+                    None => break,
+                };
+                if let Ok(s) = std::char::decode_utf16([hi, cur_lo]).collect::<Result<String, _>>()
+                {
+                    map.insert(cur_code, s);
+                }
+            }
+            return;
+        }
+    }
+
+    if let Ok(dst_start_code) = u32::from_str_radix(dst_start_hex, 16) {
+        for offset in 0..=span {
+            let cur_code = match start_code.checked_add(offset) {
+                Some(c) => c,
+                None => break,
+            };
+            let cur_dst = match dst_start_code.checked_add(offset) {
+                Some(d) => d,
+                None => break,
+            };
+            if let Some(ch) = char::from_u32(cur_dst) {
+                map.insert(cur_code, ch.to_string());
+            }
+        }
     }
 }
 
@@ -683,5 +757,26 @@ endcmap
     fn test_winansi_decoding() {
         let bytes = vec![b'H', b'e', b'l', b'l', b'o', 0x93, b'W', 0x94];
         assert_eq!(decode_winansi(&bytes), "Hello“W”");
+    }
+
+    #[test]
+    fn test_cmap_bfrange_surrogate_pairs() {
+        let cmap_sample = br#"
+begincmap
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+2 beginbfrange
+<0010> <0012> <D83DDE00>
+<0020> <0021> <1F680>
+endbfrange
+endcmap
+"#;
+        let cmap = CMap::parse(cmap_sample);
+        assert_eq!(cmap.code_to_unicode.get(&0x0010).map(String::as_str), Some("😀"));
+        assert_eq!(cmap.code_to_unicode.get(&0x0011).map(String::as_str), Some("😁"));
+        assert_eq!(cmap.code_to_unicode.get(&0x0012).map(String::as_str), Some("😂"));
+        assert_eq!(cmap.code_to_unicode.get(&0x0020).map(String::as_str), Some("🚀"));
+        assert_eq!(cmap.code_to_unicode.get(&0x0021).map(String::as_str), Some("🚁"));
     }
 }

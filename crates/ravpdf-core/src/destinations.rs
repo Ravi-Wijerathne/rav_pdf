@@ -156,67 +156,110 @@ pub fn get_named_destinations(doc: &PdfDocument) -> Result<Vec<NamedDestination>
     let page_ids = doc.page_ids();
     let mut results = Vec::new();
 
-    // 1. Check Catalog /Dests dictionary (PDF 1.1+)
-    if let Some(dests_dict) = catalog.get_dict("Dests") {
+    // 1. Check Catalog /Dests dictionary (PDF 1.1+), resolving indirect reference if needed
+    if let Some(dests_dict) = catalog
+        .get("Dests")
+        .and_then(|o| doc.resolve(o))
+        .and_then(Object::as_dict)
+    {
         for (name, val) in &dests_dict.map {
-            if let Some(dest_arr) = val.as_array() {
-                if let Some(dest) = parse_destination_array(dest_arr, &page_ids, name.as_str()) {
+            let resolved_val = doc.resolve(val);
+            let dest_arr = match resolved_val {
+                Some(Object::Array(arr)) => Some(arr.as_slice()),
+                Some(Object::Dictionary(d)) => d
+                    .get("D")
+                    .and_then(|o| doc.resolve(o))
+                    .and_then(Object::as_array),
+                _ => None,
+            };
+            if let Some(arr) = dest_arr {
+                if let Some(dest) = parse_destination_array(arr, &page_ids, name.as_str()) {
                     results.push(dest);
-                }
-            } else if let Some(dest_obj_id) = val.as_reference() {
-                if let Some(Object::Array(arr)) = doc.objects.get(&dest_obj_id) {
-                    if let Some(dest) = parse_destination_array(arr, &page_ids, name.as_str()) {
-                        results.push(dest);
-                    }
                 }
             }
         }
     }
 
-    // 2. Check Catalog /Names /Dests name tree (PDF 1.2+)
-    if let Some(names_dict) = catalog.get_dict("Names") {
-        if let Some(dests_obj) = names_dict.get("Dests") {
-            let dests_tree_dict = match dests_obj {
-                Object::Dictionary(d) => Some(d),
-                Object::Reference(id) => doc.objects.get(id).and_then(Object::as_dict),
-                _ => None,
-            };
-            if let Some(tree) = dests_tree_dict {
-                if let Some(arr) = tree.get_array("Names") {
-                    let mut i = 0;
-                    while i + 1 < arr.len() {
-                        let name_str = match &arr[i] {
-                            Object::String(s) => s.to_string_lossy(),
-                            Object::Name(n) => n.as_str().to_string(),
-                            _ => String::new(),
-                        };
-                        if !name_str.is_empty() {
-                            let dest_val = &arr[i + 1];
-                            if let Some(d_arr) = dest_val.as_array() {
-                                if let Some(dest) = parse_destination_array(d_arr, &page_ids, &name_str) {
-                                    if !results.iter().any(|r| r.name == name_str) {
-                                        results.push(dest);
-                                    }
-                                }
-                            } else if let Some(id) = dest_val.as_reference() {
-                                if let Some(Object::Array(d_arr)) = doc.objects.get(&id) {
-                                    if let Some(dest) = parse_destination_array(d_arr, &page_ids, &name_str) {
-                                        if !results.iter().any(|r| r.name == name_str) {
-                                            results.push(dest);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        i += 2;
-                    }
-                }
+    // 2. Check Catalog /Names /Dests name tree (PDF 1.2+), including indirect refs and /Kids
+    if let Some(names_dict) = catalog
+        .get("Names")
+        .and_then(|o| doc.resolve(o))
+        .and_then(Object::as_dict)
+    {
+        if let Some(tree) = names_dict
+            .get("Dests")
+            .and_then(|o| doc.resolve(o))
+            .and_then(Object::as_dict)
+        {
+            let mut visited = std::collections::HashSet::new();
+            if let Some(Object::Reference(id)) = names_dict.get("Dests") {
+                visited.insert(*id);
             }
+            collect_dests_from_name_tree(doc, tree, &page_ids, &mut visited, &mut results);
         }
     }
 
     results.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(results)
+}
+
+fn collect_dests_from_name_tree(
+    doc: &PdfDocument,
+    tree: &PdfDictionary,
+    page_ids: &[ObjectId],
+    visited: &mut std::collections::HashSet<ObjectId>,
+    results: &mut Vec<NamedDestination>,
+) {
+    if let Some(arr) = tree
+        .get("Names")
+        .and_then(|o| doc.resolve(o))
+        .and_then(Object::as_array)
+    {
+        let mut i = 0;
+        while i + 1 < arr.len() {
+            let name_str = match &arr[i] {
+                Object::String(s) => s.to_string_lossy(),
+                Object::Name(n) => n.as_str().to_string(),
+                _ => String::new(),
+            };
+            if !name_str.is_empty() {
+                let dest_val = doc.resolve(&arr[i + 1]);
+                let dest_arr = match dest_val {
+                    Some(Object::Array(a)) => Some(a.as_slice()),
+                    Some(Object::Dictionary(d)) => d
+                        .get("D")
+                        .and_then(|o| doc.resolve(o))
+                        .and_then(Object::as_array),
+                    _ => None,
+                };
+                if let Some(d_arr) = dest_arr {
+                    if let Some(dest) = parse_destination_array(d_arr, page_ids, &name_str) {
+                        if !results.iter().any(|r| r.name == name_str) {
+                            results.push(dest);
+                        }
+                    }
+                }
+            }
+            i += 2;
+        }
+    }
+
+    if let Some(kids) = tree
+        .get("Kids")
+        .and_then(|o| doc.resolve(o))
+        .and_then(Object::as_array)
+    {
+        for kid in kids {
+            if let Some(kid_id) = kid.as_reference() {
+                if !visited.insert(kid_id) {
+                    continue;
+                }
+            }
+            if let Some(kid_dict) = doc.resolve(kid).and_then(Object::as_dict) {
+                collect_dests_from_name_tree(doc, kid_dict, page_ids, visited, results);
+            }
+        }
+    }
 }
 
 fn parse_destination_array(
@@ -370,5 +413,53 @@ mod tests {
         let dests_after = get_named_destinations(&doc).expect("get dests after remove");
         assert_eq!(dests_after.len(), 2);
         assert!(!dests_after.iter().any(|d| d.name == "Chapter1"));
+    }
+
+    #[test]
+    fn test_indirect_dests_and_names_kids_tree() {
+        let mut doc = PdfDocument::new();
+        let p0 = doc.add_blank_page(612.0, 792.0);
+        let p1 = doc.add_blank_page(612.0, 792.0);
+
+        let dests_id = doc.next_object_id();
+        let mut dests_dict = PdfDictionary::new();
+        dests_dict.insert(
+            "DirectRefDest",
+            Object::Array(DestinationView::Fit.to_array(p0)),
+        );
+        doc.objects.insert(dests_id, Object::Dictionary(dests_dict));
+
+        let leaf_id = doc.next_object_id();
+        let mut leaf = PdfDictionary::new();
+        leaf.insert(
+            "Names",
+            vec![
+                Object::String("KidDest".into()),
+                Object::Array(DestinationView::FitH { top: Some(100.0) }.to_array(p1)),
+            ],
+        );
+        doc.objects.insert(leaf_id, Object::Dictionary(leaf));
+
+        let dests_tree_id = doc.next_object_id();
+        let mut dests_tree = PdfDictionary::new();
+        dests_tree.insert("Kids", vec![Object::Reference(leaf_id)]);
+        doc.objects
+            .insert(dests_tree_id, Object::Dictionary(dests_tree));
+
+        let names_id = doc.next_object_id();
+        let mut names_dict = PdfDictionary::new();
+        names_dict.insert("Dests", dests_tree_id);
+        doc.objects.insert(names_id, Object::Dictionary(names_dict));
+
+        let catalog = doc.catalog_mut().unwrap();
+        catalog.insert("Dests", dests_id);
+        catalog.insert("Names", names_id);
+
+        let dests = get_named_destinations(&doc).expect("get indirect dests");
+        assert_eq!(dests.len(), 2);
+        assert_eq!(dests[0].name, "DirectRefDest");
+        assert_eq!(dests[0].page_index, 0);
+        assert_eq!(dests[1].name, "KidDest");
+        assert_eq!(dests[1].page_index, 1);
     }
 }

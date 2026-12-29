@@ -1930,24 +1930,26 @@ impl RavPdfApp {
         self.search_results.clear();
         self.current_search_idx = 0;
 
-        if let Some(tab) = self.active_tab() {
+        let search_matches = if let Some(tab) = self.active_tab() {
             if !self.search_query.trim().is_empty() {
-                if let Ok(matches) = search_document(
+                search_document(
                     &tab.doc,
                     &self.search_query,
                     self.search_is_regex,
                     self.search_case_sensitive,
-                ) {
-                    self.search_results = matches;
-                    if let Some(first) = self.search_results.first() {
-                        let page_idx = first.page_index;
-                        if let Some(t) = self.active_tab_mut() {
-                            t.current_page = page_idx;
-                            t.page_input_buffer = (page_idx + 1).to_string();
-                            t.invalidate_page_texture();
-                        }
-                    }
-                }
+                )
+                .ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(matches) = search_matches {
+            self.search_results = matches;
+            if let Some(first) = self.search_results.first() {
+                let page_idx = first.page_index;
+                self.record_page_navigation(page_idx);
             }
         }
     }
@@ -1990,10 +1992,19 @@ impl RavPdfApp {
         }
     }
 
-    /// Handles keyboard shortcuts (FR-01.2.1, FR-34.1).
+    /// Handles keyboard shortcuts (FR-01.2.1, FR-01.3.1, FR-01.3.2, FR-34.1).
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
         let has_doc = self.active_tab().is_some();
         let total_pages = self.active_tab().map(|t| t.doc.page_count()).unwrap_or(0);
+        let current_page = self.active_tab().map(|t| t.current_page).unwrap_or(0);
+        let wants_kb = ctx.wants_keyboard_input();
+        let screen = ctx.screen_rect();
+        let nav_step = if self.page_view_mode == PageViewMode::TwoPageFacing {
+            2
+        } else {
+            1
+        };
+        let mut nav_target: Option<usize> = None;
 
         ctx.input(|i| {
             // Open / New / Save
@@ -2006,8 +2017,10 @@ impl RavPdfApp {
             if i.modifiers.ctrl && i.key_pressed(Key::S) && has_doc {
                 let needs_save_dialog = if let Some(tab) = self.active_tab_mut() {
                     if tab.file_path.is_some() {
-                        let _ = tab.save();
-                        self.status_message = format!("Saved: {}", tab.title);
+                        match tab.save() {
+                            Ok(()) => self.status_message = format!("Saved: {}", tab.title),
+                            Err(e) => self.status_message = format!("Save failed: {}", e),
+                        }
                         false
                     } else {
                         true
@@ -2052,7 +2065,7 @@ impl RavPdfApp {
                 self.show_js_console_dialog = true;
             }
 
-            // Zoom shortcuts
+            // Zoom shortcuts (FR-01.3.1: 1%–6400%, FR-01.3.2: fit/actual size)
             if i.modifiers.ctrl
                 && (i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals))
                 && has_doc
@@ -2064,7 +2077,30 @@ impl RavPdfApp {
             }
             if i.modifiers.ctrl && i.key_pressed(Key::Minus) && has_doc {
                 if let Some(tab) = self.active_tab_mut() {
-                    tab.target_zoom = (tab.target_zoom / 1.25).max(0.1);
+                    tab.target_zoom = (tab.target_zoom / 1.25).max(0.01);
+                    ctx.request_repaint();
+                }
+            }
+            if i.modifiers.ctrl && i.key_pressed(Key::Num0) && has_doc {
+                let avail_w = screen.width() - (if self.sidebar_open { 260.0 } else { 60.0 });
+                let avail_h = screen.height() - 140.0;
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.fit_to_page(avail_w, avail_h);
+                    ctx.request_repaint();
+                }
+            }
+            if i.modifiers.ctrl && i.key_pressed(Key::Num1) && has_doc {
+                let avail_w = screen.width() - (if self.sidebar_open { 240.0 } else { 40.0 });
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.fit_to_width(avail_w);
+                    ctx.request_repaint();
+                }
+            }
+            if i.modifiers.ctrl && i.key_pressed(Key::Num9) && has_doc {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.zoom = 1.0;
+                    tab.target_zoom = 1.0;
+                    tab.invalidate_render();
                     ctx.request_repaint();
                 }
             }
@@ -2097,41 +2133,35 @@ impl RavPdfApp {
             }
 
             // Navigation shortcuts (FR-01.2.1)
-            if has_doc && total_pages > 0 {
-                let nav_step = if self.page_view_mode == PageViewMode::TwoPageFacing {
-                    2
-                } else {
-                    1
-                };
-                if let Some(tab) = self.active_tab_mut() {
-                    if (i.key_pressed(Key::PageDown) || i.key_pressed(Key::ArrowRight))
-                        && tab.current_page + 1 < total_pages
-                    {
-                        tab.current_page =
-                            (tab.current_page + nav_step).min(total_pages.saturating_sub(1));
-                        tab.page_input_buffer = (tab.current_page + 1).to_string();
-                        tab.invalidate_page_texture();
-                    }
-                    if (i.key_pressed(Key::PageUp) || i.key_pressed(Key::ArrowLeft))
-                        && tab.current_page > 0
-                    {
-                        tab.current_page = tab.current_page.saturating_sub(nav_step);
-                        tab.page_input_buffer = (tab.current_page + 1).to_string();
-                        tab.invalidate_page_texture();
-                    }
-                    if i.key_pressed(Key::Home) {
-                        tab.current_page = 0;
-                        tab.page_input_buffer = "1".into();
-                        tab.invalidate_page_texture();
-                    }
-                    if i.key_pressed(Key::End) {
-                        tab.current_page = total_pages.saturating_sub(1);
-                        tab.page_input_buffer = (tab.current_page + 1).to_string();
-                        tab.invalidate_page_texture();
-                    }
+            if has_doc
+                && total_pages > 0
+                && !wants_kb
+                && !i.modifiers.alt
+                && !i.modifiers.ctrl
+                && !i.modifiers.command
+            {
+                if (i.key_pressed(Key::PageDown) || i.key_pressed(Key::ArrowRight))
+                    && current_page + 1 < total_pages
+                {
+                    nav_target = Some((current_page + nav_step).min(total_pages.saturating_sub(1)));
+                }
+                if (i.key_pressed(Key::PageUp) || i.key_pressed(Key::ArrowLeft))
+                    && current_page > 0
+                {
+                    nav_target = Some(current_page.saturating_sub(nav_step));
+                }
+                if i.key_pressed(Key::Home) {
+                    nav_target = Some(0);
+                }
+                if i.key_pressed(Key::End) {
+                    nav_target = Some(total_pages.saturating_sub(1));
                 }
             }
         });
+
+        if let Some(target) = nav_target {
+            self.record_page_navigation(target);
+        }
     }
 
     /// Renders the multi-tab strip (FR-01.4).
@@ -2144,6 +2174,8 @@ impl RavPdfApp {
         let mut tab_to_select: Option<usize> = None;
         let mut create_new = false;
 
+        let visuals = ctx.style().visuals.clone();
+
         egui::TopBottomPanel::top("tab_bar")
             .min_height(30.0)
             .show(ctx, |ui| {
@@ -2153,8 +2185,9 @@ impl RavPdfApp {
                     for (idx, tab) in self.tabs.iter().enumerate() {
                         let is_active = self.active_tab_idx == Some(idx);
                         let mod_mark = if tab.is_modified { "● " } else { "" };
-                        let display_title = if tab.title.len() > 26 {
-                            format!("{}…", &tab.title[..24])
+                        let display_title = if tab.title.chars().count() > 26 {
+                            let truncated: String = tab.title.chars().take(24).collect();
+                            format!("{}…", truncated)
                         } else {
                             tab.title.clone()
                         };
@@ -2167,9 +2200,9 @@ impl RavPdfApp {
                             )
                         } else {
                             (
-                                Color32::from_rgb(34, 34, 39),
-                                Color32::from_rgb(55, 55, 63),
-                                Color32::from_rgb(180, 180, 188),
+                                visuals.widgets.inactive.bg_fill,
+                                visuals.widgets.inactive.bg_stroke.color,
+                                visuals.widgets.inactive.fg_stroke.color,
                             )
                         };
 
@@ -2277,8 +2310,10 @@ impl RavPdfApp {
                     {
                         let needs_save_dialog = if let Some(tab) = self.active_tab_mut() {
                             if tab.file_path.is_some() {
-                                let _ = tab.save();
-                                self.status_message = format!("Saved: {}", tab.title);
+                                match tab.save() {
+                                    Ok(()) => self.status_message = format!("Saved: {}", tab.title),
+                                    Err(e) => self.status_message = format!("Save failed: {}", e),
+                                }
                                 false
                             } else {
                                 true
@@ -2656,7 +2691,7 @@ impl RavPdfApp {
                         ui.close_menu();
                     }
                     if ui
-                        .add_enabled(has_doc, Button::new("Fit to Width (Ctrl+9)"))
+                        .add_enabled(has_doc, Button::new("Fit to Width (Ctrl+1)"))
                         .clicked()
                     {
                         let screen = ctx.screen_rect();
@@ -2668,11 +2703,12 @@ impl RavPdfApp {
                         ui.close_menu();
                     }
                     if ui
-                        .add_enabled(has_doc, Button::new("Actual Size (100%)"))
+                        .add_enabled(has_doc, Button::new("Actual Size (100%) (Ctrl+9)"))
                         .clicked()
                     {
                         if let Some(tab) = self.active_tab_mut() {
                             tab.zoom = 1.0;
+                            tab.target_zoom = 1.0;
                             tab.invalidate_render();
                         }
                         ui.close_menu();
@@ -2802,10 +2838,10 @@ impl RavPdfApp {
                         .clicked()
                     {
                         if let Some(tab) = self.active_tab_mut() {
-                            let curr = tab.current_page;
-                            let _ = rotate_page(&mut tab.doc, curr, 90);
-                            tab.is_modified = true;
+                            tab.rotation = (tab.rotation + 90).rem_euclid(360);
+                            let rot = tab.rotation;
                             tab.invalidate_render();
+                            self.status_message = format!("View rotation: {}°", rot);
                         }
                         ui.close_menu();
                     }
@@ -3256,6 +3292,86 @@ impl RavPdfApp {
                     }
                 });
 
+                ui.menu_button("Window", |ui| {
+                    let has_multiple_tabs = self.tabs.len() > 1;
+                    if ui
+                        .add_enabled(has_doc, Button::new("Close Tab (Ctrl+W)"))
+                        .clicked()
+                    {
+                        if let Some(idx) = self.active_tab_idx {
+                            self.request_close_tab(idx);
+                        }
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(has_multiple_tabs, Button::new("Next Tab"))
+                        .clicked()
+                    {
+                        if let Some(idx) = self.active_tab_idx {
+                            let next = (idx + 1) % self.tabs.len();
+                            self.active_tab_idx = Some(next);
+                            self.status_message = format!("Active: {}", self.tabs[next].title);
+                        }
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(has_multiple_tabs, Button::new("Previous Tab"))
+                        .clicked()
+                    {
+                        if let Some(idx) = self.active_tab_idx {
+                            let prev = (idx + self.tabs.len() - 1) % self.tabs.len();
+                            self.active_tab_idx = Some(prev);
+                            self.status_message = format!("Active: {}", self.tabs[prev].title);
+                        }
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(
+                            has_doc,
+                            egui::SelectableLabel::new(
+                                self.split_view_enabled,
+                                "Toggle Split View (Ctrl+Shift+T)",
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.split_view_enabled = !self.split_view_enabled;
+                        if self.split_view_enabled {
+                            let total =
+                                self.active_tab().map(|t| t.doc.page_count()).unwrap_or(0);
+                            self.split_view_second_page = self
+                                .active_tab()
+                                .map(|t| (t.current_page + 1).min(total.saturating_sub(1)))
+                                .unwrap_or(0);
+                        }
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add(egui::SelectableLabel::new(
+                            self.sidebar_open,
+                            "Toggle Sidebar",
+                        ))
+                        .clicked()
+                    {
+                        self.sidebar_open = !self.sidebar_open;
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(
+                            has_doc,
+                            egui::SelectableLabel::new(
+                                self.is_full_screen,
+                                "Full Screen (F11 / Ctrl+L)",
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.is_full_screen = !self.is_full_screen;
+                        ui.close_menu();
+                    }
+                });
+
                 ui.menu_button("Help", |ui| {
                     if ui.button("About RAV PDF").clicked() {
                         self.status_message = "RAV PDF 1.0 (ISO 32000 Conformance)".into();
@@ -3300,7 +3416,22 @@ impl RavPdfApp {
                     .on_hover_text("Save document (Ctrl+S)")
                     .clicked()
                 {
-                    self.save_file_dialog();
+                    let needs_save_dialog = if let Some(tab) = self.active_tab_mut() {
+                        if tab.file_path.is_some() {
+                            match tab.save() {
+                                Ok(()) => self.status_message = format!("Saved: {}", tab.title),
+                                Err(e) => self.status_message = format!("Save failed: {}", e),
+                            }
+                            false
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    };
+                    if needs_save_dialog {
+                        self.save_file_dialog();
+                    }
                 }
 
                 if ui
@@ -3427,7 +3558,7 @@ impl RavPdfApp {
                             has_doc,
                             Button::new(egui::RichText::new(egui_phosphor::regular::ARROWS_OUT).size(13.0)),
                         )
-                        .on_hover_text("Fit to Width (Ctrl+9)")
+                        .on_hover_text("Fit to Width (Ctrl+1)")
                         .clicked()
                     {
                         let screen = ctx.screen_rect();
@@ -3478,7 +3609,7 @@ impl RavPdfApp {
                         .clicked()
                     {
                         if let Some(tab) = self.active_tab_mut() {
-                            tab.target_zoom = (tab.target_zoom / 1.2).max(0.1);
+                            tab.target_zoom = (tab.target_zoom / 1.2).max(0.01);
                             ctx.request_repaint();
                         }
                     }
@@ -3679,10 +3810,10 @@ impl RavPdfApp {
                             .clicked()
                         {
                             if let Some(tab) = self.active_tab_mut() {
-                                let curr = tab.current_page;
-                                let _ = rotate_page(&mut tab.doc, curr, 90);
-                                tab.is_modified = true;
+                                tab.rotation = (tab.rotation + 90).rem_euclid(360);
+                                let rot = tab.rotation;
                                 tab.invalidate_render();
+                                self.status_message = format!("View rotation: {}°", rot);
                             }
                         }
 
@@ -4150,11 +4281,7 @@ impl RavPdfApp {
                     {
                         self.current_search_idx -= 1;
                         let target_page = self.search_results[self.current_search_idx].page_index;
-                        if let Some(tab) = self.active_tab_mut() {
-                            tab.current_page = target_page;
-                            tab.page_input_buffer = (target_page + 1).to_string();
-                            tab.invalidate_page_texture();
-                        }
+                        self.record_page_navigation(target_page);
                     }
                     if ui
                         .button(egui::RichText::new(egui_phosphor::regular::CARET_DOWN).size(13.0))
@@ -4164,11 +4291,7 @@ impl RavPdfApp {
                     {
                         self.current_search_idx += 1;
                         let target_page = self.search_results[self.current_search_idx].page_index;
-                        if let Some(tab) = self.active_tab_mut() {
-                            tab.current_page = target_page;
-                            tab.page_input_buffer = (target_page + 1).to_string();
-                            tab.invalidate_page_texture();
-                        }
+                        self.record_page_navigation(target_page);
                     }
                 } else if !self.search_query.is_empty() {
                     ui.weak("(No matches)");
@@ -4579,11 +4702,7 @@ impl RavPdfApp {
                         if let Some(act) = page_action {
                             match act {
                                 PageAction::Select(idx) => {
-                                    if let Some(tab) = self.active_tab_mut() {
-                                        tab.current_page = idx;
-                                        tab.page_input_buffer = (idx + 1).to_string();
-                                        tab.invalidate_render();
-                                    }
+                                    self.record_page_navigation(idx);
                                 }
                                 PageAction::Rotate(idx) => {
                                     if let Some(tab) = self.active_tab_mut() {
@@ -4763,11 +4882,7 @@ impl RavPdfApp {
                         });
 
                         if let Some(page_idx) = target_page {
-                            if let Some(tab) = self.active_tab_mut() {
-                                tab.current_page = page_idx;
-                                tab.page_input_buffer = (page_idx + 1).to_string();
-                                tab.invalidate_render();
-                            }
+                            self.record_page_navigation(page_idx);
                         }
                     }
 
@@ -4854,11 +4969,7 @@ impl RavPdfApp {
                         }
 
                         if let Some(page_idx) = target_page {
-                            if let Some(tab) = self.active_tab_mut() {
-                                tab.current_page = page_idx;
-                                tab.page_input_buffer = (page_idx + 1).to_string();
-                                tab.invalidate_render();
-                            }
+                            self.record_page_navigation(page_idx);
                         }
                     }
 
@@ -5009,8 +5120,35 @@ impl RavPdfApp {
                             ui.label(format!("Pages: {}", page_count));
                             ui.label(format!("Page Size: {}", dims_str));
                             ui.label(format!("PDF Version: {}.{}", tab.doc.version.0, tab.doc.version.1));
-                            let enc = tab.doc.trailer.contains_key("Encrypt");
-                            ui.label(format!("Security: {}", if enc { "AES-128 Encrypted" } else { "None" }));
+                            let sec_label = match tab.doc.trailer.get("Encrypt") {
+                                Some(enc_obj) => {
+                                    let dict = match enc_obj {
+                                        ravpdf_core::object::Object::Dictionary(d) => Some(d),
+                                        ravpdf_core::object::Object::Reference(id) => {
+                                            tab.doc.get_object(*id).and_then(|o| o.as_dict())
+                                        }
+                                        _ => None,
+                                    };
+                                    match dict {
+                                        Some(d) => {
+                                            let v = d.get_i64("V").unwrap_or(0);
+                                            let len = d.get_i64("Length").unwrap_or(40);
+                                            if v == 5 || len >= 256 {
+                                                "AES-256 Encrypted"
+                                            } else if v == 4 {
+                                                "AES-128 Encrypted"
+                                            } else if len >= 128 {
+                                                "RC4 128-bit Encrypted"
+                                            } else {
+                                                "Encrypted"
+                                            }
+                                        }
+                                        None => "Encrypted",
+                                    }
+                                }
+                                None => "None",
+                            };
+                            ui.label(format!("Security: {}", sec_label));
 
                             ui.add_space(8.0);
                             if ui.button("Full Details Dialog (Ctrl+D)").clicked() {
@@ -5221,11 +5359,7 @@ impl RavPdfApp {
                             });
 
                             if let Some(p) = jump_page {
-                                if let Some(tab) = self.active_tab_mut() {
-                                    tab.current_page = p;
-                                    tab.page_input_buffer = (p + 1).to_string();
-                                    tab.invalidate_render();
-                                }
+                                self.record_page_navigation(p);
                             }
                         }
                     }
@@ -5427,11 +5561,7 @@ impl RavPdfApp {
 
                         if let Some((idx, p_idx)) = clicked_match {
                             self.current_search_idx = idx;
-                            if let Some(tab) = self.active_tab_mut() {
-                                tab.current_page = p_idx;
-                                tab.page_input_buffer = (p_idx + 1).to_string();
-                                tab.invalidate_render();
-                            }
+                            self.record_page_navigation(p_idx);
                         }
                     }
 
@@ -5439,7 +5569,7 @@ impl RavPdfApp {
                         ui.horizontal(|ui| {
                             ui.heading("Accessibility");
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.button("Auditing...").on_hover_text("Refresh accessibility audit").clicked() {
+                                if ui.button("Audit").on_hover_text("Refresh accessibility audit").clicked() {
                                     if let Some(tab) = self.active_tab() {
                                         self.accessibility_report = audit_accessibility(&tab.doc).ok();
                                     }
@@ -5893,12 +6023,7 @@ impl RavPdfApp {
                                                     }
                                                 }
                                                 if img_resp.double_clicked() {
-                                                    if let Some(tab) = self.active_tab_mut() {
-                                                        tab.current_page = page_idx;
-                                                        tab.page_input_buffer =
-                                                            (page_idx + 1).to_string();
-                                                        tab.invalidate_render();
-                                                    }
+                                                    self.record_page_navigation(page_idx);
                                                     self.page_view_mode = PageViewMode::SinglePage;
                                                 }
                                             } else {
@@ -6720,7 +6845,7 @@ impl RavPdfApp {
                 && self.page_view_mode != PageViewMode::OrganizePages
             {
                 if let Some(tab) = self.active_tab_mut() {
-                    tab.target_zoom = (tab.target_zoom * applied_zoom_factor).clamp(0.1, 64.0);
+                    tab.target_zoom = (tab.target_zoom * applied_zoom_factor).clamp(0.01, 64.0);
                     ctx.request_repaint();
                 }
             }
@@ -7217,12 +7342,11 @@ impl RavPdfApp {
                     }
 
                     if let Some(target) = jump_target_page {
-                        if let Some(tab) = self.active_tab_mut() {
-                            if target < tab.doc.page_count() {
-                                tab.current_page = target;
-                                tab.page_input_buffer = (target + 1).to_string();
-                                tab.invalidate_render();
-                            }
+                        let in_bounds = self
+                            .active_tab()
+                            .is_some_and(|tab| target < tab.doc.page_count());
+                        if in_bounds {
+                            self.record_page_navigation(target);
                         }
                     }
 
@@ -8084,8 +8208,9 @@ impl RavPdfApp {
                                         let factor = ((avail_w - 32.0_f32) / dw)
                                             .min((avail_h - 32.0_f32) / dh);
                                         if let Some(tab) = self.active_tab_mut() {
-                                            let target_zoom = (tab.zoom * factor).clamp(0.1_f32, 64.0_f32);
+                                            let target_zoom = (tab.zoom * factor).clamp(0.01_f32, 64.0_f32);
                                             tab.zoom = target_zoom;
+                                            tab.target_zoom = target_zoom;
                                             tab.invalidate_render();
                                             self.status_message = format!(
                                                 "Marquee zoom: {:.0}%",
@@ -8757,7 +8882,7 @@ impl RavPdfApp {
                 ui.add_space((ui.available_width() - 480.0).max(0.0) * 0.5);
                 ui.label(RichText::new(format!("{} Sub-second Rendering", egui_phosphor::regular::LIGHTNING)).size(12.0).weak());
                 ui.label("•");
-                ui.label(RichText::new(format!("{} AES-128 Encryption", egui_phosphor::regular::LOCK)).size(12.0).weak());
+                ui.label(RichText::new(format!("{} AES-128 / AES-256 Encryption", egui_phosphor::regular::LOCK)).size(12.0).weak());
                 ui.label("•");
                 ui.label(RichText::new(format!("{} Form Flattening", egui_phosphor::regular::NOTE_PENCIL)).size(12.0).weak());
                 ui.label("•");
@@ -16064,9 +16189,28 @@ impl RavPdfApp {
 
                 if toggle_lock {
                     if let Some(tab) = self.active_tab_mut() {
-                        let _ = set_annotation_locked(&mut tab.doc, annot_id, true);
-                        tab.is_modified = true;
-                        self.status_message = "Toggled annotation lock flag".into();
+                        let currently_locked = tab
+                            .doc
+                            .objects
+                            .get(&annot_id)
+                            .and_then(|o| o.as_dict())
+                            .and_then(|d| d.get_i64("F"))
+                            .map(|f| (f & 128) != 0)
+                            .unwrap_or(false);
+                        let new_locked = !currently_locked;
+                        match set_annotation_locked(&mut tab.doc, annot_id, new_locked) {
+                            Ok(()) => {
+                                tab.is_modified = true;
+                                self.status_message = if new_locked {
+                                    "Annotation locked".into()
+                                } else {
+                                    "Annotation unlocked".into()
+                                };
+                            }
+                            Err(e) => {
+                                self.status_message = format!("Failed to toggle lock: {}", e);
+                            }
+                        }
                     }
                 } else if delete_requested {
                     if let Some(tab) = self.active_tab_mut() {
@@ -16969,7 +17113,6 @@ impl eframe::App for RavPdfApp {
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
                 {
                     self.open_file(path);
-                    break;
                 }
             }
         }

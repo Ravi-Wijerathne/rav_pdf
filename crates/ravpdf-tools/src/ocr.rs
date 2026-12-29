@@ -248,7 +248,8 @@ pub fn perform_ocr_on_page(
     let page_id = page.id;
 
     // 1. Render page to high-resolution raster buffer for OCR inspection at configured DPI (FR-16.8)
-    let zoom = (config.dpi as f32) / 72.0;
+    let dpi = config.dpi.clamp(72, 600);
+    let zoom = (dpi as f32) / 72.0;
     let render_opts = RenderOptions {
         zoom,
         ..Default::default()
@@ -284,8 +285,9 @@ pub fn create_pdf_from_image_with_ocr(
     config: &OcrConfig,
 ) -> Result<(PdfDocument, OcrPageResult)> {
     let mut doc = PdfDocument::new();
-    let width_pt = (image.width() as f64) * 72.0 / (config.dpi as f64);
-    let height_pt = (image.height() as f64) * 72.0 / (config.dpi as f64);
+    let dpi = config.dpi.clamp(72, 600);
+    let width_pt = (image.width() as f64) * 72.0 / (dpi as f64);
+    let height_pt = (image.height() as f64) * 72.0 / (dpi as f64);
     let crop_box = [0.0, 0.0, width_pt, height_pt];
 
     // 1. Recognize text from the image
@@ -396,7 +398,7 @@ fn run_tesseract_ocr(
         .arg("-l")
         .arg(&lang)
         .arg("--dpi")
-        .arg(config.dpi.to_string())
+        .arg(config.dpi.clamp(72, 600).to_string())
         .arg("tsv");
 
     let status = cmd.output()?;
@@ -550,7 +552,7 @@ fn recognize_image_text_fallback(
     let mut line_bands: Vec<(u32, u32)> = Vec::new();
     let mut in_line = false;
     let mut line_start = 0;
-    let min_line_height = ((config.dpi as f32) * 0.020).max(4.0) as u32;
+    let min_line_height = ((config.dpi.clamp(72, 600) as f32) * 0.020).max(4.0) as u32;
 
     for (y, &count) in horizontal_projection.iter().enumerate() {
         let is_dark = count > (width / 250).max(2);
@@ -757,6 +759,19 @@ fn inject_ocr_content_layer(
             let y = word.rect[1];
             let font_size = word.font_size;
             let escaped = escape_pdf_string(&word.text);
+
+            if config.output_mode == OcrOutputMode::SearchableImageExact {
+                let target_w = (word.rect[2] - word.rect[0]).abs();
+                let est_w = (word.text.chars().count().max(1) as f64) * font_size * 0.55;
+                if target_w > 0.0 && est_w > 0.0 && font_size > 0.0 {
+                    let tz = (target_w / est_w * 100.0).clamp(10.0, 500.0);
+                    stream_content.push_str(&format!(
+                        "BT\n/F1 {:.2} Tf\n{:.2} Tz\n{:.2} {:.2} Td\n({}) Tj\n100 Tz\nET\n",
+                        font_size, tz, x, y, escaped
+                    ));
+                    continue;
+                }
+            }
 
             stream_content.push_str(&format!(
                 "BT\n/F1 {:.2} Tf\n{:.2} {:.2} Td\n({}) Tj\nET\n",
@@ -1378,5 +1393,65 @@ mod tests {
         // Verify Cyrillic character recognition occurred
         let text = &res.full_text;
         assert!(text.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)));
+    }
+
+    #[test]
+    fn test_ocr_dpi_clamping_and_exact_mode_tz() {
+        let img = RgbaImage::from_pixel(144, 72, image::Rgba([255, 255, 255, 255]));
+        let low_cfg = OcrConfig {
+            dpi: 10,
+            ..Default::default()
+        };
+        let (low_doc, _) = create_pdf_from_image_with_ocr(&img, &low_cfg).expect("low dpi clamped");
+        let low_page = low_doc.get_page(0).expect("low page");
+        assert!((low_page.media_box[2] - 144.0).abs() < 1e-4);
+
+        let high_cfg = OcrConfig {
+            dpi: 2400,
+            ..Default::default()
+        };
+        let (high_doc, _) = create_pdf_from_image_with_ocr(&img, &high_cfg).expect("high dpi clamped");
+        let high_page = high_doc.get_page(0).expect("high page");
+        let expected_w = 144.0 * 72.0 / 600.0;
+        assert!((high_page.media_box[2] - expected_w).abs() < 1e-4);
+
+        // SearchableImageExact emits Tz horizontal scaling while SearchableImage does not
+        let mut doc_exact = PdfDocument::new();
+        let pid_exact = doc_exact.add_blank_page(612.0, 792.0);
+        let mut doc_std = PdfDocument::new();
+        let pid_std = doc_std.add_blank_page(612.0, 792.0);
+        let result = OcrPageResult {
+            page_index: 0,
+            lines: vec![OcrLine {
+                words: vec![OcrWord {
+                    text: "EXACT".to_string(),
+                    rect: [72.0, 700.0, 172.0, 716.0],
+                    confidence: 0.99,
+                    font_size: 12.0,
+                }],
+                rect: [72.0, 700.0, 172.0, 716.0],
+                text: "EXACT".to_string(),
+                confidence: 0.99,
+            }],
+            full_text: "EXACT".to_string(),
+            average_confidence: 0.99,
+            uncertain_words_count: 0,
+            orientation_applied: 0,
+        };
+        let exact_cfg = OcrConfig {
+            output_mode: OcrOutputMode::SearchableImageExact,
+            ..Default::default()
+        };
+        let std_cfg = OcrConfig {
+            output_mode: OcrOutputMode::SearchableImage,
+            ..Default::default()
+        };
+        inject_ocr_content_layer(&mut doc_exact, pid_exact, &result, &exact_cfg).expect("exact");
+        inject_ocr_content_layer(&mut doc_std, pid_std, &result, &std_cfg).expect("std");
+        let exact_stream = String::from_utf8_lossy(&doc_exact.get_page_content(0).expect("exact content")).into_owned();
+        let std_stream = String::from_utf8_lossy(&doc_std.get_page_content(0).expect("std content")).into_owned();
+        assert!(exact_stream.contains(" Tz\n"));
+        assert!(exact_stream.contains("100 Tz\n"));
+        assert!(!std_stream.contains(" Tz\n"));
     }
 }

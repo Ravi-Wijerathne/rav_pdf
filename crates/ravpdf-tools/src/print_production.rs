@@ -80,6 +80,11 @@ pub fn apply_plate_separations(
     .filter(|&&b| b)
     .count();
 
+    // Commercial paper white stock tint (matches color_management::apply_soft_proof, FR-23.2.4)
+    let paper_tint_r = if config.simulate_paper_white { 0.985f32 } else { 1.0f32 };
+    let paper_tint_g = if config.simulate_paper_white { 0.980f32 } else { 1.0f32 };
+    let paper_tint_b = if config.simulate_paper_white { 0.965f32 } else { 1.0f32 };
+
     let mut sum_c = 0.0f64;
     let mut sum_m = 0.0f64;
     let mut sum_y = 0.0f64;
@@ -151,10 +156,10 @@ pub fn apply_plate_separations(
         let eff_y = if config.show_yellow { y } else { 0.0 };
         let eff_k = if config.show_black { k } else { 0.0 };
 
-        // Convert back to DeviceRGB display coordinates
-        let out_r = ((1.0 - eff_c) * (1.0 - eff_k)).clamp(0.0, 1.0);
-        let out_g = ((1.0 - eff_m) * (1.0 - eff_k)).clamp(0.0, 1.0);
-        let out_b = ((1.0 - eff_y) * (1.0 - eff_k)).clamp(0.0, 1.0);
+        // Convert back to DeviceRGB display coordinates with optional paper white substrate tint
+        let out_r = (((1.0 - eff_c) * (1.0 - eff_k)) * paper_tint_r).clamp(0.0, 1.0);
+        let out_g = (((1.0 - eff_m) * (1.0 - eff_k)) * paper_tint_g).clamp(0.0, 1.0);
+        let out_b = (((1.0 - eff_y) * (1.0 - eff_k)) * paper_tint_b).clamp(0.0, 1.0);
 
         out[idx] = (out_r * 255.0) as u8;
         out[idx + 1] = (out_g * 255.0) as u8;
@@ -340,7 +345,7 @@ fn draw_bullseye(cx: f64, cy: f64, r1: f64, r2: f64) -> String {
     s.push_str(&format!("{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n", cx + k2, cy + r2, cx + r2, cy + k2, cx + r2, cy));
     s.push_str(&format!("{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n", cx + r2, cy - k2, cx + k2, cy - r2, cx, cy - r2));
     s.push_str(&format!("{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n", cx - k2, cy - r2, cx - r2, cy - k2, cx - r2, cy));
-    s.push_str(&format!("{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n", cx - k2, cy + k2, cx - k2, cy + r2, cx, cy + r2));
+    s.push_str(&format!("{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n", cx - r2, cy + k2, cx - k2, cy + r2, cx, cy + r2));
     s.push_str("S\n");
     // Crosshairs
     s.push_str(&format!("{:.2} {:.2} m {:.2} {:.2} l S\n", cx - r1 - 4.0, cy, cx + r1 + 4.0, cy));
@@ -588,10 +593,28 @@ pub fn get_document_inks(doc: &PdfDocument) -> Vec<DocumentInkInfo> {
                         if arr.first().and_then(Object::as_name) == Some("Separation") {
                             let spot_name = arr.get(1).and_then(Object::as_name).unwrap_or(name.as_str());
                             if spot_name != "All" && spot_name != "None" && spotted.insert(spot_name.to_string()) {
+                                let process_cmyk = arr
+                                    .get(3)
+                                    .and_then(|obj| doc.resolve(obj))
+                                    .and_then(Object::as_dict)
+                                    .and_then(|d| d.get_array("C1"))
+                                    .and_then(|c1| {
+                                        if c1.len() == 4 {
+                                            Some((
+                                                c1[0].as_f64()? as f32,
+                                                c1[1].as_f64()? as f32,
+                                                c1[2].as_f64()? as f32,
+                                                c1[3].as_f64()? as f32,
+                                            ))
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or((0.0, 0.8, 0.6, 0.0));
                                 inks.push(DocumentInkInfo {
                                     name: spot_name.to_string(),
                                     is_spot: true,
-                                    process_cmyk: (0.0, 0.8, 0.6, 0.0), // vibrant spot estimate
+                                    process_cmyk,
                                 });
                             }
                         }
@@ -630,8 +653,60 @@ pub fn apply_ink_manager(doc: &mut PdfDocument, config: &InkManagerConfig) -> Re
                     if let Some(arr) = maybe_arr {
                         if arr.first().and_then(Object::as_name) == Some("Separation") {
                             let spot_name = arr.get(1).and_then(Object::as_name).unwrap_or(key.as_str()).to_string();
-                            if config.convert_all_spots_to_process || spot_map.contains_key(&spot_name) {
-                                // Convert Separation color space to DeviceCMYK
+                            if let Some(&(c, m, y, k)) = spot_map.get(&spot_name) {
+                                // ISO 32000-1 Clause 8.6.6.4 + 7.10.2: Type 2 tintTransform mapping tint [0,1] -> DeviceCMYK
+                                let c = c.clamp(0.0, 1.0) as f64;
+                                let m = m.clamp(0.0, 1.0) as f64;
+                                let y = y.clamp(0.0, 1.0) as f64;
+                                let k = k.clamp(0.0, 1.0) as f64;
+                                let mut tint_fn = PdfDictionary::new();
+                                tint_fn.insert("FunctionType", Object::Integer(2));
+                                tint_fn.insert("Domain", vec![Object::Real(0.0), Object::Real(1.0)]);
+                                tint_fn.insert(
+                                    "Range",
+                                    vec![
+                                        Object::Real(0.0),
+                                        Object::Real(1.0),
+                                        Object::Real(0.0),
+                                        Object::Real(1.0),
+                                        Object::Real(0.0),
+                                        Object::Real(1.0),
+                                        Object::Real(0.0),
+                                        Object::Real(1.0),
+                                    ],
+                                );
+                                tint_fn.insert(
+                                    "C0",
+                                    vec![
+                                        Object::Real(0.0),
+                                        Object::Real(0.0),
+                                        Object::Real(0.0),
+                                        Object::Real(0.0),
+                                    ],
+                                );
+                                tint_fn.insert(
+                                    "C1",
+                                    vec![
+                                        Object::Real(c),
+                                        Object::Real(m),
+                                        Object::Real(y),
+                                        Object::Real(k),
+                                    ],
+                                );
+                                tint_fn.insert("N", Object::Real(1.0));
+
+                                cs_dict.map.insert(
+                                    key,
+                                    Object::Array(vec![
+                                        Object::Name(PdfName::new("Separation")),
+                                        Object::Name(PdfName::new(spot_name)),
+                                        Object::Name(PdfName::new("DeviceCMYK")),
+                                        Object::Dictionary(tint_fn),
+                                    ]),
+                                );
+                                modified += 1;
+                            } else if config.convert_all_spots_to_process {
+                                // Convert unmapped Separation color space to DeviceCMYK
                                 cs_dict.map.insert(key, Object::Name(PdfName::new("DeviceCMYK")));
                                 modified += 1;
                             }
@@ -908,12 +983,55 @@ mod tests {
         let converted = apply_ink_manager(&mut doc, &ink_cfg).expect("apply ink manager");
         assert_eq!(converted, 1);
 
+        // Verify mapped CMYK values are persisted in the Separation tint transform
+        let mapped_inks = get_document_inks(&doc);
+        let spot_after = mapped_inks
+            .iter()
+            .find(|i| i.name == "PANTONE 185 C")
+            .expect("mapped spot");
+        assert!((spot_after.process_cmyk.0 - 0.0).abs() < 1e-4);
+        assert!((spot_after.process_cmyk.1 - 0.93).abs() < 1e-4);
+        assert!((spot_after.process_cmyk.2 - 0.79).abs() < 1e-4);
+        assert!((spot_after.process_cmyk.3 - 0.0).abs() < 1e-4);
+
         // Test Transparency flattening
         let flat_cfg = TransparencyFlattenConfig::default();
         let flat_rep = flatten_document_transparency(&mut doc, &flat_cfg).expect("flatten");
         assert_eq!(flat_rep.groups_removed, 1);
         let p_after = doc.get_object(pid).and_then(Object::as_dict).expect("page dict");
         assert!(p_after.get_dict("Group").is_none());
+    }
+
+    #[test]
+    fn test_draw_bullseye_symmetry_and_paper_white() {
+        let bullseye = draw_bullseye(100.0, 200.0, 10.0, 4.0);
+        let k2 = 0.55228475 * 4.0;
+        let expected_q4 = format!(
+            "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c",
+            100.0 - 4.0,
+            200.0 + k2,
+            100.0 - k2,
+            200.0 + 4.0,
+            100.0,
+            200.0 + 4.0
+        );
+        assert!(bullseye.contains(&expected_q4), "Inner circle Q4 bezier was: {}", bullseye);
+
+        let white = vec![255u8, 255, 255, 255];
+        let tinted_cfg = PlateSeparationConfig {
+            simulate_paper_white: true,
+            ..Default::default()
+        };
+        let (tinted, _) = apply_plate_separations(&white, 1, 1, &tinted_cfg);
+        assert!(tinted[0] < 255 && tinted[1] < 255 && tinted[2] < 255);
+        assert!(tinted[0] >= tinted[1] && tinted[1] >= tinted[2]);
+
+        let raw_cfg = PlateSeparationConfig {
+            simulate_paper_white: false,
+            ..Default::default()
+        };
+        let (raw, _) = apply_plate_separations(&white, 1, 1, &raw_cfg);
+        assert_eq!(raw, vec![255, 255, 255, 255]);
     }
 
     #[test]

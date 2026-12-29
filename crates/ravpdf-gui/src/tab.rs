@@ -54,6 +54,7 @@ pub struct DocumentTab {
     pub cached_soft_proof: Option<SoftProofConfig>,
     pub raw_file_bytes: Option<Vec<u8>>,
     pub hidden_ocgs: HashSet<String>,
+    pub forced_on_ocgs: HashSet<String>,
 }
 
 impl DocumentTab {
@@ -125,6 +126,7 @@ impl DocumentTab {
             cached_soft_proof: None,
             raw_file_bytes: None,
             hidden_ocgs: HashSet::new(),
+            forced_on_ocgs: HashSet::new(),
         }
     }
 
@@ -452,8 +454,11 @@ impl DocumentTab {
                 if let Some(dict) = ocg_dict {
                     let name = dict.get_str("Name").unwrap_or_else(|| "Unnamed Layer".to_string());
                     let is_default_off = default_off_ids.contains(&ocg_id_str);
-                    let is_hidden_by_user = self.hidden_ocgs.contains(&ocg_id_str) || self.hidden_ocgs.contains(&name);
-                    let visible = !is_hidden_by_user && !is_default_off;
+                    let is_hidden_by_user =
+                        self.hidden_ocgs.contains(&ocg_id_str) || self.hidden_ocgs.contains(&name);
+                    let is_forced_on = self.forced_on_ocgs.contains(&ocg_id_str)
+                        || self.forced_on_ocgs.contains(&name);
+                    let visible = !is_hidden_by_user && (!is_default_off || is_forced_on);
 
                     layers.push(PdfLayer {
                         id: ocg_id_str,
@@ -467,15 +472,25 @@ impl DocumentTab {
         layers
     }
 
-    /// Toggles the visibility of a layer by its ID and Name (EI-01.4).
+    /// Toggles the visibility of a layer by its ID and Name (EI-01.4), including default-OFF layers.
     pub fn toggle_layer_visibility(&mut self, layer_id: &str, layer_name: &str) {
-        let is_hidden = self.hidden_ocgs.contains(layer_id) || self.hidden_ocgs.contains(layer_name);
-        if is_hidden {
-            self.hidden_ocgs.remove(layer_id);
-            self.hidden_ocgs.remove(layer_name);
-        } else {
+        let current_visible = self
+            .get_document_layers()
+            .into_iter()
+            .find(|l| l.id == layer_id)
+            .map(|l| l.visible)
+            .unwrap_or(true);
+
+        if current_visible {
+            self.forced_on_ocgs.remove(layer_id);
+            self.forced_on_ocgs.remove(layer_name);
             self.hidden_ocgs.insert(layer_id.to_string());
             self.hidden_ocgs.insert(layer_name.to_string());
+        } else {
+            self.hidden_ocgs.remove(layer_id);
+            self.hidden_ocgs.remove(layer_name);
+            self.forced_on_ocgs.insert(layer_id.to_string());
+            self.forced_on_ocgs.insert(layer_name.to_string());
         }
         self.invalidate_render();
     }
@@ -541,6 +556,11 @@ mod tests {
         tab.toggle_layer_visibility(&layers[0].id, &layers[0].name);
         let updated2 = tab.get_document_layers();
         assert!(updated2[0].visible);
+
+        // Toggle default-OFF layer ON
+        tab.toggle_layer_visibility(&layers[1].id, &layers[1].name);
+        let updated3 = tab.get_document_layers();
+        assert!(updated3[1].visible, "default-OFF layer must toggle ON");
     }
 
     #[test]

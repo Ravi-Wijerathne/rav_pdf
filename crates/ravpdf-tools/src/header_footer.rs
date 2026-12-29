@@ -84,38 +84,38 @@ pub fn apply_headers_and_footers(
         let header_y = height - config.top_margin;
         if let Some(ref left) = config.left_header {
             let text = replace_tokens(left);
-            commands.push(format!("{:.2} {:.2} Td ({}) Tj\n", config.side_margin, header_y, escape_pdf_text(&text)));
+            commands.push(format!("1 0 0 1 {:.2} {:.2} Tm ({}) Tj\n", config.side_margin, header_y, escape_pdf_text(&text)));
         }
         if let Some(ref center) = config.center_header {
             let text = replace_tokens(center);
             let est_w = (text.len() as f64) * config.font_size * 0.55;
             let cx = (width - est_w) * 0.5;
-            commands.push(format!("{:.2} {:.2} Td ({}) Tj\n", cx, header_y, escape_pdf_text(&text)));
+            commands.push(format!("1 0 0 1 {:.2} {:.2} Tm ({}) Tj\n", cx, header_y, escape_pdf_text(&text)));
         }
         if let Some(ref right) = config.right_header {
             let text = replace_tokens(right);
             let est_w = (text.len() as f64) * config.font_size * 0.55;
             let rx = width - config.side_margin - est_w;
-            commands.push(format!("{:.2} {:.2} Td ({}) Tj\n", rx, header_y, escape_pdf_text(&text)));
+            commands.push(format!("1 0 0 1 {:.2} {:.2} Tm ({}) Tj\n", rx, header_y, escape_pdf_text(&text)));
         }
 
         // Bottom Footer
         let footer_y = config.bottom_margin;
         if let Some(ref left) = config.left_footer {
             let text = replace_tokens(left);
-            commands.push(format!("{:.2} {:.2} Td ({}) Tj\n", config.side_margin, footer_y, escape_pdf_text(&text)));
+            commands.push(format!("1 0 0 1 {:.2} {:.2} Tm ({}) Tj\n", config.side_margin, footer_y, escape_pdf_text(&text)));
         }
         if let Some(ref center) = config.center_footer {
             let text = replace_tokens(center);
             let est_w = (text.len() as f64) * config.font_size * 0.55;
             let cx = (width - est_w) * 0.5;
-            commands.push(format!("{:.2} {:.2} Td ({}) Tj\n", cx, footer_y, escape_pdf_text(&text)));
+            commands.push(format!("1 0 0 1 {:.2} {:.2} Tm ({}) Tj\n", cx, footer_y, escape_pdf_text(&text)));
         }
         if let Some(ref right) = config.right_footer {
             let text = replace_tokens(right);
             let est_w = (text.len() as f64) * config.font_size * 0.55;
             let rx = width - config.side_margin - est_w;
-            commands.push(format!("{:.2} {:.2} Td ({}) Tj\n", rx, footer_y, escape_pdf_text(&text)));
+            commands.push(format!("1 0 0 1 {:.2} {:.2} Tm ({}) Tj\n", rx, footer_y, escape_pdf_text(&text)));
         }
 
         commands.push("ET\nQ\n".into());
@@ -214,5 +214,31 @@ mod tests {
         let p1_str = String::from_utf8_lossy(&p1_content);
         assert!(p1_str.contains("Page 1 of 2"));
         assert!(p1_str.contains("CONFIDENTIAL - Project Plan"));
+    }
+
+    #[test]
+    fn test_headers_and_footers_use_absolute_tm() {
+        let mut doc = PdfDocument::new();
+        doc.add_blank_page(612.0, 792.0);
+
+        let config = HeaderFooterConfig {
+            left_header: Some("LH".into()),
+            center_header: Some("CH".into()),
+            right_header: Some("RH".into()),
+            left_footer: Some("LF".into()),
+            center_footer: Some("CF".into()),
+            right_footer: Some("RF".into()),
+            ..Default::default()
+        };
+
+        apply_headers_and_footers(&mut doc, &config, None, None).expect("apply all slots");
+
+        let p1_content = doc.get_page_content(0).expect("content p1");
+        let p1_str = String::from_utf8_lossy(&p1_content);
+        assert_eq!(p1_str.matches("1 0 0 1 ").count(), 6);
+        assert_eq!(p1_str.matches(" Tm (").count(), 6);
+        assert!(!p1_str.contains(" Td "));
+        assert!(p1_str.contains("1 0 0 1 36.00 762.00 Tm (LH) Tj"));
+        assert!(p1_str.contains("1 0 0 1 36.00 25.00 Tm (LF) Tj"));
     }
 }

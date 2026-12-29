@@ -212,14 +212,17 @@ pub fn convert_to_standard(
     doc.version = ver;
     actions.push(format!("Set PDF Specification version to %PDF-{}.{}", ver.0, ver.1));
 
-    // 2. Remove Encryption if required (mandated by PDF/A)
+    // 2. Reject encrypted documents instead of stripping /Encrypt without decrypting (FR-22.5)
     let is_pdf_a = matches!(
         config.target,
         StandardFormat::PdfA1b | StandardFormat::PdfA2b | StandardFormat::PdfA3b
     );
     if (config.remove_encryption || is_pdf_a) && doc.trailer.contains_key("Encrypt") {
-        doc.trailer.map.remove(&PdfName::new("Encrypt"));
-        actions.push("Removed standard encryption handler (/Encrypt) per ISO requirements".to_string());
+        return Err(ravpdf_core::error::PdfError::DecryptionError(
+            "Cannot convert encrypted PDF to an ISO standard without decrypting it first (FR-22.5)"
+                .into(),
+        )
+        .into());
     }
 
     // 3. Remove JavaScript if requested or required by PDF/A-1
@@ -479,5 +482,25 @@ mod tests {
 
         let val = validate_standard_compliance(&doc, StandardFormat::PdfX1a);
         assert!(val.is_compliant);
+    }
+
+    #[test]
+    fn test_convert_to_pdfa_rejects_encrypted_document() {
+        let mut doc = PdfDocument::new();
+        doc.add_page_with_content(612.0, 792.0, b"BT /F1 12 Tf 72 720 Td (Secret) Tj ET".to_vec());
+        ravpdf_crypto::encrypt_document(
+            &mut doc,
+            "user",
+            "owner",
+            ravpdf_crypto::Permissions::all_permitted(),
+        )
+        .expect("encrypt");
+
+        let cfg = StandardConversionConfig {
+            target: StandardFormat::PdfA1b,
+            ..Default::default()
+        };
+        assert!(convert_to_standard(&mut doc, &cfg).is_err());
+        assert!(doc.trailer.contains_key("Encrypt"));
     }
 }

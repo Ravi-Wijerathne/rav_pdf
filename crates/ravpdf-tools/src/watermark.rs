@@ -48,9 +48,10 @@ pub fn apply_text_watermark(
         let offset_x = -est_text_width * 0.5;
         let offset_y = -font_size * 0.3;
 
+        let escaped_text = escape_pdf_literal(text);
         let watermark_cmd = format!(
             "\nq\n/GS_WM gs\n0.6 0.6 0.6 rg\n{:.4} {:.4} {:.4} {:.4} {:.2} {:.2} cm\nBT\n/F_WM {:.2} Tf\n{:.2} {:.2} Td\n({}) Tj\nET\nQ\n",
-            cos_a, sin_a, -sin_a, cos_a, center_x, center_y, font_size, offset_x, offset_y, text
+            cos_a, sin_a, -sin_a, cos_a, center_x, center_y, font_size, offset_x, offset_y, escaped_text
         );
 
         let stream_id = doc.next_object_id();
@@ -116,4 +117,37 @@ pub fn apply_text_watermark(
     }
 
     Ok(())
+}
+
+fn escape_pdf_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '(' => out.push_str("\\("),
+            ')' => out.push_str("\\)"),
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_watermark_escapes_pdf_literal_chars() {
+        let mut doc = PdfDocument::new();
+        doc.add_blank_page(612.0, 792.0);
+
+        apply_text_watermark(&mut doc, "DRAFT (v1)\\Line\nNext\r", 0.3, 45.0, 48.0)
+            .expect("apply watermark");
+
+        let content = doc.get_page_content(0).expect("page content");
+        let content_str = String::from_utf8_lossy(&content);
+        assert!(content_str.contains(r"(DRAFT \(v1\)\\Line\nNext\r) Tj"));
+    }
 }

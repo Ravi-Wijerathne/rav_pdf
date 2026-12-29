@@ -25,6 +25,9 @@ pub struct ReviewComment {
     pub rect: [f64; 4],
     /// Review status (e.g. "Accepted", "Rejected", "Pending").
     pub status: Option<String>,
+    /// Modification (`/M`) or creation (`/CreationDate`) timestamp string, if present.
+    #[serde(default)]
+    pub modified_date: Option<String>,
 }
 
 /// Discrepancy comparison between reviewer and master copies (FR-31.4).
@@ -47,13 +50,25 @@ pub fn get_document_comments(doc: &PdfDocument) -> Result<Vec<ReviewComment>> {
             let contents = annot.contents.clone().unwrap_or_default();
             let comment_type = annot.annot_type.subtype_name().to_string();
 
+            let (status, modified_date) = annot
+                .id
+                .and_then(|id| doc.objects.get(&id))
+                .and_then(ravpdf_core::object::Object::as_dict)
+                .map(|dict| {
+                    let state = dict.get_str("State");
+                    let date = dict.get_str("M").or_else(|| dict.get_str("CreationDate"));
+                    (state, date)
+                })
+                .unwrap_or((None, None));
+
             comments.push(ReviewComment {
                 page_index: page_idx,
                 author,
                 comment_type,
                 contents,
                 rect: annot.rect,
-                status: None,
+                status,
+                modified_date,
             });
         }
     }
@@ -160,6 +175,10 @@ fn comments_match(a: &ReviewComment, b: &ReviewComment) -> bool {
         && a.comment_type == b.comment_type
         && (a.rect[0] - b.rect[0]).abs() < 1.0
         && (a.rect[1] - b.rect[1]).abs() < 1.0
+        && (a.rect[2] - b.rect[2]).abs() < 1.0
+        && (a.rect[3] - b.rect[3]).abs() < 1.0
+        && a.author == b.author
+        && a.status == b.status
         && a.contents == b.contents
 }
 
@@ -217,5 +236,52 @@ mod tests {
         let diff_after = compare_reviewer_comments(&master, &reviewer).expect("compare after");
         assert_eq!(diff_after.unique_to_reviewer.len(), 0);
         assert_eq!(diff_after.matching_comments.len(), 1);
+    }
+
+    #[test]
+    fn test_comments_reads_dates_state_and_matches_full_fields() {
+        let mut doc = PdfDocument::new();
+        doc.add_blank_page(612.0, 792.0);
+
+        let mut note = Annotation::new(AnnotationType::Text, [10.0, 20.0, 40.0, 50.0]);
+        note.contents = Some("Check wording".into());
+        note.author = Some("Alice".into());
+        let id = add_annotation_to_page(&mut doc, 0, &note).expect("add annot");
+
+        if let Some(dict) = doc
+            .objects
+            .get_mut(&id)
+            .and_then(ravpdf_core::object::Object::as_dict_mut)
+        {
+            dict.insert(
+                "M",
+                ravpdf_core::object::PdfString::from_str("D:20261229120000Z"),
+            );
+            dict.insert("State", ravpdf_core::object::PdfString::from_str("Accepted"));
+        }
+
+        let comments = get_document_comments(&doc).expect("get comments");
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].status.as_deref(), Some("Accepted"));
+        assert_eq!(
+            comments[0].modified_date.as_deref(),
+            Some("D:20261229120000Z")
+        );
+
+        let base = &comments[0];
+        let mut diff_x2 = base.clone();
+        diff_x2.rect[2] = 60.0;
+        let mut diff_y2 = base.clone();
+        diff_y2.rect[3] = 70.0;
+        let mut diff_author = base.clone();
+        diff_author.author = "Bob".into();
+        let mut diff_status = base.clone();
+        diff_status.status = Some("Rejected".into());
+
+        assert!(comments_match(base, base));
+        assert!(!comments_match(base, &diff_x2));
+        assert!(!comments_match(base, &diff_y2));
+        assert!(!comments_match(base, &diff_author));
+        assert!(!comments_match(base, &diff_status));
     }
 }

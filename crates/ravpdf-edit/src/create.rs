@@ -559,6 +559,35 @@ pub fn create_pdf_from_markdown(markdown: &str, options: &MarkdownPdfOptions) ->
             continue;
         }
 
+        // Ordered / numbered list item (e.g. "1. ", "2. ", "10. ")
+        if let Some((marker, item_text)) = parse_ordered_list_item(trimmed) {
+            let indent = (marker.len() as f64 * options.base_font_size * 0.55 + 8.0).max(20.0);
+            let text_w = (usable_w - indent).max(20.0);
+            let wrapped = wrap_text_to_width(item_text, text_w, options.base_font_size * 0.52);
+            let needed_h = wrapped.len() as f64 * options.line_spacing;
+
+            check_page_space(&mut pages_instructions, &mut current_page_cmds, &mut cur_y, needed_h);
+
+            let esc_marker = crate::content::escape_pdf_string(marker);
+            let mut line_y = cur_y - options.base_font_size;
+            current_page_cmds.push_str(&format!(
+                "BT\n/F1 {:.2} Tf\n0.10 0.10 0.10 rg\n1 0 0 1 {:.2} {:.2} Tm\n({}) Tj\n",
+                options.base_font_size, margin, line_y, esc_marker
+            ));
+            for line in wrapped {
+                let esc = crate::content::escape_pdf_string(&line);
+                current_page_cmds.push_str(&format!(
+                    "1 0 0 1 {:.2} {:.2} Tm\n({}) Tj\n",
+                    margin + indent, line_y, esc
+                ));
+                line_y -= options.line_spacing;
+            }
+            current_page_cmds.push_str("ET\n");
+
+            cur_y -= needed_h + 2.0;
+            continue;
+        }
+
         // Standard Paragraph
         let wrapped = wrap_text_to_width(trimmed, usable_w, options.base_font_size * 0.52);
         let needed_h = wrapped.len() as f64 * options.line_spacing;
@@ -623,6 +652,17 @@ pub fn create_pdf_from_markdown(markdown: &str, options: &MarkdownPdfOptions) ->
     }
 
     Ok(doc)
+}
+
+fn parse_ordered_list_item(line: &str) -> Option<(&str, &str)> {
+    let dot_idx = line.find(". ")?;
+    let digits = &line[..dot_idx];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let marker = &line[..=dot_idx];
+    let item_text = line[dot_idx + 2..].trim();
+    Some((marker, item_text))
 }
 
 fn wrap_text_to_width(text: &str, max_w: f64, avg_char_w: f64) -> Vec<String> {
@@ -759,6 +799,22 @@ Continued content on the next page with extensive explanations.
         assert!(p0_str.contains("Product Architecture Overview"));
         assert!(p0_str.contains("RavPDF Architecture Spec")); // Header title
         assert!(p0_str.contains("Page 1 of")); // Footer page numbers
+    }
+
+    #[test]
+    fn test_create_pdf_from_markdown_numbered_lists() {
+        let md = "1. First step\n2. Second step\n10. Tenth step\n3.14 is not a list item\n";
+        let options = MarkdownPdfOptions::default();
+        let doc = create_pdf_from_markdown(md, &options).expect("markdown numbered list");
+        let content = String::from_utf8_lossy(&doc.get_page_content(0).expect("page 0")).into_owned();
+        assert!(content.contains("(1.) Tj"));
+        assert!(content.contains("(First step) Tj"));
+        assert!(content.contains("(2.) Tj"));
+        assert!(content.contains("(Second step) Tj"));
+        assert!(content.contains("(10.) Tj"));
+        assert!(content.contains("(Tenth step) Tj"));
+        assert!(content.contains("(3.14 is not a list item) Tj"));
+        assert!(!content.contains("(3.) Tj"));
     }
 }
 

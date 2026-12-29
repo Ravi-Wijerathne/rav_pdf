@@ -149,17 +149,17 @@ pub fn linearize_document(doc: &PdfDocument) -> Result<Vec<u8>> {
 
     let first_page_end_offset = output.len();
 
-    // Primary xref table and first-page trailer
+    // Primary xref table and first-page trailer (include lin_dict_id AND hint_stream_id)
     let primary_xref_offset = output.len();
-    write_xref_section(&mut output, &obj_offsets, 0, lin_dict_id + 1)?;
+    write_xref_section(&mut output, &obj_offsets, 0, hint_stream_id + 1)?;
 
     let mut primary_trailer = doc.trailer.clone();
-    primary_trailer.insert("Size", Object::Integer((lin_dict_id + 2) as i64));
+    primary_trailer.insert("Size", Object::Integer((hint_stream_id + 1) as i64));
     primary_trailer.insert("Root", doc.root_id);
     let first_page_trailer_offset = output.len();
     output.write_all(b"trailer\n")?;
     write_dictionary(&mut output, &primary_trailer)?;
-    output.write_all(b"\nstartxref\n0\n%%EOF\n")?;
+    output.write_all(format!("\nstartxref\n{}\n%%EOF\n", primary_xref_offset).as_bytes())?;
 
     // Remaining objects
     for id in &remaining_objs {
@@ -184,9 +184,10 @@ pub fn linearize_document(doc: &PdfDocument) -> Result<Vec<u8>> {
 
     let total_file_length = output.len();
 
-    // Now, format the exact linearization dictionary with exact length padding
-    let exact_lin_dict = format!(
-        "{} 0 obj\n<< /Linearized 1.0 /L {} /H [ {} {} ] /O {} /E {} /N {} /T {} >>\nendobj\n",
+    // Pad inside trailing whitespace before `>>` so byte length matches placeholder exactly
+    let slot_len = lin_dict_end - lin_dict_start;
+    let exact_base = format!(
+        "{} 0 obj\n<< /Linearized 1.0 /L {} /H [ {} {} ] /O {} /E {} /N {} /T {} ",
         lin_dict_id,
         total_file_length,
         hint_stream_start,
@@ -196,26 +197,13 @@ pub fn linearize_document(doc: &PdfDocument) -> Result<Vec<u8>> {
         page_count,
         first_page_trailer_offset
     );
-
-    // If exact_lin_dict is shorter than dummy_lin_dict, pad with space inside dictionary or comment
-    if exact_lin_dict.len() <= (lin_dict_end - lin_dict_start) {
-        let padding_needed = (lin_dict_end - lin_dict_start) - exact_lin_dict.len();
-        let padded_dict = format!(
-            "{} 0 obj\n<< /Linearized 1.0 /L {} /H [ {} {} ] /O {} /E {} /N {} /T {} /Pnd ({}) >>\nendobj\n",
-            lin_dict_id,
-            total_file_length,
-            hint_stream_start,
-            hint_stream_len,
-            first_page_id.number,
-            first_page_end_offset,
-            page_count,
-            first_page_trailer_offset,
-            " ".repeat(padding_needed.saturating_sub(12))
-        );
-        // Overwrite the placeholder slice
-        let copy_len = padded_dict.len().min(lin_dict_end - lin_dict_start);
-        output[lin_dict_start..lin_dict_start + copy_len]
-            .copy_from_slice(&padded_dict.as_bytes()[..copy_len]);
+    let suffix = ">>\nendobj\n";
+    if exact_base.len() + suffix.len() <= slot_len {
+        let padding_needed = slot_len - exact_base.len() - suffix.len();
+        let mut padded_dict = exact_base;
+        padded_dict.push_str(&" ".repeat(padding_needed));
+        padded_dict.push_str(suffix);
+        output[lin_dict_start..lin_dict_end].copy_from_slice(padded_dict.as_bytes());
     }
 
     Ok(output)
@@ -263,7 +251,14 @@ fn write_object_val(out: &mut Vec<u8>, obj: &Object) -> Result<()> {
         Object::Name(n) => write!(out, "/{}", n.0)?,
         Object::String(s) => {
             out.write_all(b"(")?;
-            out.write_all(&s.bytes)?;
+            for &b in &s.bytes {
+                match b {
+                    b'\\' => out.write_all(b"\\\\")?,
+                    b'(' => out.write_all(b"\\(")?,
+                    b')' => out.write_all(b"\\)")?,
+                    _ => out.push(b),
+                }
+            }
             out.write_all(b")")?;
         }
         Object::Reference(id) => write!(out, "{} {} R", id.number, id.generation)?,

@@ -111,8 +111,8 @@ fn parse_fdf(data: &str) -> Result<HashMap<String, String>> {
 
     while let Some(dict_start) = data[pos..].find("<<") {
         let actual_start = pos + dict_start;
-        if let Some(dict_end) = data[actual_start..].find(">>") {
-            let actual_end = actual_start + dict_end;
+        if let Some(dict_end_rel) = find_fdf_dict_end(&data[actual_start..]) {
+            let actual_end = actual_start + dict_end_rel;
             let chunk = &data[actual_start..actual_end];
 
             let t_val = extract_pdf_string(chunk, "/T");
@@ -128,6 +128,35 @@ fn parse_fdf(data: &str) -> Result<HashMap<String, String>> {
     }
 
     Ok(map)
+}
+
+fn find_fdf_dict_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut paren_depth = 0usize;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if paren_depth > 0 {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'(' {
+                paren_depth += 1;
+            } else if b == b')' {
+                paren_depth -= 1;
+            }
+        } else if b == b'(' {
+            paren_depth = 1;
+        } else if b == b'>' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -201,19 +230,20 @@ fn generate_csv(entries: &[(String, String)]) -> String {
 }
 
 fn parse_csv(data: &str) -> Result<HashMap<String, String>> {
-    let lines: Vec<&str> = data.lines().filter(|l| !l.trim().is_empty()).collect();
-    if lines.is_empty() {
+    let records = parse_csv_records(data);
+    if records.is_empty() {
         return Ok(HashMap::new());
     }
 
-    let headers = parse_csv_line(lines[0]);
+    let headers = &records[0];
     let mut map = HashMap::new();
 
-    if lines.len() > 1 {
-        let values = parse_csv_line(lines[1]);
+    for values in &records[1..] {
         for (i, h) in headers.iter().enumerate() {
             if let Some(v) = values.get(i) {
-                map.insert(h.clone(), v.clone());
+                if !v.is_empty() || !map.contains_key(h) {
+                    map.insert(h.clone(), v.clone());
+                }
             }
         }
     }
@@ -221,29 +251,75 @@ fn parse_csv(data: &str) -> Result<HashMap<String, String>> {
     Ok(map)
 }
 
-fn parse_csv_line(line: &str) -> Vec<String> {
-    let mut fields = Vec::new();
+fn parse_csv_records(data: &str) -> Vec<Vec<String>> {
+    let mut records = Vec::new();
+    let mut current_row = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
+    let mut was_quoted = false;
+    let mut chars = data.chars().peekable();
 
     while let Some(ch) = chars.next() {
-        if ch == '"' {
-            if in_quotes && chars.peek() == Some(&'"') {
-                current.push('"');
-                chars.next();
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    current.push('"');
+                    chars.next();
+                } else {
+                    in_quotes = false;
+                }
             } else {
-                in_quotes = !in_quotes;
+                current.push(ch);
             }
-        } else if ch == ',' && !in_quotes {
-            fields.push(current.trim().to_string());
-            current = String::new();
         } else {
-            current.push(ch);
+            match ch {
+                '"' if current.trim().is_empty() => {
+                    current.clear();
+                    in_quotes = true;
+                    was_quoted = true;
+                }
+                ',' => {
+                    let val = if was_quoted {
+                        std::mem::take(&mut current)
+                    } else {
+                        std::mem::take(&mut current).trim().to_string()
+                    };
+                    current_row.push(val);
+                    was_quoted = false;
+                }
+                '\r' | '\n' => {
+                    if ch == '\r' && chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    let val = if was_quoted {
+                        std::mem::take(&mut current)
+                    } else {
+                        std::mem::take(&mut current).trim().to_string()
+                    };
+                    was_quoted = false;
+                    if !current_row.is_empty() || !val.is_empty() {
+                        current_row.push(val);
+                        records.push(std::mem::take(&mut current_row));
+                    }
+                }
+                _ => current.push(ch),
+            }
         }
     }
-    fields.push(current.trim().to_string());
-    fields
+
+    if !current_row.is_empty() || !current.is_empty() || was_quoted {
+        let val = if was_quoted {
+            current
+        } else {
+            current.trim().to_string()
+        };
+        if !current_row.is_empty() || !val.is_empty() {
+            current_row.push(val);
+            records.push(current_row);
+        }
+    }
+
+    records
 }
 
 // ---------------------------------------------------------------------------
@@ -318,20 +394,108 @@ fn escape_pdf_string(s: &str) -> String {
 }
 
 fn extract_pdf_string(chunk: &str, key: &str) -> Option<String> {
-    if let Some(idx) = chunk.find(key) {
-        let after = &chunk[idx + key.len()..];
-        if let Some(start_paren) = after.find('(') {
-            let inside = &after[start_paren + 1..];
-            if let Some(end_paren) = inside.find(')') {
-                return Some(
-                    inside[..end_paren]
-                        .replace("\\)", ")")
-                        .replace("\\(", "(")
-                        .replace("\\\\", "\\"),
-                );
+    let key_bytes = key.as_bytes();
+    let bytes = chunk.as_bytes();
+    let mut i = 0;
+    let mut paren_depth = 0usize;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if paren_depth > 0 {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'(' {
+                paren_depth += 1;
+            } else if b == b')' {
+                paren_depth -= 1;
+            }
+            i += 1;
+            continue;
+        }
+
+        if b == b'(' {
+            paren_depth = 1;
+            i += 1;
+            continue;
+        }
+
+        if bytes[i..].starts_with(key_bytes) {
+            let after_idx = i + key_bytes.len();
+            let boundary_ok = after_idx == bytes.len()
+                || bytes[after_idx].is_ascii_whitespace()
+                || bytes[after_idx] == b'(';
+            if boundary_ok {
+                let mut j = after_idx;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'(' {
+                    return parse_pdf_literal_string(&chunk[j + 1..]);
+                }
             }
         }
+        i += 1;
     }
+
+    None
+}
+
+fn parse_pdf_literal_string(after_open: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = after_open.chars().peekable();
+    let mut depth = 1usize;
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'b' => out.push('\x08'),
+                'f' => out.push('\x0C'),
+                '(' => out.push('('),
+                ')' => out.push(')'),
+                '\\' => out.push('\\'),
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                }
+                '\n' => {}
+                d @ '0'..='7' => {
+                    let mut code = d as u32 - '0' as u32;
+                    for _ in 0..2 {
+                        if let Some(&nd @ '0'..='7') = chars.peek() {
+                            code = code * 8 + (nd as u32 - '0' as u32);
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(decoded) = char::from_u32(code) {
+                        out.push(decoded);
+                    }
+                }
+                other => out.push(other),
+            },
+            '(' => {
+                depth += 1;
+                out.push('(');
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(out);
+                }
+                out.push(')');
+            }
+            other => out.push(other),
+        }
+    }
+
     None
 }
 
@@ -430,5 +594,20 @@ mod tests {
         let csv_str = export_form_data(&doc, FormDataFormat::Csv).expect("export csv");
         assert!(csv_str.contains("\"City\""));
         assert!(csv_str.contains("\"New York\""));
+    }
+
+    #[test]
+    fn test_parse_fdf_escapes_and_csv_multirow_quoted() {
+        let fdf = "%FDF-1.2\n1 0 obj\n<<\n/FDF <<\n/Fields [\n<< /T (Note) /V (a\\)b\\\\c\\(d\\)>>end) >>\n<< /T (Trail) /V (slash\\\\) >>\n]\n>>\n>>\nendobj\n%%EOF\n";
+        let fdf_map = parse_fdf(fdf).expect("parse fdf");
+        assert_eq!(fdf_map.get("Note").map(String::as_str), Some("a)b\\c(d)>>end"));
+        assert_eq!(fdf_map.get("Trail").map(String::as_str), Some("slash\\"));
+
+        let csv = "\"Name\",\"Address\",\"Note\",\"Quote\"\n\"Alice\",\"123 Main, Apt 4\",\"She said \"\"hi\"\"\",\"first\"\n\"Bob\",\"\",\"\",\"Line 1\nLine 2\"\n";
+        let csv_map = parse_csv(csv).expect("parse csv");
+        assert_eq!(csv_map.get("Name").map(String::as_str), Some("Bob"));
+        assert_eq!(csv_map.get("Address").map(String::as_str), Some("123 Main, Apt 4"));
+        assert_eq!(csv_map.get("Note").map(String::as_str), Some("She said \"hi\""));
+        assert_eq!(csv_map.get("Quote").map(String::as_str), Some("Line 1\nLine 2"));
     }
 }

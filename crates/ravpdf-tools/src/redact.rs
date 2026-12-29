@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 pub struct RedactionAppearance {
     /// Fill color RGB [0.0..1.0]. Default is black [0.0, 0.0, 0.0].
     pub fill_color: [f32; 3],
-    /// Overlay text (e.g. "[REDACTED]", "CONFIDENTIAL"). None for solid fill without text.
+    /// Overlay text (e.g. `"[REDACTED]"`, `"CONFIDENTIAL"`). `None` for solid fill without text.
     pub overlay_text: Option<String>,
     /// Text color RGB [0.0..1.0]. Default is white [1.0, 1.0, 1.0].
     pub text_color: [f32; 3],
@@ -122,6 +122,7 @@ pub fn redact_pattern(
                         let replaced = regex.replace_all(&content_str, replacement);
                         stream.raw_data = replaced.as_bytes().to_vec();
                         let _ = stream.compress_flate();
+                        stream.update_length();
                     }
                 }
             }
@@ -147,6 +148,33 @@ pub fn redact_page_area_with_appearance(
     let y = rect[1].min(rect[3]);
     let w = (rect[2] - rect[0]).abs();
     let h = (rect[3] - rect[1]).abs();
+    let redact_box = [x, y, x + w, y + h];
+
+    // Scrub underlying text-showing operators intersecting the redaction rect from existing streams (FR-15.3)
+    let existing_contents: Vec<ravpdf_core::object::ObjectId> = doc
+        .objects
+        .get(&page_id)
+        .and_then(Object::as_dict)
+        .and_then(|d| d.get("Contents"))
+        .map(|c| match c {
+            Object::Reference(id) => vec![*id],
+            Object::Array(arr) => arr.iter().filter_map(Object::as_reference).collect(),
+            _ => Vec::new(),
+        })
+        .unwrap_or_default();
+
+    for cid in existing_contents {
+        if let Some(Object::Stream(ref mut stream)) = doc.objects.get_mut(&cid) {
+            if let Ok(decoded) = stream.decode() {
+                let (scrubbed, removed_count) = scrub_text_in_rect(&decoded, redact_box);
+                if removed_count > 0 {
+                    stream.raw_data = scrubbed;
+                    let _ = stream.compress_flate();
+                    stream.update_length();
+                }
+            }
+        }
+    }
 
     let [fr, fg, fb] = appearance.fill_color;
     let mut instructions = if (fr - 0.0).abs() < 1e-4 && (fg - 0.0).abs() < 1e-4 && (fb - 0.0).abs() < 1e-4 {
@@ -370,6 +398,253 @@ pub fn sanitize_document(
     Ok(report)
 }
 
+/// Removes text-showing operators (`Tj`, `TJ`, `'`, `"`) whose tracked position intersects `rect`
+/// from a decoded PDF content stream so redacted text cannot be recovered (FR-15.3).
+fn scrub_text_in_rect(data: &[u8], rect: [f64; 4]) -> (Vec<u8>, usize) {
+    let mut out = Vec::with_capacity(data.len());
+    let mut removed = 0usize;
+    let mut state_stack: Vec<([f64; 6], f64)> = Vec::new();
+    let mut ctm = [1.0f64, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut tm = [1.0f64, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut tlm = [1.0f64, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut font_size = 12.0f64;
+    let mut leading = 0.0f64;
+
+    let mut i = 0usize;
+    // Track (raw_bytes, numeric_value_if_number, text_len_if_string) for the current operator
+    let mut operands: Vec<(Vec<u8>, Option<f64>, Option<usize>)> = Vec::new();
+
+    while i < data.len() {
+        // Preserve whitespace while collecting tokens
+        if data[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if data[i] == b'%' {
+            let start = i;
+            while i < data.len() && data[i] != b'\r' && data[i] != b'\n' {
+                i += 1;
+            }
+            out.extend_from_slice(&data[start..i]);
+            out.push(b'\n');
+            continue;
+        }
+
+        // Tokenize next operand or operator
+        let start = i;
+        let (tok_bytes, num_val, str_len, is_op) = if data[i] == b'(' {
+            i += 1;
+            let mut depth = 1usize;
+            let mut esc = false;
+            while i < data.len() && depth > 0 {
+                let c = data[i];
+                if esc {
+                    esc = false;
+                } else if c == b'\\' {
+                    esc = true;
+                } else if c == b'(' {
+                    depth += 1;
+                } else if c == b')' {
+                    depth -= 1;
+                }
+                i += 1;
+            }
+            let raw = data[start..i].to_vec();
+            let approx_chars = raw.len().saturating_sub(2);
+            (raw, None, Some(approx_chars), false)
+        } else if data[i] == b'<' && i + 1 < data.len() && data[i + 1] != b'<' {
+            i += 1;
+            while i < data.len() && data[i] != b'>' {
+                i += 1;
+            }
+            if i < data.len() {
+                i += 1;
+            }
+            let raw = data[start..i].to_vec();
+            let approx_chars = raw.len().saturating_sub(2) / 2;
+            (raw, None, Some(approx_chars), false)
+        } else if data[i] == b'[' {
+            i += 1;
+            let mut depth = 1usize;
+            let mut in_str = false;
+            let mut str_depth = 0usize;
+            let mut esc = false;
+            let mut approx_chars = 0usize;
+            while i < data.len() && depth > 0 {
+                let c = data[i];
+                if in_str {
+                    if esc {
+                        esc = false;
+                    } else if c == b'\\' {
+                        esc = true;
+                    } else if c == b'(' {
+                        str_depth += 1;
+                    } else if c == b')' {
+                        str_depth -= 1;
+                        if str_depth == 0 {
+                            in_str = false;
+                        }
+                    } else {
+                        approx_chars += 1;
+                    }
+                } else if c == b'(' {
+                    in_str = true;
+                    str_depth = 1;
+                } else if c == b'[' {
+                    depth += 1;
+                } else if c == b']' {
+                    depth -= 1;
+                }
+                i += 1;
+            }
+            (data[start..i].to_vec(), None, Some(approx_chars), false)
+        } else if data[i] == b'/' {
+            i += 1;
+            while i < data.len()
+                && !data[i].is_ascii_whitespace()
+                && !matches!(data[i], b'/' | b'(' | b')' | b'<' | b'>' | b'[' | b']')
+            {
+                i += 1;
+            }
+            (data[start..i].to_vec(), None, None, false)
+        } else if data[i] == b'<' && i + 1 < data.len() && data[i + 1] == b'<' {
+            i += 2;
+            let mut depth = 1usize;
+            while i + 1 < data.len() && depth > 0 {
+                if data[i] == b'<' && data[i + 1] == b'<' {
+                    depth += 1;
+                    i += 2;
+                } else if data[i] == b'>' && data[i + 1] == b'>' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            (data[start..i].to_vec(), None, None, false)
+        } else {
+            while i < data.len()
+                && !data[i].is_ascii_whitespace()
+                && !matches!(data[i], b'/' | b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'%')
+            {
+                i += 1;
+            }
+            if i == start {
+                i += 1;
+            }
+            let raw = data[start..i].to_vec();
+            let s = String::from_utf8_lossy(&raw);
+            let num = s.parse::<f64>().ok();
+            let op = num.is_none() && !matches!(s.as_ref(), "true" | "false" | "null");
+            (raw, num, None, op)
+        };
+
+        if !is_op {
+            operands.push((tok_bytes, num_val, str_len));
+            continue;
+        }
+
+        let op_str = String::from_utf8_lossy(&tok_bytes).into_owned();
+        let nums: Vec<f64> = operands.iter().filter_map(|o| o.1).collect();
+        let mut drop_op = false;
+
+        match op_str.as_str() {
+            "q" => state_stack.push((ctm, font_size)),
+            "Q" => {
+                if let Some((prev_ctm, prev_fs)) = state_stack.pop() {
+                    ctm = prev_ctm;
+                    font_size = prev_fs;
+                }
+            }
+            "cm" if nums.len() >= 6 => {
+                let m = [nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]];
+                ctm = mul_mat6(m, ctm);
+            }
+            "BT" => {
+                tm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+                tlm = tm;
+            }
+            "Tf" if !nums.is_empty() => {
+                font_size = nums[nums.len() - 1].abs().max(1.0);
+            }
+            "TL" if !nums.is_empty() => {
+                leading = nums[nums.len() - 1];
+            }
+            "Td" if nums.len() >= 2 => {
+                let (tx, ty) = (nums[nums.len() - 2], nums[nums.len() - 1]);
+                tlm = mul_mat6([1.0, 0.0, 0.0, 1.0, tx, ty], tlm);
+                tm = tlm;
+            }
+            "TD" if nums.len() >= 2 => {
+                let (tx, ty) = (nums[nums.len() - 2], nums[nums.len() - 1]);
+                leading = -ty;
+                tlm = mul_mat6([1.0, 0.0, 0.0, 1.0, tx, ty], tlm);
+                tm = tlm;
+            }
+            "T*" => {
+                tlm = mul_mat6([1.0, 0.0, 0.0, 1.0, 0.0, -leading], tlm);
+                tm = tlm;
+            }
+            "Tm" if nums.len() >= 6 => {
+                let n = nums.len();
+                tm = [nums[n - 6], nums[n - 5], nums[n - 4], nums[n - 3], nums[n - 2], nums[n - 1]];
+                tlm = tm;
+            }
+            "Tj" | "TJ" | "'" | "\"" => {
+                if op_str == "'" || op_str == "\"" {
+                    tlm = mul_mat6([1.0, 0.0, 0.0, 1.0, 0.0, -leading], tlm);
+                    tm = tlm;
+                }
+                let combined = mul_mat6(tm, ctm);
+                let tx = combined[4];
+                let ty = combined[5];
+                let scale_y = (combined[1].hypot(combined[3])).max(1.0);
+                let scale_x = (combined[0].hypot(combined[2])).max(1.0);
+                let approx_chars = operands.iter().filter_map(|o| o.2).sum::<usize>() as f64;
+                let text_w = (approx_chars * font_size * 0.55 * scale_x).max(font_size * 0.5);
+                let text_h = font_size * scale_y;
+                let text_box = [tx, ty - text_h * 0.25, tx + text_w, ty + text_h * 0.95];
+
+                let intersects = text_box[0] < rect[2]
+                    && text_box[2] > rect[0]
+                    && text_box[1] < rect[3]
+                    && text_box[3] > rect[1];
+                if intersects {
+                    drop_op = true;
+                    removed += 1;
+                }
+            }
+            _ => {}
+        }
+
+        if !drop_op {
+            for (ob, _, _) in &operands {
+                out.extend_from_slice(ob);
+                out.push(b' ');
+            }
+            out.extend_from_slice(&tok_bytes);
+            out.push(b'\n');
+        } else if op_str == "'" || op_str == "\"" {
+            // Preserve line advance when dropping ' or " so subsequent text stays aligned
+            out.extend_from_slice(b"T*\n");
+        }
+        operands.clear();
+    }
+
+    (out, removed)
+}
+
+fn mul_mat6(a: [f64; 6], b: [f64; 6]) -> [f64; 6] {
+    [
+        a[0] * b[0] + a[1] * b[2],
+        a[0] * b[1] + a[1] * b[3],
+        a[2] * b[0] + a[3] * b[2],
+        a[2] * b[1] + a[3] * b[3],
+        a[4] * b[0] + a[5] * b[2] + b[4],
+        a[4] * b[1] + a[5] * b[3] + b[5],
+    ]
+}
+
 fn ensure_font_f1(page_dict: &mut PdfDictionary) {
     let resources = page_dict
         .map
@@ -475,5 +750,22 @@ mod tests {
         assert_eq!(report.annotations_removed, 2);
         assert!(report.forms_flattened);
         assert!(doc.info_id.is_none());
+    }
+
+    #[test]
+    fn test_redact_area_scrubs_underlying_text_operators() {
+        let mut doc = PdfDocument::new();
+        doc.add_page_with_content(
+            612.0,
+            792.0,
+            b"BT /F1 12 Tf 100 205 Td (SSN 123-45-6789) Tj 0 200 Td (Public Header) Tj ET".to_vec(),
+        );
+
+        redact_page_area(&mut doc, 0, [95.0, 195.0, 260.0, 225.0], Some("[REDACTED]"))
+            .expect("redact area");
+
+        let content_str = String::from_utf8_lossy(&doc.get_page_content(0).unwrap()).into_owned();
+        assert!(!content_str.contains("123-45-6789"), "redacted text must be removed from stream: {}", content_str);
+        assert!(content_str.contains("Public Header"), "non-overlapping text must remain: {}", content_str);
     }
 }

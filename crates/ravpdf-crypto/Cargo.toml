@@ -20,3 +20,4 @@ serde.workspace = true
 chrono.workspace = true
 rsa.workspace = true
 rand.workspace = true
+zeroize.workspace = true
