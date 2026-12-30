@@ -259,3 +259,134 @@ fn test_cli_validation_errors_and_bates_multi_file() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_objstm_standards_pdfua_watermark_and_search_index() {
+    let dir = make_temp_dir("new_cli_flags");
+    let pdf = dir.join("sample.pdf");
+    create_sample_pdf(&pdf, 2);
+
+    // 1. Optimize with --objstm and --target-version 1.7
+    let objstm_out = dir.join("objstm.pdf");
+    let opt = run_cli(&[
+        "--json",
+        "optimize",
+        pdf.to_str().unwrap(),
+        "-o",
+        objstm_out.to_str().unwrap(),
+        "--objstm",
+        "--target-version",
+        "1.7",
+    ]);
+    assert!(
+        opt.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&opt.stderr)
+    );
+    let raw = std::fs::read(&objstm_out).expect("read objstm");
+    let raw_str = String::from_utf8_lossy(&raw);
+    assert!(raw_str.contains("/ObjStm") && raw_str.contains("/XRef"));
+
+    // 2. Standards PDF/A-2b + PDF/UA-1 convert & validate
+    let dual_out = dir.join("dual.pdf");
+    let conv = run_cli(&[
+        "standards",
+        "convert",
+        pdf.to_str().unwrap(),
+        "-o",
+        dual_out.to_str().unwrap(),
+        "--format",
+        "pdfa-2b",
+        "--with-pdfua",
+    ]);
+    assert!(
+        conv.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&conv.stderr)
+    );
+    let val = run_cli(&[
+        "standards",
+        "validate",
+        dual_out.to_str().unwrap(),
+        "--format",
+        "pdfa-2b",
+        "--with-pdfua",
+    ]);
+    assert!(
+        val.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&val.stderr)
+    );
+
+    // 3. Watermark behind + odd pages + print-only, then --remove
+    let wm_out = dir.join("wm.pdf");
+    let wm = run_cli(&[
+        "watermark",
+        pdf.to_str().unwrap(),
+        "-o",
+        wm_out.to_str().unwrap(),
+        "--text",
+        "PRINT-CONF",
+        "--layer",
+        "behind",
+        "--pages",
+        "odd",
+        "--print-only",
+    ]);
+    assert!(
+        wm.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&wm.stderr)
+    );
+    let wm_doc = PdfDocument::load_from_file(&wm_out).expect("load wm");
+    assert!(String::from_utf8_lossy(&wm_doc.get_page_content(0).unwrap()).contains("PRINT-CONF"));
+    assert!(!String::from_utf8_lossy(&wm_doc.get_page_content(1).unwrap()).contains("PRINT-CONF"));
+
+    let wm_rm = dir.join("wm_removed.pdf");
+    let rm = run_cli(&[
+        "watermark",
+        wm_out.to_str().unwrap(),
+        "-o",
+        wm_rm.to_str().unwrap(),
+        "--remove",
+    ]);
+    assert!(
+        rm.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&rm.stderr)
+    );
+    let rm_doc = PdfDocument::load_from_file(&wm_rm).expect("load wm removed");
+    assert!(!String::from_utf8_lossy(&rm_doc.get_page_content(0).unwrap()).contains("PRINT-CONF"));
+
+    // 4. Folder full-text index build + query
+    let idx_path = dir.join("index.json");
+    let build = run_cli(&[
+        "search",
+        dir.to_str().unwrap(),
+        "--build-index",
+        idx_path.to_str().unwrap(),
+    ]);
+    assert!(
+        build.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let query = run_cli(&[
+        "--json",
+        "search",
+        dir.to_str().unwrap(),
+        "--use-index",
+        idx_path.to_str().unwrap(),
+        "--query",
+        "Sample Page",
+    ]);
+    assert!(
+        query.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&query.stderr)
+    );
+    let hits: serde_json::Value = serde_json::from_slice(&query.stdout).expect("valid index JSON");
+    assert!(!hits.as_array().unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
