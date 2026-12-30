@@ -147,6 +147,193 @@ impl PdfWriter {
         }
     }
 
+    fn min_byte_width(max_val: u64) -> usize {
+        if max_val <= 0xFF {
+            1
+        } else if max_val <= 0xFFFF {
+            2
+        } else if max_val <= 0xFF_FFFF {
+            3
+        } else if max_val <= 0xFFFF_FFFF {
+            4
+        } else {
+            8
+        }
+    }
+
+    fn push_be_uint(buf: &mut Vec<u8>, val: u64, width: usize) {
+        let be = val.to_be_bytes();
+        buf.extend_from_slice(&be[8 - width..]);
+    }
+
+    /// Serializes a complete PDF 1.5+ document using compressed Object Streams (`/ObjStm`)
+    /// and a Flate-compressed Cross-Reference Stream (`/XRef`) per ISO 32000-1 §§7.5.7–7.5.8 (FR-25.11).
+    ///
+    /// Encrypted documents safely fall back to classic serialization because `/Encrypt` and
+    /// unencrypted object streams cannot be mixed under ISO 32000-1 §7.5.7.
+    pub fn write_document_compressed(
+        objects: &BTreeMap<ObjectId, Object>,
+        root_id: ObjectId,
+        info_id: Option<ObjectId>,
+        version: (u8, u8),
+        trailer: Option<&PdfDictionary>,
+    ) -> Result<Vec<u8>> {
+        if trailer.is_some_and(|t| t.contains_key("Encrypt")) {
+            return Self::write_document_with_version_and_trailer(
+                objects, root_id, info_id, version, trailer,
+            );
+        }
+
+        let (mut major, mut minor) = Self::clamp_pdf_version(version);
+        if major == 1 && minor < 5 {
+            major = 1;
+            minor = 5;
+        }
+
+        let mut writer = PdfWriter::new();
+        let header = format!("%PDF-{}.{}\n", major, minor);
+        writer.buffer.extend_from_slice(header.as_bytes());
+        writer.buffer.extend_from_slice(b"%\xE2\xE3\xCF\xD3\n");
+
+        // Entry state: (type: 0=free, 1=uncompressed offset, 2=compressed container num; f1, f2)
+        let mut entries: BTreeMap<u32, (u8, u64, u64)> = BTreeMap::new();
+        let mut packable: Vec<(ObjectId, &Object)> = Vec::new();
+        let mut next_obj_num = objects
+            .keys()
+            .map(|id| id.number)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| {
+                crate::error::PdfError::InvalidStructure("Object ID overflow in writer".into())
+            })?;
+
+        // 1. Write uncompressed objects (streams, catalog root, non-zero generations)
+        for (id, obj) in objects {
+            let can_pack =
+                id.generation == 0 && *id != root_id && !matches!(obj, Object::Stream(_));
+            if can_pack {
+                packable.push((*id, obj));
+                continue;
+            }
+            let offset = writer.buffer.len();
+            entries.insert(id.number, (1, offset as u64, id.generation as u64));
+            let obj_hdr = format!("{} {} obj\n", id.number, id.generation);
+            writer.buffer.extend_from_slice(obj_hdr.as_bytes());
+            Self::write_object(&mut writer.buffer, obj)?;
+            writer.buffer.extend_from_slice(b"\nendobj\n");
+        }
+
+        // 2. Pack eligible objects into /ObjStm chunks (up to 100 objects per stream)
+        const MAX_PER_OBJSTM: usize = 100;
+        for chunk in packable.chunks(MAX_PER_OBJSTM) {
+            let container_num = next_obj_num;
+            next_obj_num = next_obj_num.checked_add(1).ok_or_else(|| {
+                crate::error::PdfError::InvalidStructure("Object ID overflow in /ObjStm".into())
+            })?;
+
+            let mut header_buf = Vec::new();
+            let mut body_buf = Vec::new();
+            for (idx, (id, obj)) in chunk.iter().enumerate() {
+                let rel_offset = body_buf.len();
+                write!(header_buf, "{} {} ", id.number, rel_offset)?;
+                Self::write_object(&mut body_buf, obj)?;
+                body_buf.push(b'\n');
+                entries.insert(id.number, (2, container_num as u64, idx as u64));
+            }
+
+            let first = header_buf.len();
+            header_buf.extend_from_slice(&body_buf);
+            let compressed = crate::filter::encode_flate(&header_buf)?;
+
+            let mut stm_dict = PdfDictionary::new();
+            stm_dict.insert("Type", crate::object::PdfName::new("ObjStm"));
+            stm_dict.insert("N", chunk.len() as i64);
+            stm_dict.insert("First", first as i64);
+            stm_dict.insert("Filter", crate::object::PdfName::new("FlateDecode"));
+            let objstm = PdfStream::new(stm_dict, compressed);
+
+            let offset = writer.buffer.len();
+            entries.insert(container_num, (1, offset as u64, 0));
+            let obj_hdr = format!("{} 0 obj\n", container_num);
+            writer.buffer.extend_from_slice(obj_hdr.as_bytes());
+            Self::write_stream(&mut writer.buffer, &objstm)?;
+            writer.buffer.extend_from_slice(b"\nendobj\n");
+        }
+
+        // 3. Build Cross-Reference Stream (/Type /XRef) as final indirect object
+        let xref_obj_num = next_obj_num;
+        let total_size = xref_obj_num.checked_add(1).ok_or_else(|| {
+            crate::error::PdfError::InvalidStructure("Object ID overflow in /XRef".into())
+        })?;
+        let xref_offset = writer.buffer.len();
+        entries.insert(xref_obj_num, (1, xref_offset as u64, 0));
+
+        let max_f1 = entries.values().map(|e| e.1).max().unwrap_or(0);
+        let max_f2 = entries.values().map(|e| e.2).max().unwrap_or(0).max(65535);
+        let w1 = Self::min_byte_width(max_f1);
+        let w2 = Self::min_byte_width(max_f2);
+
+        let mut xref_raw = Vec::with_capacity((total_size as usize) * (1 + w1 + w2));
+        // Object 0: free entry
+        xref_raw.push(0);
+        Self::push_be_uint(&mut xref_raw, 0, w1);
+        Self::push_be_uint(&mut xref_raw, 65535, w2);
+        for num in 1..total_size {
+            if let Some(&(ty, f1, f2)) = entries.get(&num) {
+                xref_raw.push(ty);
+                Self::push_be_uint(&mut xref_raw, f1, w1);
+                Self::push_be_uint(&mut xref_raw, f2, w2);
+            } else {
+                xref_raw.push(0);
+                Self::push_be_uint(&mut xref_raw, 0, w1);
+                Self::push_be_uint(&mut xref_raw, 65535, w2);
+            }
+        }
+        let xref_compressed = crate::filter::encode_flate(&xref_raw)?;
+
+        let mut xref_dict = PdfDictionary::new();
+        xref_dict.insert("Type", crate::object::PdfName::new("XRef"));
+        xref_dict.insert("Size", total_size as i64);
+        xref_dict.insert(
+            "W",
+            Object::Array(vec![
+                Object::Integer(1),
+                Object::Integer(w1 as i64),
+                Object::Integer(w2 as i64),
+            ]),
+        );
+        xref_dict.insert("Root", root_id);
+        if let Some(info) = info_id {
+            xref_dict.insert("Info", info);
+        }
+        if let Some(orig_trailer) = trailer {
+            if let Some(id_val) = orig_trailer.get("ID") {
+                xref_dict.insert("ID", id_val.clone());
+            }
+        }
+        if !xref_dict.contains_key("ID") {
+            let doc_id =
+                Self::generate_document_id((writer.buffer.len() as u64) ^ (total_size as u64));
+            xref_dict.insert(
+                "ID",
+                vec![Object::String(doc_id.clone()), Object::String(doc_id)],
+            );
+        }
+        xref_dict.insert("Filter", crate::object::PdfName::new("FlateDecode"));
+        let xref_stream = PdfStream::new(xref_dict, xref_compressed);
+
+        let obj_hdr = format!("{} 0 obj\n", xref_obj_num);
+        writer.buffer.extend_from_slice(obj_hdr.as_bytes());
+        Self::write_stream(&mut writer.buffer, &xref_stream)?;
+        writer.buffer.extend_from_slice(b"\nendobj\n");
+
+        let footer = format!("startxref\n{}\n%%EOF\n", xref_offset);
+        writer.buffer.extend_from_slice(footer.as_bytes());
+
+        Ok(writer.into_bytes())
+    }
+
     fn generate_document_id(salt: u64) -> PdfString {
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -586,5 +773,59 @@ mod tests {
             .parse_xref_and_trailer(p2.find_startxref().unwrap())
             .unwrap();
         assert_ne!(t1.get("ID"), t2.get("ID"));
+    }
+
+    #[test]
+    fn test_write_document_compressed_objstm_and_xref_roundtrip() {
+        let mut objects = BTreeMap::new();
+        let root_id = ObjectId::new(1, 0);
+        let pages_id = ObjectId::new(2, 0);
+        let page_id = ObjectId::new(3, 0);
+        let content_id = ObjectId::new(4, 0);
+
+        let mut catalog = PdfDictionary::new();
+        catalog.insert("Type", PdfName::new("Catalog"));
+        catalog.insert("Pages", pages_id);
+        objects.insert(root_id, Object::Dictionary(catalog));
+
+        let mut pages = PdfDictionary::new();
+        pages.insert("Type", PdfName::new("Pages"));
+        pages.insert("Count", 1);
+        pages.insert("Kids", vec![Object::Reference(page_id)]);
+        objects.insert(pages_id, Object::Dictionary(pages));
+
+        let mut page = PdfDictionary::new();
+        page.insert("Type", PdfName::new("Page"));
+        page.insert("Parent", pages_id);
+        page.insert(
+            "MediaBox",
+            vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(612),
+                Object::Integer(792),
+            ],
+        );
+        page.insert("Contents", content_id);
+        objects.insert(page_id, Object::Dictionary(page));
+
+        let stream = PdfStream::with_plain_data(
+            PdfDictionary::new(),
+            b"BT /F1 12 Tf 72 720 Td (ObjStm OK) Tj ET".to_vec(),
+        );
+        objects.insert(content_id, Object::Stream(stream));
+
+        let pdf_bytes = PdfWriter::write_document_compressed(&objects, root_id, None, (1, 7), None)
+            .expect("write compressed");
+        assert!(pdf_bytes.starts_with(b"%PDF-1.7\n"));
+        let raw = String::from_utf8_lossy(&pdf_bytes);
+        assert!(raw.contains("/ObjStm"));
+        assert!(raw.contains("/XRef"));
+
+        let reloaded = crate::document::PdfDocument::load_from_bytes(&pdf_bytes)
+            .expect("reload compressed pdf");
+        assert_eq!(reloaded.page_count(), 1);
+        let text_bytes = reloaded.get_page_content(0).expect("page content");
+        assert!(String::from_utf8_lossy(&text_bytes).contains("ObjStm OK"));
     }
 }

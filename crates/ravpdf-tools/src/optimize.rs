@@ -154,6 +154,8 @@ pub struct CleanUpOptions {
     pub consolidate_duplicate_resources: bool,
     /// Linearize output when using [`optimize_document_to_bytes`].
     pub linearize: bool,
+    /// Pack eligible indirect objects into PDF 1.5+ `/ObjStm` object streams with an `/XRef` stream (FR-25.11).
+    pub use_object_streams: bool,
     /// Optional target PDF compatibility version (`(1, 3)` through `(1, 7)` or `(2, 0)`).
     pub target_pdf_version: Option<(u8, u8)>,
 }
@@ -166,6 +168,7 @@ impl Default for CleanUpOptions {
             compress_streams: true,
             consolidate_duplicate_resources: false,
             linearize: false,
+            use_object_streams: false,
             target_pdf_version: None,
         }
     }
@@ -1498,14 +1501,31 @@ pub fn optimize_document(doc: &mut PdfDocument) -> Result<OptimizationStats> {
     optimize_document_with_options(doc, &OptimizationOptions::default())
 }
 
-/// Optimizes a PDF document and serializes to bytes, optionally linearizing for Fast Web View (FR-25.8).
+/// Optimizes a PDF document and serializes to bytes, optionally using `/ObjStm`+`/XRef` streams or linearization (FR-25.8, FR-25.11).
 pub fn optimize_document_to_bytes(
     doc: &mut PdfDocument,
     options: &OptimizationOptions,
 ) -> Result<(Vec<u8>, OptimizationStats)> {
+    if options.clean_up.use_object_streams {
+        if let Some(ver) = options.clean_up.target_pdf_version {
+            if ver.0 == 1 && ver.1 < 5 {
+                return Err(anyhow!(
+                    "Object streams and cross-reference streams (FR-25.11) require PDF 1.5 or newer"
+                ));
+            }
+        }
+    }
     let mut stats = optimize_document_with_options(doc, options)?;
     let bytes = if options.clean_up.linearize {
         linearize_document(doc)?
+    } else if options.clean_up.use_object_streams {
+        ravpdf_core::writer::PdfWriter::write_document_compressed(
+            &doc.objects,
+            doc.root_id,
+            doc.info_id,
+            doc.version,
+            Some(&doc.trailer),
+        )?
     } else {
         doc.to_bytes()?
     };
@@ -1864,5 +1884,42 @@ mod tests {
             ..Default::default()
         };
         assert!(optimize_document_with_options(&mut doc, &bad_opts).is_err());
+    }
+
+    #[test]
+    fn test_optimize_document_to_bytes_object_streams() {
+        let mut doc = PdfDocument::new();
+        doc.add_page_with_content(
+            612.0,
+            792.0,
+            b"BT /F1 12 Tf 72 720 Td (Compressed XRef) Tj ET".to_vec(),
+        );
+
+        let opts = OptimizationOptions {
+            clean_up: CleanUpOptions {
+                use_object_streams: true,
+                target_pdf_version: Some((1, 7)),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (bytes, stats) = optimize_document_to_bytes(&mut doc, &opts).expect("objstm bytes");
+        assert_eq!(stats.optimized_bytes, bytes.len());
+        let raw = String::from_utf8_lossy(&bytes);
+        assert!(raw.contains("/ObjStm"));
+        assert!(raw.contains("/XRef"));
+
+        let reloaded = PdfDocument::load_from_bytes(&bytes).expect("reload objstm");
+        assert_eq!(reloaded.page_count(), 1);
+
+        let bad_ver = OptimizationOptions {
+            clean_up: CleanUpOptions {
+                use_object_streams: true,
+                target_pdf_version: Some((1, 4)),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(optimize_document_to_bytes(&mut doc, &bad_ver).is_err());
     }
 }

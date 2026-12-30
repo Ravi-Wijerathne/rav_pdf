@@ -81,6 +81,25 @@ pub enum BarcodeSymbology {
     Pdf417,
 }
 
+impl BarcodeSymbology {
+    pub fn as_pdf_name(&self) -> &'static str {
+        match self {
+            Self::QrCode => "QrCode",
+            Self::Code128 => "Code128",
+            Self::Pdf417 => "Pdf417",
+        }
+    }
+
+    pub fn from_pdf_name(name: &str) -> Option<Self> {
+        match name {
+            "QrCode" => Some(Self::QrCode),
+            "Code128" => Some(Self::Code128),
+            "Pdf417" => Some(Self::Pdf417),
+            _ => None,
+        }
+    }
+}
+
 /// An interactive AcroForm field representation (FR-11.1, FR-11.2).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FormField {
@@ -606,6 +625,13 @@ impl FormField {
             dict.insert("MaxLen", max_len as i64);
         }
 
+        // Persist barcode symbology marker for appearance regeneration (FR-11.1.8)
+        if self.field_type == FormFieldType::Barcode {
+            if let Some(sym) = self.barcode_symbology {
+                dict.insert("RavPdfBarcodeSymbology", PdfName::new(sym.as_pdf_name()));
+            }
+        }
+
         // Additional Actions (/AA: validation, calculation, format scripts)
         let mut aa = PdfDictionary::new();
         let mut has_aa = false;
@@ -763,6 +789,15 @@ impl FormField {
             }
         }
 
+        let barcode_symbology = dict
+            .get_name("RavPdfBarcodeSymbology")
+            .and_then(BarcodeSymbology::from_pdf_name);
+        let field_type = if barcode_symbology.is_some() {
+            FormFieldType::Barcode
+        } else {
+            field_type
+        };
+
         Some(Self {
             id: Some(id),
             field_type,
@@ -781,7 +816,7 @@ impl FormField {
             radio_group: None,
             radio_export_value: None,
             is_multiselect,
-            barcode_symbology: None,
+            barcode_symbology,
             tooltip,
             max_len,
             font_name: da_font.or_else(|| Some("Helv".into())),
@@ -1157,9 +1192,33 @@ pub fn add_form_field(
     }
 
     let field_id = doc.next_object_id();
-    let widget_dict = field.to_widget_dictionary(page_id);
+    let mut widget_dict = field.to_widget_dictionary(page_id);
+    // Generate vector barcode /AP /N appearance stream for QrCode and Code128 (FR-11.1.8)
+    let barcode_ap_stream = if field.field_type == FormFieldType::Barcode {
+        if let (Some(sym), Some(val)) = (
+            field.barcode_symbology,
+            field.value.as_deref().filter(|s| !s.is_empty()),
+        ) {
+            let w = (field.rect[2] - field.rect[0]).abs();
+            let h = (field.rect[3] - field.rect[1]).abs();
+            crate::barcode::generate_barcode_appearance(sym, val, w, h).ok()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     doc.objects
-        .insert(field_id, Object::Dictionary(widget_dict));
+        .insert(field_id, Object::Dictionary(widget_dict.clone()));
+    if let Some(ap_stream) = barcode_ap_stream {
+        let ap_id = doc.next_object_id();
+        doc.objects.insert(ap_id, Object::Stream(ap_stream));
+        let mut ap_dict = PdfDictionary::new();
+        ap_dict.insert("N", Object::Reference(ap_id));
+        widget_dict.insert("AP", Object::Dictionary(ap_dict));
+        doc.objects
+            .insert(field_id, Object::Dictionary(widget_dict));
+    }
 
     // 1. Add to page /Annots
     let page_obj = doc
@@ -1346,23 +1405,54 @@ pub fn get_page_form_fields(doc: &PdfDocument, page_index: usize) -> Result<Vec<
 
 /// Updates the value of an existing interactive form field conforming to ISO 32000-1 Section 12.7.4.3.
 pub fn set_form_field_value(doc: &mut PdfDocument, field_id: ObjectId, value: &str) -> Result<()> {
-    let field_obj = doc
-        .objects
-        .get_mut(&field_id)
-        .ok_or(PdfError::ObjectNotFound(
-            field_id.number,
-            field_id.generation,
-        ))?;
-    let field_dict = field_obj
-        .as_dict_mut()
-        .ok_or_else(|| PdfError::InvalidStructure("Expected field dictionary".into()))?;
+    let barcode_info = {
+        let field_obj = doc
+            .objects
+            .get_mut(&field_id)
+            .ok_or(PdfError::ObjectNotFound(
+                field_id.number,
+                field_id.generation,
+            ))?;
+        let field_dict = field_obj
+            .as_dict_mut()
+            .ok_or_else(|| PdfError::InvalidStructure("Expected field dictionary".into()))?;
 
-    let ft = field_dict.get_name("FT").unwrap_or("Tx");
-    if ft == "Btn" {
-        field_dict.insert("V", PdfName::new(value));
-        field_dict.insert("AS", PdfName::new(value));
-    } else {
-        field_dict.insert("V", PdfString::from_str(value));
+        let ft = field_dict.get_name("FT").unwrap_or("Tx");
+        if ft == "Btn" {
+            field_dict.insert("V", PdfName::new(value));
+            field_dict.insert("AS", PdfName::new(value));
+        } else {
+            field_dict.insert("V", PdfString::from_str(value));
+        }
+
+        let sym = field_dict
+            .get_name("RavPdfBarcodeSymbology")
+            .and_then(BarcodeSymbology::from_pdf_name);
+        let dims = field_dict.get_array("Rect").and_then(|arr| {
+            if arr.len() >= 4 {
+                Some((
+                    (arr[2].as_f64()? - arr[0].as_f64()?).abs(),
+                    (arr[3].as_f64()? - arr[1].as_f64()?).abs(),
+                ))
+            } else {
+                None
+            }
+        });
+        sym.zip(dims)
+    };
+
+    if let Some((sym, (w, h))) = barcode_info {
+        if !value.is_empty() {
+            if let Ok(ap_stream) = crate::barcode::generate_barcode_appearance(sym, value, w, h) {
+                let ap_id = doc.next_object_id();
+                doc.objects.insert(ap_id, Object::Stream(ap_stream));
+                if let Some(fd) = doc.objects.get_mut(&field_id).and_then(Object::as_dict_mut) {
+                    let mut ap_dict = PdfDictionary::new();
+                    ap_dict.insert("N", Object::Reference(ap_id));
+                    fd.insert("AP", Object::Dictionary(ap_dict));
+                }
+            }
+        }
     }
 
     Ok(())

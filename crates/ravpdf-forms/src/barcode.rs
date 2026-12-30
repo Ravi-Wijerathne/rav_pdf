@@ -1,0 +1,653 @@
+//! Pure-Rust vector PDF barcode appearance stream generators (FR-11.1.8).
+//!
+//! Supported ISO standards:
+//! - Code 128 Set B (ISO/IEC 15417) — exact 107-symbol bar/space table + modulo-103 checksum.
+//! - QR Code (ISO/IEC 18004) — byte mode, ECC Level L, Versions 1–6, GF(256) Reed-Solomon,
+//!   BCH(15,5) format info, and 4-module quiet zone.
+//! - PDF417 — returns an explicit error because a full ISO/IEC 15438 codeword table codec is not
+//!   bundled in pure Rust without an external dependency.
+
+use ravpdf_core::error::{PdfError, Result};
+use ravpdf_core::object::{Object, PdfDictionary, PdfName, PdfStream};
+
+use crate::field::BarcodeSymbology;
+
+/// ISO/IEC 15417 Code 128 bar/space module width patterns (codes 0..=105 sum to 11; STOP=106 sums to 13).
+const CODE128_PATTERNS: [&[u8]; 107] = [
+    &[2, 1, 2, 2, 2, 2],    // 0
+    &[2, 2, 2, 1, 2, 2],    // 1
+    &[2, 2, 2, 2, 2, 1],    // 2
+    &[1, 2, 1, 2, 2, 3],    // 3
+    &[1, 2, 1, 3, 2, 2],    // 4
+    &[1, 3, 1, 2, 2, 2],    // 5
+    &[1, 2, 2, 2, 1, 3],    // 6
+    &[1, 2, 2, 3, 1, 2],    // 7
+    &[1, 3, 2, 2, 1, 2],    // 8
+    &[2, 2, 1, 2, 1, 3],    // 9
+    &[2, 2, 1, 3, 1, 2],    // 10
+    &[2, 3, 1, 2, 1, 2],    // 11
+    &[1, 1, 2, 2, 3, 2],    // 12
+    &[1, 2, 2, 1, 3, 2],    // 13
+    &[1, 2, 2, 2, 3, 1],    // 14
+    &[1, 1, 3, 2, 2, 2],    // 15
+    &[1, 2, 3, 1, 2, 2],    // 16
+    &[1, 2, 3, 2, 2, 1],    // 17
+    &[2, 2, 3, 2, 1, 1],    // 18
+    &[2, 2, 1, 1, 3, 2],    // 19
+    &[2, 2, 1, 2, 3, 1],    // 20
+    &[2, 1, 3, 2, 1, 2],    // 21
+    &[2, 2, 3, 1, 1, 2],    // 22
+    &[3, 1, 2, 1, 3, 1],    // 23
+    &[3, 1, 1, 2, 2, 2],    // 24
+    &[3, 2, 1, 1, 2, 2],    // 25
+    &[3, 2, 1, 2, 2, 1],    // 26
+    &[3, 1, 2, 2, 1, 2],    // 27
+    &[3, 2, 2, 1, 1, 2],    // 28
+    &[3, 2, 2, 2, 1, 1],    // 29
+    &[2, 1, 2, 1, 2, 3],    // 30
+    &[2, 1, 2, 3, 2, 1],    // 31
+    &[2, 3, 2, 1, 2, 1],    // 32
+    &[1, 1, 1, 3, 2, 3],    // 33
+    &[1, 3, 1, 1, 2, 3],    // 34
+    &[1, 3, 1, 3, 2, 1],    // 35
+    &[1, 1, 2, 3, 1, 3],    // 36
+    &[1, 3, 2, 1, 1, 3],    // 37
+    &[1, 3, 2, 3, 1, 1],    // 38
+    &[2, 1, 1, 3, 1, 3],    // 39
+    &[2, 3, 1, 1, 1, 3],    // 40
+    &[2, 3, 1, 3, 1, 1],    // 41
+    &[1, 1, 2, 1, 3, 3],    // 42
+    &[1, 1, 2, 3, 3, 1],    // 43
+    &[1, 3, 2, 1, 3, 1],    // 44
+    &[1, 1, 3, 1, 2, 3],    // 45
+    &[1, 1, 3, 3, 2, 1],    // 46
+    &[1, 3, 3, 1, 2, 1],    // 47
+    &[3, 1, 3, 1, 2, 1],    // 48
+    &[2, 1, 1, 3, 3, 1],    // 49
+    &[2, 3, 1, 1, 3, 1],    // 50
+    &[2, 1, 3, 1, 1, 3],    // 51
+    &[2, 1, 3, 3, 1, 1],    // 52
+    &[2, 1, 3, 1, 3, 1],    // 53
+    &[3, 1, 1, 1, 2, 3],    // 54
+    &[3, 1, 1, 3, 2, 1],    // 55
+    &[3, 3, 1, 1, 2, 1],    // 56
+    &[3, 1, 2, 1, 1, 3],    // 57
+    &[3, 1, 2, 3, 1, 1],    // 58
+    &[3, 3, 2, 1, 1, 1],    // 59
+    &[3, 1, 4, 1, 1, 1],    // 60
+    &[2, 2, 1, 4, 1, 1],    // 61
+    &[4, 3, 1, 1, 1, 1],    // 62
+    &[1, 1, 1, 2, 2, 4],    // 63
+    &[1, 1, 1, 4, 2, 2],    // 64
+    &[1, 2, 1, 1, 2, 4],    // 65
+    &[1, 2, 1, 4, 2, 1],    // 66
+    &[1, 4, 1, 1, 2, 2],    // 67
+    &[1, 4, 1, 2, 2, 1],    // 68
+    &[1, 1, 2, 2, 1, 4],    // 69
+    &[1, 1, 2, 4, 1, 2],    // 70
+    &[1, 2, 2, 1, 1, 4],    // 71
+    &[1, 2, 2, 4, 1, 1],    // 72
+    &[1, 4, 2, 1, 1, 2],    // 73
+    &[1, 4, 2, 2, 1, 1],    // 74
+    &[2, 4, 1, 2, 1, 1],    // 75
+    &[2, 2, 1, 1, 1, 4],    // 76
+    &[4, 1, 3, 1, 1, 1],    // 77
+    &[2, 4, 1, 1, 1, 2],    // 78
+    &[1, 3, 4, 1, 1, 1],    // 79
+    &[1, 1, 1, 2, 4, 2],    // 80
+    &[1, 2, 1, 1, 4, 2],    // 81
+    &[1, 2, 1, 2, 4, 1],    // 82
+    &[1, 1, 4, 2, 1, 2],    // 83
+    &[1, 2, 4, 1, 1, 2],    // 84
+    &[1, 2, 4, 2, 1, 1],    // 85
+    &[4, 1, 1, 2, 1, 2],    // 86
+    &[4, 2, 1, 1, 1, 2],    // 87
+    &[4, 2, 1, 2, 1, 1],    // 88
+    &[2, 1, 2, 1, 4, 1],    // 89
+    &[2, 1, 4, 1, 2, 1],    // 90
+    &[4, 1, 2, 1, 2, 1],    // 91
+    &[1, 1, 1, 1, 4, 3],    // 92
+    &[1, 1, 1, 3, 4, 1],    // 93
+    &[1, 3, 1, 1, 4, 1],    // 94
+    &[1, 1, 4, 1, 1, 3],    // 95
+    &[1, 1, 4, 3, 1, 1],    // 96
+    &[4, 1, 1, 1, 1, 3],    // 97
+    &[4, 1, 1, 3, 1, 1],    // 98
+    &[1, 1, 3, 1, 4, 1],    // 99
+    &[1, 1, 4, 1, 3, 1],    // 100
+    &[3, 1, 1, 1, 4, 1],    // 101
+    &[4, 1, 1, 1, 3, 1],    // 102
+    &[2, 1, 1, 4, 1, 2],    // 103 START A
+    &[2, 1, 1, 2, 1, 4],    // 104 START B
+    &[2, 1, 1, 2, 3, 2],    // 105 START C
+    &[2, 3, 3, 1, 1, 1, 2], // 106 STOP
+];
+
+/// Encodes printable ASCII (`0x20..=0x7E`) into Code 128B dark/light modules including quiet zones.
+pub fn encode_code128b_modules(data: &str) -> Result<Vec<bool>> {
+    if data.is_empty() {
+        return Err(PdfError::InvalidStructure(
+            "Code 128 input cannot be empty".into(),
+        ));
+    }
+    let mut codes = Vec::with_capacity(data.len() + 3);
+    codes.push(104usize); // START B
+    let mut checksum = 104usize;
+    for (idx, b) in data.bytes().enumerate() {
+        if !(0x20..=0x7E).contains(&b) {
+            return Err(PdfError::InvalidStructure(format!(
+                "Code 128B supports printable ASCII 0x20..=0x7E; found byte 0x{:02X}",
+                b
+            )));
+        }
+        let code = (b - 0x20) as usize;
+        codes.push(code);
+        checksum += code * (idx + 1);
+    }
+    codes.push(checksum % 103);
+    codes.push(106); // STOP
+
+    let mut modules = vec![false; 10]; // Left quiet zone
+    for code in codes {
+        let mut is_bar = true;
+        for &w in CODE128_PATTERNS[code] {
+            for _ in 0..w {
+                modules.push(is_bar);
+            }
+            is_bar = !is_bar;
+        }
+    }
+    modules.extend(std::iter::repeat(false).take(10)); // Right quiet zone
+    Ok(modules)
+}
+
+#[derive(Clone, Copy)]
+struct QrVersionSpec {
+    version: usize,
+    size: usize,
+    data_codewords: usize,
+    ecc_per_block: usize,
+    blocks: usize,
+    align_pos: Option<usize>,
+    max_byte_len: usize,
+}
+
+/// ISO/IEC 18004 ECC Level L specs for Versions 1–6 (byte mode).
+const QR_SPECS_L: [QrVersionSpec; 6] = [
+    QrVersionSpec {
+        version: 1,
+        size: 21,
+        data_codewords: 19,
+        ecc_per_block: 7,
+        blocks: 1,
+        align_pos: None,
+        max_byte_len: 17,
+    },
+    QrVersionSpec {
+        version: 2,
+        size: 25,
+        data_codewords: 34,
+        ecc_per_block: 10,
+        blocks: 1,
+        align_pos: Some(18),
+        max_byte_len: 32,
+    },
+    QrVersionSpec {
+        version: 3,
+        size: 29,
+        data_codewords: 55,
+        ecc_per_block: 15,
+        blocks: 1,
+        align_pos: Some(22),
+        max_byte_len: 53,
+    },
+    QrVersionSpec {
+        version: 4,
+        size: 33,
+        data_codewords: 80,
+        ecc_per_block: 20,
+        blocks: 1,
+        align_pos: Some(26),
+        max_byte_len: 78,
+    },
+    QrVersionSpec {
+        version: 5,
+        size: 37,
+        data_codewords: 108,
+        ecc_per_block: 26,
+        blocks: 1,
+        align_pos: Some(30),
+        max_byte_len: 106,
+    },
+    QrVersionSpec {
+        version: 6,
+        size: 41,
+        data_codewords: 136,
+        ecc_per_block: 18,
+        blocks: 2,
+        align_pos: Some(34),
+        max_byte_len: 134,
+    },
+];
+
+fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut p = 0u8;
+    for _ in 0..8 {
+        if (b & 1) != 0 {
+            p ^= a;
+        }
+        let carry = (a & 0x80) != 0;
+        a <<= 1;
+        if carry {
+            a ^= 0x1D; // primitive poly 0x11D
+        }
+        b >>= 1;
+    }
+    p
+}
+
+fn rs_generator_poly(degree: usize) -> Vec<u8> {
+    let mut g = vec![1u8];
+    let mut root = 1u8;
+    for _ in 0..degree {
+        let mut next = vec![0u8; g.len() + 1];
+        for (i, &coef) in g.iter().enumerate() {
+            next[i] ^= coef;
+            next[i + 1] ^= gf_mul(coef, root);
+        }
+        g = next;
+        root = gf_mul(root, 2);
+    }
+    g
+}
+
+fn rs_compute_ecc(data: &[u8], ecc_len: usize) -> Vec<u8> {
+    let gen = rs_generator_poly(ecc_len);
+    let mut rem = vec![0u8; ecc_len];
+    for &byte in data {
+        let factor = byte ^ rem[0];
+        rem.rotate_left(1);
+        rem[ecc_len - 1] = 0;
+        for (i, &coef) in gen[1..].iter().enumerate() {
+            rem[i] ^= gf_mul(coef, factor);
+        }
+    }
+    rem
+}
+
+fn qr_format_bits_l(mask: u8) -> u16 {
+    let data: u16 = (0b01 << 3) | ((mask as u16) & 0b111); // ECC L = 01
+    let mut rem = data << 10;
+    for i in (10..15).rev() {
+        if (rem >> i) & 1 != 0 {
+            rem ^= 0b101_0011_0111 << (i - 10);
+        }
+    }
+    ((data << 10) | rem) ^ 0b101_0100_0001_0010
+}
+
+fn push_bits(out: &mut Vec<bool>, val: u32, count: usize) {
+    for i in (0..count).rev() {
+        out.push(((val >> i) & 1) != 0);
+    }
+}
+
+fn place_finder(grid: &mut [Vec<Option<bool>>], top: usize, left: usize) {
+    let size = grid.len();
+    for dr in -1isize..=7 {
+        for dc in -1isize..=7 {
+            let r = top as isize + dr;
+            let c = left as isize + dc;
+            if r < 0 || c < 0 || r >= size as isize || c >= size as isize {
+                continue;
+            }
+            let dark = if (0..=6).contains(&dr) && (0..=6).contains(&dc) {
+                dr == 0
+                    || dr == 6
+                    || dc == 0
+                    || dc == 6
+                    || ((2..=4).contains(&dr) && (2..=4).contains(&dc))
+            } else {
+                false
+            };
+            grid[r as usize][c as usize] = Some(dark);
+        }
+    }
+}
+
+fn place_alignment(grid: &mut [Vec<Option<bool>>], center_r: usize, center_c: usize) {
+    for dr in -2isize..=2 {
+        for dc in -2isize..=2 {
+            let r = (center_r as isize + dr) as usize;
+            let c = (center_c as isize + dc) as usize;
+            let dark = dr.abs() == 2 || dc.abs() == 2 || (dr == 0 && dc == 0);
+            grid[r][c] = Some(dark);
+        }
+    }
+}
+
+fn place_format(grid: &mut [Vec<bool>], fmt: u16) {
+    let size = grid.len();
+    let bit = |idx: usize| -> bool { ((fmt >> idx) & 1) != 0 };
+
+    // Top-left copy (MSB=14 .. LSB=0)
+    for (c, cell) in grid[8].iter_mut().enumerate().take(6) {
+        *cell = bit(14 - c);
+    }
+    grid[8][7] = bit(8);
+    grid[8][8] = bit(7);
+    grid[7][8] = bit(6);
+    for r in (0..=5).rev() {
+        grid[r][8] = bit(r);
+    }
+
+    // Bottom-left and top-right split copies
+    for k in 0..7 {
+        grid[size - 1 - k][8] = bit(14 - k);
+    }
+    for k in 0..8 {
+        grid[8][size - 8 + k] = bit(7 - k);
+    }
+}
+
+/// Encodes `data` as an ISO/IEC 18004 QR Code matrix (byte mode, ECC Level L, Versions 1–6).
+pub fn encode_qr_matrix(data: &[u8]) -> Result<Vec<Vec<bool>>> {
+    if data.is_empty() {
+        return Err(PdfError::InvalidStructure(
+            "QR Code input cannot be empty".into(),
+        ));
+    }
+    let spec = QR_SPECS_L
+        .iter()
+        .find(|s| data.len() <= s.max_byte_len)
+        .ok_or_else(|| {
+            PdfError::InvalidStructure(format!(
+                "QR Code byte payload length {} exceeds Version 6 ECC-L capacity ({} bytes)",
+                data.len(),
+                QR_SPECS_L[QR_SPECS_L.len() - 1].max_byte_len
+            ))
+        })?;
+
+    // Build data bit stream: mode 0100 (byte), 8-bit length, payload, terminator, padding
+    let mut bits = Vec::with_capacity(spec.data_codewords * 8);
+    push_bits(&mut bits, 0b0100, 4);
+    push_bits(&mut bits, data.len() as u32, 8);
+    for &b in data {
+        push_bits(&mut bits, b as u32, 8);
+    }
+    let total_data_bits = spec.data_codewords * 8;
+    let term_len = (total_data_bits - bits.len()).min(4);
+    push_bits(&mut bits, 0, term_len);
+    while bits.len() % 8 != 0 {
+        bits.push(false);
+    }
+
+    let mut data_cw = Vec::with_capacity(spec.data_codewords);
+    for chunk in bits.chunks(8) {
+        let mut byte = 0u8;
+        for &b in chunk {
+            byte = (byte << 1) | u8::from(b);
+        }
+        data_cw.push(byte);
+    }
+    let pads = [0xECu8, 0x11u8];
+    let mut pad_idx = 0;
+    while data_cw.len() < spec.data_codewords {
+        data_cw.push(pads[pad_idx % 2]);
+        pad_idx += 1;
+    }
+
+    // Split into blocks, compute RS ECC, and interleave
+    let block_data_len = spec.data_codewords / spec.blocks;
+    let mut data_blocks = Vec::with_capacity(spec.blocks);
+    let mut ecc_blocks = Vec::with_capacity(spec.blocks);
+    for b in 0..spec.blocks {
+        let slice = &data_cw[b * block_data_len..(b + 1) * block_data_len];
+        ecc_blocks.push(rs_compute_ecc(slice, spec.ecc_per_block));
+        data_blocks.push(slice.to_vec());
+    }
+
+    let mut all_cw = Vec::with_capacity(spec.data_codewords + spec.blocks * spec.ecc_per_block);
+    for i in 0..block_data_len {
+        for blk in &data_blocks {
+            all_cw.push(blk[i]);
+        }
+    }
+    for i in 0..spec.ecc_per_block {
+        for ecc in &ecc_blocks {
+            all_cw.push(ecc[i]);
+        }
+    }
+
+    let mut bit_stream = Vec::with_capacity(all_cw.len() * 8);
+    for cw in all_cw {
+        push_bits(&mut bit_stream, cw as u32, 8);
+    }
+
+    // Place function patterns
+    let size = spec.size;
+    let mut reserved: Vec<Vec<Option<bool>>> = vec![vec![None; size]; size];
+    place_finder(&mut reserved, 0, 0);
+    place_finder(&mut reserved, 0, size - 7);
+    place_finder(&mut reserved, size - 7, 0);
+
+    if let Some(pos) = spec.align_pos {
+        place_alignment(&mut reserved, pos, pos);
+    }
+
+    for (i, row) in reserved.iter_mut().enumerate().take(size - 8).skip(8) {
+        row[6] = Some(i % 2 == 0);
+    }
+    for (i, cell) in reserved[6].iter_mut().enumerate().take(size - 8).skip(8) {
+        *cell = Some(i % 2 == 0);
+    }
+
+    // Dark module (ISO/IEC 18004 §7.8)
+    reserved[4 * spec.version + 9][8] = Some(true);
+
+    // Reserve format info cells temporarily as false
+    for cell in reserved[8].iter_mut().take(9) {
+        if cell.is_none() {
+            *cell = Some(false);
+        }
+    }
+    for row in reserved.iter_mut().take(9) {
+        if row[8].is_none() {
+            row[8] = Some(false);
+        }
+    }
+    for k in 0..7 {
+        reserved[size - 1 - k][8] = Some(false);
+    }
+    for k in 0..8 {
+        reserved[8][size - 8 + k] = Some(false);
+    }
+
+    // Fill data bits in zig-zag order and apply mask 0: (row + col) % 2 == 0
+    let mut grid = vec![vec![false; size]; size];
+    for r in 0..size {
+        for c in 0..size {
+            if let Some(val) = reserved[r][c] {
+                grid[r][c] = val;
+            }
+        }
+    }
+
+    let mut bit_idx = 0usize;
+    let mut col = size as isize - 1;
+    let mut going_up = true;
+    while col > 0 {
+        if col == 6 {
+            col -= 1; // Skip vertical timing column
+        }
+        let rows: Vec<usize> = if going_up {
+            (0..size).rev().collect()
+        } else {
+            (0..size).collect()
+        };
+        for r in rows {
+            for dc in 0..2 {
+                let c = (col - dc) as usize;
+                if reserved[r][c].is_none() {
+                    let raw = bit_stream.get(bit_idx).copied().unwrap_or(false);
+                    bit_idx += 1;
+                    let masked = if (r + c) % 2 == 0 { !raw } else { raw };
+                    grid[r][c] = masked;
+                }
+            }
+        }
+        col -= 2;
+        going_up = !going_up;
+    }
+
+    place_format(&mut grid, qr_format_bits_l(0));
+    Ok(grid)
+}
+
+/// Generates a vector PDF Form XObject appearance stream (`/AP /N`) for a barcode widget (FR-11.1.8).
+pub fn generate_barcode_appearance(
+    symbology: BarcodeSymbology,
+    value: &str,
+    width: f64,
+    height: f64,
+) -> Result<PdfStream> {
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return Err(PdfError::InvalidStructure(
+            "Barcode widget dimensions must be positive".into(),
+        ));
+    }
+
+    let mut content = String::new();
+    content.push_str(&format!(
+        "q\n1 1 1 rg\n0 0 {:.3} {:.3} re f\n0 0 0 rg\n",
+        width, height
+    ));
+
+    match symbology {
+        BarcodeSymbology::Code128 => {
+            let modules = encode_code128b_modules(value)?;
+            let mod_w = width / modules.len() as f64;
+            let bar_y = height * 0.1;
+            let bar_h = height * 0.8;
+            let mut i = 0;
+            while i < modules.len() {
+                if modules[i] {
+                    let start = i;
+                    while i < modules.len() && modules[i] {
+                        i += 1;
+                    }
+                    let x = start as f64 * mod_w;
+                    let w = (i - start) as f64 * mod_w;
+                    content.push_str(&format!(
+                        "{:.3} {:.3} {:.3} {:.3} re f\n",
+                        x, bar_y, w, bar_h
+                    ));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        BarcodeSymbology::QrCode => {
+            let matrix = encode_qr_matrix(value.as_bytes())?;
+            let quiet = 4usize;
+            let total_mods = matrix.len() + quiet * 2;
+            let mod_size = width.min(height) / total_mods as f64;
+            let offset_x = (width - mod_size * total_mods as f64) * 0.5;
+            let offset_y = (height - mod_size * total_mods as f64) * 0.5;
+
+            for (r, row) in matrix.iter().enumerate() {
+                let mut c = 0;
+                while c < row.len() {
+                    if row[c] {
+                        let start = c;
+                        while c < row.len() && row[c] {
+                            c += 1;
+                        }
+                        let x = offset_x + (start + quiet) as f64 * mod_size;
+                        let w = (c - start) as f64 * mod_size;
+                        let y = offset_y + (matrix.len() - 1 - r + quiet) as f64 * mod_size;
+                        content.push_str(&format!(
+                            "{:.3} {:.3} {:.3} {:.3} re f\n",
+                            x, y, w, mod_size
+                        ));
+                    } else {
+                        c += 1;
+                    }
+                }
+            }
+        }
+        BarcodeSymbology::Pdf417 => {
+            return Err(PdfError::InvalidStructure(
+                "PDF417 vector barcode encoding requires an external PDF417 codeword-table codec (supported: QrCode, Code128)".into(),
+            ));
+        }
+    }
+
+    content.push_str("Q\n");
+
+    let mut dict = PdfDictionary::new();
+    dict.insert("Type", PdfName::new("XObject"));
+    dict.insert("Subtype", PdfName::new("Form"));
+    dict.insert(
+        "BBox",
+        Object::Array(vec![
+            Object::Real(0.0),
+            Object::Real(0.0),
+            Object::Real(width),
+            Object::Real(height),
+        ]),
+    );
+    let mut stream = PdfStream::with_plain_data(dict, content.into_bytes());
+    let _ = stream.compress_flate();
+    Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_code128_pattern_table_sums_and_encoding() {
+        for (i, pat) in CODE128_PATTERNS.iter().enumerate() {
+            let sum: u8 = pat.iter().sum();
+            let expected = if i == 106 { 13 } else { 11 };
+            assert_eq!(sum, expected, "Code 128 pattern {} width sum mismatch", i);
+        }
+
+        let mods = encode_code128b_modules("ABC-123").expect("encode code128");
+        // 10 quiet + (1 start + 7 data + 1 check)*11 + 13 stop + 10 quiet = 132
+        assert_eq!(mods.len(), 132);
+        assert!(mods[..10].iter().all(|&m| !m));
+        assert!(mods[122..].iter().all(|&m| !m));
+        assert!(encode_code128b_modules("").is_err());
+        assert!(encode_code128b_modules("bad\nline").is_err());
+    }
+
+    #[test]
+    fn test_qr_matrix_and_appearance_streams() {
+        let matrix = encode_qr_matrix(b"https://ravpdf.org/track/12345").expect("qr v2");
+        assert_eq!(matrix.len(), 25); // 30 bytes fits in Version 2 (max 32)
+                                      // Top-left finder corners dark
+        assert!(matrix[0][0] && matrix[0][6] && matrix[6][0] && matrix[3][3]);
+        // Dark module at (4*2+9, 8) = (17, 8)
+        assert!(matrix[17][8]);
+
+        // Version 6 multi-block interleaved RS test
+        let v6 = encode_qr_matrix(&[b'X'; 120]).expect("qr v6");
+        assert_eq!(v6.len(), 41);
+
+        let qr_ap = generate_barcode_appearance(BarcodeSymbology::QrCode, "HELLO", 100.0, 100.0)
+            .expect("qr ap");
+        let qr_str = String::from_utf8(qr_ap.decode().unwrap()).unwrap();
+        assert!(qr_str.contains("re f"));
+
+        let c128_ap = generate_barcode_appearance(BarcodeSymbology::Code128, "DOC-42", 200.0, 50.0)
+            .expect("c128 ap");
+        let c128_str = String::from_utf8(c128_ap.decode().unwrap()).unwrap();
+        assert!(c128_str.contains("re f"));
+
+        assert!(
+            generate_barcode_appearance(BarcodeSymbology::Pdf417, "TEST", 150.0, 50.0).is_err()
+        );
+    }
+}

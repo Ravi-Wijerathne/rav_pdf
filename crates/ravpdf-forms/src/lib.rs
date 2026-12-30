@@ -6,12 +6,14 @@
 //! - FR-11.3 (Form Management: Auto-detection, Import/Export, Duplication, Flattening)
 
 pub mod autodetect;
+pub mod barcode;
 pub mod data;
 pub mod field;
 pub mod flatten;
 pub mod taborder;
 
 pub use autodetect::{apply_auto_detected_fields, auto_detect_form_fields, AutoDetectedField};
+pub use barcode::{encode_code128b_modules, encode_qr_matrix, generate_barcode_appearance};
 pub use data::{export_form_data, import_form_data, FormDataFormat};
 pub use field::{
     add_form_field, delete_form_field, duplicate_form_field, get_form_fields, get_page_form_fields,
@@ -145,6 +147,15 @@ mod tests {
         let page1_fields = get_page_form_fields(&doc, 1).expect("page 1 fields");
         assert_eq!(page1_fields.len(), 1);
         assert_eq!(page1_fields[0].name, "TrackingCode");
+        assert_eq!(
+            page1_fields[0].barcode_symbology,
+            Some(BarcodeSymbology::QrCode)
+        );
+        let dup_dict = doc
+            .get_object(dup_ids[0])
+            .and_then(ravpdf_core::object::Object::as_dict)
+            .expect("dup dict");
+        assert!(dup_dict.get_dict("AP").and_then(|a| a.get("N")).is_some());
     }
 
     #[test]

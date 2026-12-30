@@ -193,11 +193,20 @@ impl JsFormField {
     }
 }
 
+/// Default maximum loop iterations enforced inside the Boa JS sandbox (FR-12.10).
+pub const DEFAULT_JS_LOOP_LIMIT: u64 = 100_000;
+/// Default maximum call recursion depth enforced inside the Boa JS sandbox (FR-12.10).
+pub const DEFAULT_JS_RECURSION_LIMIT: usize = 128;
+
 /// JavaScript sandboxed execution context conforming to FR-12.1 - FR-12.11.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsExecutionContext {
     pub js_enabled: bool,
     pub sandbox_strict: bool,
+    #[serde(default = "default_js_loop_limit")]
+    pub max_loop_iterations: u64,
+    #[serde(default = "default_js_recursion_limit")]
+    pub max_recursion_depth: usize,
     pub num_pages: usize,
     pub page_num: usize,
     pub title: String,
@@ -220,11 +229,21 @@ impl Default for JsExecutionContext {
     }
 }
 
+fn default_js_loop_limit() -> u64 {
+    DEFAULT_JS_LOOP_LIMIT
+}
+
+fn default_js_recursion_limit() -> usize {
+    DEFAULT_JS_RECURSION_LIMIT
+}
+
 impl JsExecutionContext {
     pub fn new() -> Self {
         Self {
             js_enabled: true,
             sandbox_strict: true,
+            max_loop_iterations: DEFAULT_JS_LOOP_LIMIT,
+            max_recursion_depth: DEFAULT_JS_RECURSION_LIMIT,
             num_pages: 1,
             page_num: 0,
             title: String::new(),
@@ -382,8 +401,11 @@ pub fn execute_script(ctx: &mut JsExecutionContext, script: &str) -> Result<JsVa
         validate_sandbox_safety(trimmed)?;
     }
 
-    // 2. Prepare Boa ECMAScript Context
+    // 2. Prepare Boa ECMAScript Context with runtime execution limits (FR-12.10)
     let mut boa_ctx = boa_engine::Context::default();
+    let limits = boa_ctx.runtime_limits_mut();
+    limits.set_loop_iteration_limit(ctx.max_loop_iterations);
+    limits.set_recursion_limit(ctx.max_recursion_depth);
 
     // 3. Serialize initial state (JSON-escape all string metadata to prevent injection/syntax breaks)
     let fields_json = serde_json::to_string(&ctx.fields).unwrap_or_else(|_| "{}".to_string());
@@ -2564,5 +2586,15 @@ mod tests {
             js_field.validate_script.as_deref(),
             Some("AFRange_Validate(true, 0, true, 100);")
         );
+    }
+
+    #[test]
+    fn test_runtime_execution_limits_block_infinite_loop_and_recursion() {
+        let mut ctx = JsExecutionContext::new();
+        ctx.max_loop_iterations = 500;
+        ctx.max_recursion_depth = 32;
+
+        assert!(execute_script(&mut ctx, "while (true) {}").is_err());
+        assert!(execute_script(&mut ctx, "function f() { return f(); } f();").is_err());
     }
 }
