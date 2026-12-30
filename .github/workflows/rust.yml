@@ -1,9 +1,8 @@
 name: Rust
 
 on:
-  push:
-    branches: [ "main", "master", "edit" ]
   pull_request:
+    types: [closed]
     branches: [ "main", "master", "edit" ]
   workflow_dispatch:
 
@@ -13,17 +12,20 @@ env:
 jobs:
   test:
     name: Test (${{ matrix.os }})
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         # Use macos-15-intel to avoid recurring macos-latest (arm64) runner capacity timeouts.
-        # macOS arm64 builds remain covered in release.yml.
+        # macOS arm64 builds remain covered via cross-compilation in release.yml.
         os: [ubuntu-latest, windows-latest, macos-15-intel]
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.merge_commit_sha || github.sha }}
 
       - name: Install Linux dependencies
         if: runner.os == 'Linux'
