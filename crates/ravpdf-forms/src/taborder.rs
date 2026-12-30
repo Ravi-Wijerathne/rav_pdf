@@ -56,7 +56,9 @@ pub fn sort_fields_by_tab_order(fields: &mut [FormField], order: TabOrder) {
 
                 if diff_y < 12.0 {
                     // Same visual row -> order left-to-right (X ascending)
-                    a.rect[0].partial_cmp(&b.rect[0]).unwrap_or(std::cmp::Ordering::Equal)
+                    a.rect[0]
+                        .partial_cmp(&b.rect[0])
+                        .unwrap_or(std::cmp::Ordering::Equal)
                 } else {
                     // Different rows -> order top-to-bottom (Y descending in PDF coordinate space)
                     y_b.partial_cmp(&y_a).unwrap_or(std::cmp::Ordering::Equal)
@@ -72,7 +74,9 @@ pub fn sort_fields_by_tab_order(fields: &mut [FormField], order: TabOrder) {
 
                 if diff_x < 15.0 {
                     // Same visual column -> order top-to-bottom (Y descending)
-                    b.rect[1].partial_cmp(&a.rect[1]).unwrap_or(std::cmp::Ordering::Equal)
+                    b.rect[1]
+                        .partial_cmp(&a.rect[1])
+                        .unwrap_or(std::cmp::Ordering::Equal)
                 } else {
                     // Different columns -> order left-to-right (X ascending)
                     x_a.partial_cmp(&x_b).unwrap_or(std::cmp::Ordering::Equal)
@@ -177,6 +181,9 @@ mod tests {
         // Apply Column-based Tab Order
         sort_fields_by_tab_order(&mut sorted, TabOrder::Column);
         let col_names: Vec<&str> = sorted.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(col_names, vec!["R1_Left", "R2_Left", "R1_Right", "R2_Right"]);
+        assert_eq!(
+            col_names,
+            vec!["R1_Left", "R2_Left", "R1_Right", "R2_Right"]
+        );
     }
 }

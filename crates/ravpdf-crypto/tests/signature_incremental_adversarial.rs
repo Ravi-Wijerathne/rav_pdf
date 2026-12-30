@@ -36,13 +36,17 @@ fn test_signature_preservation_across_incremental_save() {
     assert_eq!(sigs[0].field_name, "EngineerSig");
 
     // Extract ByteRange array [o1, l1, o2, l2] from the signature dictionary
-    let sig_obj = signed_doc.objects.values().find(|obj| {
-        if let Some(d) = obj.as_dict() {
-            d.get_name("Type") == Some("Sig")
-        } else {
-            false
-        }
-    }).expect("find Sig dictionary");
+    let sig_obj = signed_doc
+        .objects
+        .values()
+        .find(|obj| {
+            if let Some(d) = obj.as_dict() {
+                d.get_name("Type") == Some("Sig")
+            } else {
+                false
+            }
+        })
+        .expect("find Sig dictionary");
 
     let sig_dict = sig_obj.as_dict().unwrap();
     let br_arr = sig_dict.get_array("ByteRange").expect("ByteRange array");
@@ -54,7 +58,11 @@ fn test_signature_preservation_across_incremental_save() {
     let l2 = br_arr[3].as_i64().unwrap() as usize;
 
     assert_eq!(o1, 0);
-    assert_eq!(o2 + l2, orig_len, "Original ByteRange second slice must end at original file length");
+    assert_eq!(
+        o2 + l2,
+        orig_len,
+        "Original ByteRange second slice must end at original file length"
+    );
 
     // Compute original digest over the ByteRange
     let mut hasher = Sha256::new();
@@ -71,7 +79,9 @@ fn test_signature_preservation_across_incremental_save() {
     annot.insert("Contents", PdfString::from_str("Incremental Comment"));
     doc_to_update.set_object(new_annot_id, Object::Dictionary(annot));
 
-    let updated_bytes = doc_to_update.save_incremental().expect("incremental save on signed doc");
+    let updated_bytes = doc_to_update
+        .save_incremental()
+        .expect("incremental save on signed doc");
 
     // 3. Invariance assertions
     assert!(

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=RAV PDF
+GenericName=PDF Editor
+Comment=Cross-platform PDF viewer, editor, forms, signatures, and standards compliance suite
+Exec=ravpdf-gui %F
+Icon=ravpdf
+Terminal=false
+Categories=Office;Viewer;Publishing;
+MimeType=application/pdf;application/vnd.fdf;application/vnd.adobe.xfdf;
+Keywords=pdf;editor;viewer;sign;forms;ocr;
+StartupWMClass=ravpdf-gui

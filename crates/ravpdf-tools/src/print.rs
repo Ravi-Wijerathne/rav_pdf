@@ -226,11 +226,16 @@ pub fn parse_page_range(range_str: &str, total_pages: usize) -> Result<Vec<usize
 
         if let Some((start_s, end_s)) = part.split_once('-') {
             let start: usize = start_s.trim().parse().map_err(|_| {
-                anyhow!("Invalid start number '{}' in page range '{}'", start_s, part)
+                anyhow!(
+                    "Invalid start number '{}' in page range '{}'",
+                    start_s,
+                    part
+                )
             })?;
-            let end: usize = end_s.trim().parse().map_err(|_| {
-                anyhow!("Invalid end number '{}' in page range '{}'", end_s, part)
-            })?;
+            let end: usize = end_s
+                .trim()
+                .parse()
+                .map_err(|_| anyhow!("Invalid end number '{}' in page range '{}'", end_s, part))?;
 
             if start == 0 || end == 0 {
                 return Err(anyhow!("Page numbers are 1-based; cannot use 0 in range"));
@@ -492,10 +497,7 @@ pub fn generate_postscript(doc: &PdfDocument, config: &PrintJobConfig) -> Result
         ps.push_str(&format!("%%Page: {} {}\n", page_idx + 1, seq_idx + 1));
         ps.push_str("%%BeginPageSetup\n");
         ps.push_str("gsave\n");
-        ps.push_str(&format!(
-            "0 0 {:.2} {:.2} rectclip\n",
-            target_w, target_h
-        ));
+        ps.push_str(&format!("0 0 {:.2} {:.2} rectclip\n", target_w, target_h));
         ps.push_str("%%EndPageSetup\n\n");
 
         // Attempt vector translation of page content stream (FR-35.10)
@@ -525,7 +527,10 @@ pub fn generate_postscript(doc: &PdfDocument, config: &PrintJobConfig) -> Result
                 let raw_rgba = pixmap.data();
 
                 ps.push_str("gsave\n");
-                ps.push_str(&format!("0 0 translate\n{:.2} {:.2} scale\n", target_w, target_h));
+                ps.push_str(&format!(
+                    "0 0 translate\n{:.2} {:.2} scale\n",
+                    target_w, target_h
+                ));
                 ps.push_str(&format!(
                     "{} {} 8 [{} 0 0 -{} 0 {}]\n",
                     px_w, px_h, px_w, px_h, px_h
@@ -560,6 +565,72 @@ pub fn generate_postscript(doc: &PdfDocument, config: &PrintJobConfig) -> Result
     Ok(ps)
 }
 
+/// Submits a PDF file to the host operating system's print spooler (FR-35.1).
+///
+/// Uses argv-safe OS spooler invocation:
+/// - Unix / macOS: `lp [-d <printer>] [-n <copies>] <pdf_path>`
+/// - Windows: PowerShell `Start-Process -FilePath ... -Verb Print` (or `PrintTo` with printer name)
+pub fn submit_pdf_to_os_printer(
+    pdf_path: &std::path::Path,
+    printer_name: Option<&str>,
+    copies: u32,
+) -> Result<()> {
+    if !pdf_path.exists() {
+        return Err(anyhow!(
+            "Cannot print missing PDF file: {}",
+            pdf_path.display()
+        ));
+    }
+    let copies = copies.max(1);
+
+    #[cfg(target_os = "windows")]
+    {
+        let escape_ps = |s: &str| s.replace('\'', "''");
+        let path_str = escape_ps(&pdf_path.to_string_lossy());
+        let cmd = match printer_name.filter(|p| !p.trim().is_empty()) {
+            Some(printer) => format!(
+                "Start-Process -FilePath '{}' -Verb PrintTo -ArgumentList '\"{}\"' -WindowStyle Hidden",
+                path_str,
+                escape_ps(printer).replace('"', "`\"")
+            ),
+            None => format!(
+                "1..{} | ForEach-Object {{ Start-Process -FilePath '{}' -Verb Print -WindowStyle Hidden }}",
+                copies, path_str
+            ),
+        };
+        let status = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
+            .status()
+            .map_err(|e| anyhow!("Failed to invoke Windows print spooler: {}", e))?;
+        if !status.success() {
+            return Err(anyhow!(
+                "Windows print spooler exited with status {:?}",
+                status.code()
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut command = std::process::Command::new("lp");
+        if let Some(printer) = printer_name.filter(|p| !p.trim().is_empty()) {
+            command.arg("-d").arg(printer);
+        }
+        command.arg("-n").arg(copies.to_string()).arg(pdf_path);
+        let status = command
+            .status()
+            .map_err(|e| anyhow!("Failed to invoke CUPS/lp print spooler: {}", e))?;
+        if !status.success() {
+            return Err(anyhow!(
+                "CUPS/lp print spooler exited with status {:?}",
+                status.code()
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Translates PDF content stream operators into equivalent Level 2/3 PostScript operators.
 fn translate_content_stream_to_postscript(data: &[u8]) -> String {
     use ravpdf_core::lexer::{Lexer, Token};
@@ -583,7 +654,10 @@ fn translate_content_stream_to_postscript(data: &[u8]) -> String {
                             let c = pop_num(&mut stack);
                             let b = pop_num(&mut stack);
                             let a = pop_num(&mut stack);
-                            ps.push_str(&format!("[{:.4} {:.4} {:.4} {:.4} {:.4} {:.4}] concat\n", a, b, c, d, e, f));
+                            ps.push_str(&format!(
+                                "[{:.4} {:.4} {:.4} {:.4} {:.4} {:.4}] concat\n",
+                                a, b, c, d, e, f
+                            ));
                         }
                     }
                     "w" => {
@@ -658,7 +732,10 @@ fn translate_content_stream_to_postscript(data: &[u8]) -> String {
                         let y = pop_num(&mut stack);
                         let m = pop_num(&mut stack);
                         let c = pop_num(&mut stack);
-                        ps.push_str(&format!("{:.3} {:.3} {:.3} {:.3} setcmykcolor\n", c, m, y, k));
+                        ps.push_str(&format!(
+                            "{:.3} {:.3} {:.3} {:.3} setcmykcolor\n",
+                            c, m, y, k
+                        ));
                     }
                     "BT" => ps.push_str("% BT\n"),
                     "ET" => ps.push_str("% ET\n"),
@@ -674,7 +751,10 @@ fn translate_content_stream_to_postscript(data: &[u8]) -> String {
                             "F4" => "Courier",
                             _ => "Helvetica",
                         };
-                        ps.push_str(&format!("/{} findfont {:.2} scalefont setfont\n", ps_font, sz));
+                        ps.push_str(&format!(
+                            "/{} findfont {:.2} scalefont setfont\n",
+                            ps_font, sz
+                        ));
                     }
                     "Td" | "TD" => {
                         let ty = pop_num(&mut stack);
@@ -690,7 +770,10 @@ fn translate_content_stream_to_postscript(data: &[u8]) -> String {
                     "'" => {
                         if let Some(Token::StringLiteral(bytes)) = stack.pop() {
                             let text = String::from_utf8_lossy(&bytes);
-                            ps.push_str(&format!("0 -14 rmoveto ({}) show\n", escape_ps_string(&text)));
+                            ps.push_str(&format!(
+                                "0 -14 rmoveto ({}) show\n",
+                                escape_ps_string(&text)
+                            ));
                         }
                     }
                     _ => {
@@ -787,13 +870,7 @@ pub fn generate_print_preview_layout(
             draw_border,
         } => {
             let sheets = calculate_nup_imposition(
-                &pages,
-                target_w,
-                target_h,
-                *count,
-                *order,
-                target_w,
-                target_h,
+                &pages, target_w, target_h, *count, *order, target_w, target_h,
             );
             (
                 sheets.len(),
@@ -915,5 +992,11 @@ mod tests {
         assert!(ps.contains("100.00 200.00 lineto"));
         assert!(ps.contains("stroke"));
         assert!(ps.contains("grestore"));
+    }
+
+    #[test]
+    fn test_submit_pdf_to_os_printer_rejects_missing_file() {
+        let missing = std::path::Path::new("nonexistent_print_job_ravpdf.pdf");
+        assert!(submit_pdf_to_os_printer(missing, None, 1).is_err());
     }
 }

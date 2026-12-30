@@ -118,124 +118,146 @@ fn parse_docx_xml(xml_content: &str) -> Result<Vec<DocxElement>> {
     let mut buf = Vec::new();
 
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) => {
-                let name = e.name();
-                match name.as_ref() {
-                    b"w:tbl" => {
-                        in_table = true;
-                        current_table = DocxTable::default();
-                    }
-                    b"w:tr" => {
-                        current_row = Vec::new();
-                    }
-                    b"w:tc" => {
-                        current_cell = DocxCell::default();
-                    }
-                    b"w:p" => {
-                        _in_p = true;
-                        current_p = DocxParagraph::default();
-                    }
-                    b"w:pStyle" => {
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"w:val" {
-                                let val = String::from_utf8_lossy(&attr.value);
-                                if val.contains("Heading1") || val.contains("1") {
-                                    current_p.heading_level = Some(1);
-                                } else if val.contains("Heading2") || val.contains("2") {
-                                    current_p.heading_level = Some(2);
-                                } else if val.contains("Title") {
-                                    current_p.heading_level = Some(1);
+        let mut eof = false;
+        {
+            let ev = reader
+                .read_event_into(&mut buf)
+                .map_err(|e| anyhow!("XML error parsing DOCX: {:?}", e))?;
+            let is_empty = matches!(ev, Event::Empty(_));
+            match ev {
+                Event::Start(ref e) | Event::Empty(ref e) => {
+                    let name = e.name();
+                    match name.as_ref() {
+                        b"w:tbl" if !is_empty => {
+                            in_table = true;
+                            current_table = DocxTable::default();
+                        }
+                        b"w:tr" if !is_empty => {
+                            current_row = Vec::new();
+                        }
+                        b"w:tc" if !is_empty => {
+                            current_cell = DocxCell::default();
+                        }
+                        b"w:p" if !is_empty => {
+                            _in_p = true;
+                            current_p = DocxParagraph::default();
+                        }
+                        b"w:pStyle" => {
+                            for attr in e.attributes().flatten() {
+                                if attr.key.as_ref() == b"w:val" {
+                                    let val = String::from_utf8_lossy(&attr.value);
+                                    let lower = val.to_ascii_lowercase();
+                                    if matches!(lower.as_str(), "heading1" | "heading 1" | "title")
+                                    {
+                                        current_p.heading_level = Some(1);
+                                    } else if matches!(lower.as_str(), "heading2" | "heading 2") {
+                                        current_p.heading_level = Some(2);
+                                    }
                                 }
                             }
                         }
-                    }
-                    b"w:r" => {
-                        in_r = true;
-                        current_r = DocxRun::default();
-                    }
-                    b"w:b" => {
-                        if in_r {
-                            current_r.bold = true;
+                        b"w:r" if !is_empty => {
+                            in_r = true;
+                            current_r = DocxRun::default();
                         }
-                    }
-                    b"w:i" => {
-                        if in_r {
-                            current_r.italic = true;
+                        b"w:b" => {
+                            if in_r {
+                                current_r.bold = is_ooxml_bool_enabled(e);
+                            }
                         }
-                    }
-                    b"w:sz" => {
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"w:val" {
-                                if let Ok(half_pts) = std::str::from_utf8(&attr.value).unwrap_or("0").parse::<f64>() {
-                                    current_r.size_pt = Some(half_pts / 2.0);
+                        b"w:i" => {
+                            if in_r {
+                                current_r.italic = is_ooxml_bool_enabled(e);
+                            }
+                        }
+                        b"w:sz" => {
+                            for attr in e.attributes().flatten() {
+                                if attr.key.as_ref() == b"w:val" {
+                                    if let Ok(half_pts) = std::str::from_utf8(&attr.value)
+                                        .unwrap_or("0")
+                                        .parse::<f64>()
+                                    {
+                                        current_r.size_pt = Some(half_pts / 2.0);
+                                    }
                                 }
                             }
                         }
-                    }
-                    b"w:t" => {
-                        in_t = true;
-                        current_text.clear();
-                    }
-                    _ => {}
-                }
-            }
-            Ok(Event::Text(ref e)) => {
-                if in_t {
-                    let decoded = e.unescape().unwrap_or_default();
-                    current_text.push_str(&decoded);
-                }
-            }
-            Ok(Event::End(ref e)) => {
-                let name = e.name();
-                match name.as_ref() {
-                    b"w:t" => {
-                        in_t = false;
-                        if in_r {
-                            current_r.text.push_str(&current_text);
+                        b"w:t" if !is_empty => {
+                            in_t = true;
+                            current_text.clear();
                         }
-                        current_text.clear();
+                        _ => {}
                     }
-                    b"w:r" => {
-                        in_r = false;
-                        if !current_r.text.is_empty() {
-                            current_p.runs.push(current_r.clone());
-                        }
-                        current_r = DocxRun::default();
-                    }
-                    b"w:p" => {
-                        _in_p = false;
-                        if in_table {
-                            current_cell.paragraphs.push(current_p.clone());
-                        } else {
-                            elements.push(DocxElement::Paragraph(current_p.clone()));
-                        }
-                        current_p = DocxParagraph::default();
-                    }
-                    b"w:tc" => {
-                        current_row.push(current_cell.clone());
-                        current_cell = DocxCell::default();
-                    }
-                    b"w:tr" => {
-                        current_table.rows.push(current_row.clone());
-                        current_row = Vec::new();
-                    }
-                    b"w:tbl" => {
-                        in_table = false;
-                        elements.push(DocxElement::Table(current_table.clone()));
-                        current_table = DocxTable::default();
-                    }
-                    _ => {}
                 }
+                Event::Text(ref e) => {
+                    if in_t {
+                        let decoded = e.unescape().unwrap_or_default();
+                        current_text.push_str(&decoded);
+                    }
+                }
+                Event::End(ref e) => {
+                    let name = e.name();
+                    match name.as_ref() {
+                        b"w:t" => {
+                            in_t = false;
+                            if in_r {
+                                current_r.text.push_str(&current_text);
+                            }
+                            current_text.clear();
+                        }
+                        b"w:r" => {
+                            in_r = false;
+                            if !current_r.text.is_empty() {
+                                current_p.runs.push(current_r.clone());
+                            }
+                            current_r = DocxRun::default();
+                        }
+                        b"w:p" => {
+                            _in_p = false;
+                            if in_table {
+                                current_cell.paragraphs.push(current_p.clone());
+                            } else {
+                                elements.push(DocxElement::Paragraph(current_p.clone()));
+                            }
+                            current_p = DocxParagraph::default();
+                        }
+                        b"w:tc" => {
+                            current_row.push(current_cell.clone());
+                            current_cell = DocxCell::default();
+                        }
+                        b"w:tr" => {
+                            current_table.rows.push(current_row.clone());
+                            current_row = Vec::new();
+                        }
+                        b"w:tbl" => {
+                            in_table = false;
+                            elements.push(DocxElement::Table(current_table.clone()));
+                            current_table = DocxTable::default();
+                        }
+                        _ => {}
+                    }
+                }
+                Event::Eof => eof = true,
+                _ => {}
             }
-            Ok(Event::Eof) => break,
-            Err(e) => return Err(anyhow!("XML error parsing DOCX: {:?}", e)),
-            _ => {}
+        }
+        if eof {
+            break;
         }
         buf.clear();
     }
 
     Ok(elements)
+}
+
+fn is_ooxml_bool_enabled(e: &quick_xml::events::BytesStart<'_>) -> bool {
+    for attr in e.attributes().flatten() {
+        if attr.key.as_ref() == b"w:val" {
+            let val = String::from_utf8_lossy(&attr.value);
+            return !matches!(val.as_ref(), "0" | "false" | "off");
+        }
+    }
+    true
 }
 
 /// Renders parsed Word elements into PDF pages.
@@ -255,10 +277,13 @@ fn render_docx_elements_to_pdf(
 
     let mut cursor_y = page_h - margin;
 
-    let flush_page = |doc: &mut PdfDocument, page_id: ravpdf_core::object::ObjectId, stream_content: &mut String| {
+    let flush_page = |doc: &mut PdfDocument,
+                      page_id: ravpdf_core::object::ObjectId,
+                      stream_content: &mut String| {
         stream_content.push_str("Q\n");
         let stream_id = doc.next_object_id();
-        let s = PdfStream::with_plain_data(PdfDictionary::new(), stream_content.as_bytes().to_vec());
+        let s =
+            PdfStream::with_plain_data(PdfDictionary::new(), stream_content.as_bytes().to_vec());
         doc.objects.insert(stream_id, Object::Stream(s));
 
         if let Some(Object::Dictionary(ref mut page_dict)) = doc.objects.get_mut(&page_id) {
@@ -284,7 +309,11 @@ fn render_docx_elements_to_pdf(
                     _ => {
                         let has_bold = p.runs.iter().any(|r| r.bold);
                         let name = if has_bold { "/F2" } else { "/F1" };
-                        let sz = p.runs.first().and_then(|r| r.size_pt).unwrap_or(options.font_size);
+                        let sz = p
+                            .runs
+                            .first()
+                            .and_then(|r| r.size_pt)
+                            .unwrap_or(options.font_size);
                         (name, sz)
                     }
                 };
@@ -310,7 +339,11 @@ fn render_docx_elements_to_pdf(
 
                         current_stream.push_str(&format!(
                             "BT\n{} {:.2} Tf\n{:.2} {:.2} Td\n({}) Tj\nET\n",
-                            font_name, font_sz, margin, cursor_y, escape_pdf_str(&line_buf)
+                            font_name,
+                            font_sz,
+                            margin,
+                            cursor_y,
+                            escape_pdf_str(&line_buf)
                         ));
                         cursor_y -= line_height;
                         line_buf = w.to_string();
@@ -328,7 +361,11 @@ fn render_docx_elements_to_pdf(
 
                     current_stream.push_str(&format!(
                         "BT\n{} {:.2} Tf\n{:.2} {:.2} Td\n({}) Tj\nET\n",
-                        font_name, font_sz, margin, cursor_y, escape_pdf_str(&line_buf)
+                        font_name,
+                        font_sz,
+                        margin,
+                        cursor_y,
+                        escape_pdf_str(&line_buf)
                     ));
                     cursor_y -= line_height + 4.0;
                 }
@@ -366,7 +403,10 @@ fn render_docx_elements_to_pdf(
                             let text_y = cell_y + (row_h - options.font_size) / 2.0;
                             current_stream.push_str(&format!(
                                 "BT\n/F1 {:.2} Tf\n{:.2} {:.2} Td\n({}) Tj\nET\n",
-                                options.font_size, cell_x + 4.0, text_y, escape_pdf_str(cell_text.trim())
+                                options.font_size,
+                                cell_x + 4.0,
+                                text_y,
+                                escape_pdf_str(cell_text.trim())
                             ));
                         }
                     }
@@ -406,10 +446,12 @@ pub fn export_pdf_to_docx(doc: &PdfDocument) -> Result<Vec<u8>> {
     // 3. word/document.xml
     zip.start_file("word/document.xml", options)?;
     let mut doc_xml = String::new();
-    doc_xml.push_str(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    doc_xml.push_str(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:body>
-"#);
+"#,
+    );
 
     let page_count = doc.page_count();
     for p_idx in 0..page_count {
@@ -429,12 +471,14 @@ pub fn export_pdf_to_docx(doc: &PdfDocument) -> Result<Vec<u8>> {
         }
     }
 
-    doc_xml.push_str(r#"    <w:sectPr>
+    doc_xml.push_str(
+        r#"    <w:sectPr>
       <w:pgSz w:w="12240" w:h="15840"/>
       <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
     </w:sectPr>
   </w:body>
-</w:document>"#);
+</w:document>"#,
+    );
 
     zip.write_all(doc_xml.as_bytes())?;
     zip.finish()?;
@@ -510,7 +554,10 @@ fn parse_xlsx_shared_strings(xml: &str) -> Result<Vec<String>> {
     Ok(strings)
 }
 
-fn parse_xlsx_worksheet(xml: &str, shared_strings: &[String]) -> Result<BTreeMap<usize, Vec<SheetCell>>> {
+fn parse_xlsx_worksheet(
+    xml: &str,
+    shared_strings: &[String],
+) -> Result<BTreeMap<usize, Vec<SheetCell>>> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
 
@@ -518,72 +565,132 @@ fn parse_xlsx_worksheet(xml: &str, shared_strings: &[String]) -> Result<BTreeMap
     let mut current_row = 0;
     let mut current_col = 0;
     let mut is_shared_string = false;
+    let mut is_inline_str = false;
+    let mut in_is = false;
     let mut in_v = false;
+    let mut in_t = false;
     let mut cell_val = String::new();
     let mut buf = Vec::new();
 
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) => {
-                match e.name().as_ref() {
-                    b"row" => {
+        let mut eof = false;
+        {
+            let ev = reader
+                .read_event_into(&mut buf)
+                .map_err(|e| anyhow!("Error reading worksheet: {:?}", e))?;
+            let is_empty = matches!(ev, Event::Empty(_));
+            match ev {
+                Event::Start(ref e) | Event::Empty(ref e) => match e.name().as_ref() {
+                    b"row" if !is_empty => {
                         for attr in e.attributes().flatten() {
                             if attr.key.as_ref() == b"r" {
-                                if let Ok(r_num) = std::str::from_utf8(&attr.value).unwrap_or("0").parse::<usize>() {
+                                if let Ok(r_num) = std::str::from_utf8(&attr.value)
+                                    .unwrap_or("0")
+                                    .parse::<usize>()
+                                {
                                     current_row = r_num;
                                 }
                             }
                         }
                     }
-                    b"c" => {
+                    b"c" if !is_empty => {
                         is_shared_string = false;
+                        is_inline_str = false;
+                        in_is = false;
+                        in_v = false;
+                        in_t = false;
+                        cell_val.clear();
                         for attr in e.attributes().flatten() {
                             if attr.key.as_ref() == b"r" {
                                 let ref_str = String::from_utf8_lossy(&attr.value);
                                 current_col = parse_col_letters(&ref_str);
-                            } else if attr.key.as_ref() == b"t" && attr.value.as_ref() == b"s" {
-                                is_shared_string = true;
+                            } else if attr.key.as_ref() == b"t" {
+                                if attr.value.as_ref() == b"s" {
+                                    is_shared_string = true;
+                                } else if attr.value.as_ref() == b"inlineStr" {
+                                    is_inline_str = true;
+                                }
                             }
                         }
                     }
-                    b"v" => {
+                    b"is" if !is_empty && is_inline_str => {
+                        in_is = true;
+                        cell_val.clear();
+                    }
+                    b"v" if !is_empty => {
                         in_v = true;
                         cell_val.clear();
                     }
+                    b"t" if !is_empty && in_is => {
+                        in_t = true;
+                    }
                     _ => {}
+                },
+                Event::Text(ref e) if in_v || in_t => {
+                    cell_val.push_str(&e.unescape().unwrap_or_default());
                 }
-            }
-            Ok(Event::Text(ref e)) if in_v => {
-                cell_val.push_str(&e.unescape().unwrap_or_default());
-            }
-            Ok(Event::End(ref e)) => {
-                if e.name().as_ref() == b"v" {
-                    in_v = false;
-                    let final_str = if is_shared_string {
-                        if let Ok(idx) = cell_val.parse::<usize>() {
-                            shared_strings.get(idx).cloned().unwrap_or(cell_val.clone())
+                Event::End(ref e) => match e.name().as_ref() {
+                    b"v" => {
+                        in_v = false;
+                        let final_str = if is_shared_string {
+                            if let Ok(idx) = cell_val.parse::<usize>() {
+                                shared_strings.get(idx).cloned().unwrap_or(cell_val.clone())
+                            } else {
+                                cell_val.clone()
+                            }
                         } else {
                             cell_val.clone()
-                        }
-                    } else {
-                        cell_val.clone()
-                    };
+                        };
 
-                    rows.entry(current_row).or_default().push(SheetCell {
-                        col: current_col,
-                        val: final_str,
-                    });
-                    cell_val.clear();
-                }
+                        rows.entry(current_row).or_default().push(SheetCell {
+                            col: current_col,
+                            val: final_str,
+                        });
+                        cell_val.clear();
+                    }
+                    b"t" => {
+                        in_t = false;
+                    }
+                    b"is" if in_is => {
+                        in_is = false;
+                        rows.entry(current_row).or_default().push(SheetCell {
+                            col: current_col,
+                            val: cell_val.clone(),
+                        });
+                        cell_val.clear();
+                    }
+                    b"c" => {
+                        is_shared_string = false;
+                        is_inline_str = false;
+                        in_is = false;
+                        in_v = false;
+                        in_t = false;
+                    }
+                    _ => {}
+                },
+                Event::Eof => eof = true,
+                _ => {}
             }
-            Ok(Event::Eof) => break,
-            Err(e) => return Err(anyhow!("Error reading worksheet: {:?}", e)),
-            _ => {}
+        }
+        if eof {
+            break;
         }
         buf.clear();
     }
 
     Ok(rows)
+}
+
+fn col_index_to_letters(mut col: usize) -> String {
+    let mut letters = Vec::new();
+    loop {
+        letters.push((b'A' + (col % 26) as u8) as char);
+        if col < 26 {
+            break;
+        }
+        col = col / 26 - 1;
+    }
+    letters.into_iter().rev().collect()
 }
 
 fn parse_col_letters(cell_ref: &str) -> usize {
@@ -624,10 +731,13 @@ fn render_xlsx_grid_to_pdf(
     let row_h = 20.0;
     let mut cursor_y = page_h - margin;
 
-    let flush_page = |doc: &mut PdfDocument, page_id: ravpdf_core::object::ObjectId, stream_content: &mut String| {
+    let flush_page = |doc: &mut PdfDocument,
+                      page_id: ravpdf_core::object::ObjectId,
+                      stream_content: &mut String| {
         stream_content.push_str("Q\n");
         let stream_id = doc.next_object_id();
-        let s = PdfStream::with_plain_data(PdfDictionary::new(), stream_content.as_bytes().to_vec());
+        let s =
+            PdfStream::with_plain_data(PdfDictionary::new(), stream_content.as_bytes().to_vec());
         doc.objects.insert(stream_id, Object::Stream(s));
 
         if let Some(Object::Dictionary(ref mut page_dict)) = doc.objects.get_mut(&page_id) {
@@ -670,7 +780,10 @@ fn render_xlsx_grid_to_pdf(
                 let font_name = if is_header { "/F2" } else { "/F1" };
                 current_stream.push_str(&format!(
                     "BT\n{} 9.0 Tf\n{:.2} {:.2} Td\n({}) Tj\nET\n",
-                    font_name, x + 4.0, y + 6.0, escape_pdf_str(&cell.val)
+                    font_name,
+                    x + 4.0,
+                    y + 6.0,
+                    escape_pdf_str(&cell.val)
                 ));
             }
         }
@@ -723,10 +836,12 @@ pub fn export_pdf_to_xlsx(doc: &PdfDocument) -> Result<Vec<u8>> {
     // 5. xl/worksheets/sheet1.xml
     zip.start_file("xl/worksheets/sheet1.xml", options)?;
     let mut sheet_xml = String::new();
-    sheet_xml.push_str(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    sheet_xml.push_str(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <sheetData>
-"#);
+"#,
+    );
 
     let page_count = doc.page_count();
     let mut row_counter = 1;
@@ -740,16 +855,21 @@ pub fn export_pdf_to_xlsx(doc: &PdfDocument) -> Result<Vec<u8>> {
             }
 
             // Split line columns by multiple whitespace or tabs
-            let cols: Vec<&str> = trimmed.split("   ").map(str::trim).filter(|s| !s.is_empty()).collect();
+            let cols: Vec<&str> = trimmed
+                .split("   ")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
             let cols = if cols.is_empty() { vec![trimmed] } else { cols };
 
             sheet_xml.push_str(&format!("    <row r=\"{}\">\n", row_counter));
             for (c_idx, col_val) in cols.iter().enumerate() {
-                let col_letter = (b'A' + (c_idx as u8 % 26)) as char;
+                let col_letter = col_index_to_letters(c_idx);
                 let cell_ref = format!("{}{}", col_letter, row_counter);
                 sheet_xml.push_str(&format!(
                     "      <c r=\"{}\" t=\"inlineStr\"><is><t>{}</t></is></c>\n",
-                    cell_ref, quick_xml::escape::escape(*col_val)
+                    cell_ref,
+                    quick_xml::escape::escape(*col_val)
                 ));
             }
             sheet_xml.push_str("    </row>\n");
@@ -757,8 +877,10 @@ pub fn export_pdf_to_xlsx(doc: &PdfDocument) -> Result<Vec<u8>> {
         }
     }
 
-    sheet_xml.push_str(r#"  </sheetData>
-</worksheet>"#);
+    sheet_xml.push_str(
+        r#"  </sheetData>
+</worksheet>"#,
+    );
 
     zip.write_all(sheet_xml.as_bytes())?;
     zip.finish()?;
@@ -822,34 +944,40 @@ fn parse_pptx_slide(xml: &str) -> Result<PptxSlide> {
     let mut buf = Vec::new();
 
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) => {
-                match e.name().as_ref() {
-                    b"p:sp" => {
+        let mut eof = false;
+        {
+            let ev = reader
+                .read_event_into(&mut buf)
+                .map_err(|e| anyhow!("Error parsing PPTX slide: {:?}", e))?;
+            let is_empty = matches!(ev, Event::Empty(_));
+            match ev {
+                Event::Start(ref e) | Event::Empty(ref e) => match e.name().as_ref() {
+                    b"p:sp" if !is_empty => {
                         is_title_shape = false;
                     }
                     b"p:ph" => {
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"type" && (attr.value.as_ref() == b"title" || attr.value.as_ref() == b"ctrTitle") {
+                            if attr.key.as_ref() == b"type"
+                                && (attr.value.as_ref() == b"title"
+                                    || attr.value.as_ref() == b"ctrTitle")
+                            {
                                 is_title_shape = true;
                             }
                         }
                     }
-                    b"a:p" => {
+                    b"a:p" if !is_empty => {
                         _in_p = true;
                         current_p.clear();
                     }
-                    b"a:t" => {
+                    b"a:t" if !is_empty => {
                         in_t = true;
                     }
                     _ => {}
+                },
+                Event::Text(ref e) if in_t => {
+                    current_p.push_str(&e.unescape().unwrap_or_default());
                 }
-            }
-            Ok(Event::Text(ref e)) if in_t => {
-                current_p.push_str(&e.unescape().unwrap_or_default());
-            }
-            Ok(Event::End(ref e)) => {
-                match e.name().as_ref() {
+                Event::End(ref e) => match e.name().as_ref() {
                     b"a:t" => {
                         in_t = false;
                     }
@@ -866,11 +994,13 @@ fn parse_pptx_slide(xml: &str) -> Result<PptxSlide> {
                         current_p.clear();
                     }
                     _ => {}
-                }
+                },
+                Event::Eof => eof = true,
+                _ => {}
             }
-            Ok(Event::Eof) => break,
-            Err(e) => return Err(anyhow!("Error parsing PPTX slide: {:?}", e)),
-            _ => {}
+        }
+        if eof {
+            break;
         }
         buf.clear();
     }
@@ -900,7 +1030,9 @@ fn render_pptx_slides_to_pdf(slides: &[PptxSlide]) -> Result<PdfDocument> {
         if let Some(ref title) = slide.title {
             stream.push_str(&format!(
                 "BT\n0.1 0.2 0.4 rg\n/F2 26.0 Tf\n{:.2} {:.2} Td\n({}) Tj\nET\n",
-                margin, cursor_y, escape_pdf_str(title)
+                margin,
+                cursor_y,
+                escape_pdf_str(title)
             ));
             cursor_y -= 45.0;
         }
@@ -910,7 +1042,9 @@ fn render_pptx_slides_to_pdf(slides: &[PptxSlide]) -> Result<PdfDocument> {
         for p in &slide.paragraphs {
             stream.push_str(&format!(
                 "BT\n/F1 16.0 Tf\n{:.2} {:.2} Td\n(-  {}) Tj\nET\n",
-                margin + 20.0, cursor_y, escape_pdf_str(p)
+                margin + 20.0,
+                cursor_y,
+                escape_pdf_str(p)
             ));
             cursor_y -= 28.0;
             if cursor_y < margin {
@@ -968,9 +1102,11 @@ pub fn export_pdf_to_pptx(doc: &PdfDocument) -> Result<Vec<u8>> {
     // 3. ppt/_rels/presentation.xml.rels
     zip.start_file("ppt/_rels/presentation.xml.rels", options)?;
     let mut pres_rels = String::new();
-    pres_rels.push_str(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    pres_rels.push_str(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-"#);
+"#,
+    );
     for i in 1..=page_count {
         pres_rels.push_str(&format!(
             "  <Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide{}.xml\"/>\n",
@@ -991,7 +1127,8 @@ pub fn export_pdf_to_pptx(doc: &PdfDocument) -> Result<Vec<u8>> {
     for i in 1..=page_count {
         pres.push_str(&format!(
             "    <p:sldId id=\"{}\" r:id=\"rId{}\"/>\n",
-            255 + i, i
+            255 + i,
+            i
         ));
     }
     pres.push_str("  </p:sldIdLst>\n</p:presentation>");
@@ -1001,7 +1138,11 @@ pub fn export_pdf_to_pptx(doc: &PdfDocument) -> Result<Vec<u8>> {
     for p_idx in 0..page_count {
         zip.start_file(format!("ppt/slides/slide{}.xml", p_idx + 1), options)?;
         let text = crate::search::extract_page_text(doc, p_idx).unwrap_or_default();
-        let lines: Vec<&str> = text.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+        let lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
         let title = lines.first().copied().unwrap_or("Slide Title");
         let body_lines = if lines.len() > 1 { &lines[1..] } else { &[] };
 
@@ -1033,11 +1174,13 @@ pub fn export_pdf_to_pptx(doc: &PdfDocument) -> Result<Vec<u8>> {
             slide_xml.push_str(&quick_xml::escape::escape(*bl));
             slide_xml.push_str("</a:t></a:r></a:p>\n");
         }
-        slide_xml.push_str(r#"        </p:txBody>
+        slide_xml.push_str(
+            r#"        </p:txBody>
       </p:sp>
     </p:spTree>
   </p:cSld>
-</p:sld>"#);
+</p:sld>"#,
+        );
         zip.write_all(slide_xml.as_bytes())?;
     }
 
@@ -1107,7 +1250,8 @@ mod tests {
 
         let stream_content = "BT\n/F1 12.0 Tf\n72 700 Td\n(Quarterly Financial Report) Tj\nET\n";
         let s_id = original_doc.next_object_id();
-        let s = PdfStream::with_plain_data(PdfDictionary::new(), stream_content.as_bytes().to_vec());
+        let s =
+            PdfStream::with_plain_data(PdfDictionary::new(), stream_content.as_bytes().to_vec());
         original_doc.objects.insert(s_id, Object::Stream(s));
         if let Some(Object::Dictionary(ref mut d)) = original_doc.objects.get_mut(&p_id) {
             d.insert("Contents", Object::Reference(s_id));
@@ -1123,7 +1267,8 @@ mod tests {
         assert!(zip.by_name("word/document.xml").is_ok());
 
         // Import back to PDF
-        let imported_doc = import_docx_from_bytes(&docx_bytes, &OfficeImportOptions::default()).expect("import docx");
+        let imported_doc = import_docx_from_bytes(&docx_bytes, &OfficeImportOptions::default())
+            .expect("import docx");
         assert_eq!(imported_doc.page_count(), 1);
     }
 
@@ -1134,7 +1279,8 @@ mod tests {
 
         let stream_content = "BT\n/F1 12.0 Tf\n72 700 Td\n(Revenue   Expense   Profit) Tj\nET\n";
         let s_id = original_doc.next_object_id();
-        let s = PdfStream::with_plain_data(PdfDictionary::new(), stream_content.as_bytes().to_vec());
+        let s =
+            PdfStream::with_plain_data(PdfDictionary::new(), stream_content.as_bytes().to_vec());
         original_doc.objects.insert(s_id, Object::Stream(s));
         if let Some(Object::Dictionary(ref mut d)) = original_doc.objects.get_mut(&p_id) {
             d.insert("Contents", Object::Reference(s_id));
@@ -1150,7 +1296,8 @@ mod tests {
         assert!(zip.by_name("xl/worksheets/sheet1.xml").is_ok());
 
         // Import back to PDF
-        let imported_doc = import_xlsx_from_bytes(&xlsx_bytes, &OfficeImportOptions::default()).expect("import xlsx");
+        let imported_doc = import_xlsx_from_bytes(&xlsx_bytes, &OfficeImportOptions::default())
+            .expect("import xlsx");
         assert_eq!(imported_doc.page_count(), 1);
     }
 
@@ -1161,7 +1308,8 @@ mod tests {
 
         let stream_content = "BT\n/F1 12.0 Tf\n72 700 Td\n(Presentation Title) Tj\nET\n";
         let s_id = original_doc.next_object_id();
-        let s = PdfStream::with_plain_data(PdfDictionary::new(), stream_content.as_bytes().to_vec());
+        let s =
+            PdfStream::with_plain_data(PdfDictionary::new(), stream_content.as_bytes().to_vec());
         original_doc.objects.insert(s_id, Object::Stream(s));
         if let Some(Object::Dictionary(ref mut d)) = original_doc.objects.get_mut(&p_id) {
             d.insert("Contents", Object::Reference(s_id));
@@ -1177,8 +1325,105 @@ mod tests {
         assert!(zip.by_name("ppt/slides/slide1.xml").is_ok());
 
         // Import back to PDF
-        let imported_doc = import_pptx_from_bytes(&pptx_bytes, &OfficeImportOptions::default()).expect("import pptx");
+        let imported_doc = import_pptx_from_bytes(&pptx_bytes, &OfficeImportOptions::default())
+            .expect("import pptx");
         assert_eq!(imported_doc.page_count(), 1);
     }
-}
 
+    #[test]
+    fn test_docx_self_closing_styles_and_heading_matching() {
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+            <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:rPr><w:b/><w:i/><w:sz w:val="32"/></w:rPr><w:t>Main Title</w:t></w:r></w:p>
+            <w:p><w:pPr><w:pStyle w:val="List1"/></w:pPr><w:r><w:rPr><w:b w:val="0"/></w:rPr><w:t>List item</w:t></w:r></w:p>
+            <w:p><w:pPr><w:pStyle w:val="Heading10"/></w:pPr><w:r><w:t>Deep heading</w:t></w:r></w:p>
+        </w:body></w:document>"#;
+
+        let elems = parse_docx_xml(xml).expect("parse docx xml");
+        assert_eq!(elems.len(), 3);
+        match &elems[0] {
+            DocxElement::Paragraph(p) => {
+                assert_eq!(p.heading_level, Some(1));
+                assert!(p.runs[0].bold);
+                assert!(p.runs[0].italic);
+                assert_eq!(p.runs[0].size_pt, Some(16.0));
+            }
+            _ => panic!("expected paragraph"),
+        }
+        match &elems[1] {
+            DocxElement::Paragraph(p) => {
+                assert_eq!(p.heading_level, None);
+                assert!(!p.runs[0].bold);
+            }
+            _ => panic!("expected paragraph"),
+        }
+        match &elems[2] {
+            DocxElement::Paragraph(p) => {
+                assert_eq!(p.heading_level, None);
+            }
+            _ => panic!("expected paragraph"),
+        }
+    }
+
+    #[test]
+    fn test_xlsx_inline_str_and_column_letters() {
+        assert_eq!(col_index_to_letters(0), "A");
+        assert_eq!(col_index_to_letters(25), "Z");
+        assert_eq!(col_index_to_letters(26), "AA");
+        assert_eq!(col_index_to_letters(51), "AZ");
+        assert_eq!(col_index_to_letters(52), "BA");
+        assert_eq!(col_index_to_letters(701), "ZZ");
+        assert_eq!(col_index_to_letters(702), "AAA");
+        assert_eq!(parse_col_letters("AA1"), 26);
+        assert_eq!(parse_col_letters("BA1"), 52);
+
+        let sheet_xml = r#"<worksheet><sheetData>
+            <row r="1">
+                <c r="A1" t="inlineStr"><is><t>Revenue</t></is></c>
+                <c r="B1" t="inlineStr"><is><t>Expense</t></is></c>
+                <c r="C1" t="s"><v>0</v></c>
+            </row>
+        </sheetData></worksheet>"#;
+        let rows = parse_xlsx_worksheet(sheet_xml, &["Profit".to_string()]).expect("parse sheet");
+        let row1 = rows.get(&1).expect("row 1");
+        assert_eq!(row1.len(), 3);
+        assert_eq!(row1[0].val, "Revenue");
+        assert_eq!(row1[1].val, "Expense");
+        assert_eq!(row1[2].val, "Profit");
+
+        let mut original_doc = PdfDocument::new();
+        let p_id = original_doc.add_blank_page(612.0, 792.0);
+        let stream_content = "BT\n/F1 12.0 Tf\n72 700 Td\n(Alpha   Beta) Tj\nET\n";
+        let s_id = original_doc.next_object_id();
+        let s =
+            PdfStream::with_plain_data(PdfDictionary::new(), stream_content.as_bytes().to_vec());
+        original_doc.objects.insert(s_id, Object::Stream(s));
+        if let Some(Object::Dictionary(ref mut d)) = original_doc.objects.get_mut(&p_id) {
+            d.insert("Contents", Object::Reference(s_id));
+            attach_standard_fonts(d);
+        }
+        let xlsx_bytes = export_pdf_to_xlsx(&original_doc).expect("export xlsx");
+        let imported_doc = import_xlsx_from_bytes(&xlsx_bytes, &OfficeImportOptions::default())
+            .expect("import xlsx");
+        let text =
+            crate::search::extract_page_text(&imported_doc, 0).expect("extract imported text");
+        assert!(text.contains("Alpha"));
+        assert!(text.contains("Beta"));
+    }
+
+    #[test]
+    fn test_pptx_self_closing_placeholder_title() {
+        let slide_xml = r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+            <p:cSld><p:spTree>
+                <p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+                    <p:txBody><a:p><a:r><a:t>Quarterly Review</a:t></a:r></a:p></p:txBody>
+                </p:sp>
+                <p:sp><p:nvSpPr><p:nvPr><p:ph idx="1"/></p:nvPr></p:nvSpPr>
+                    <p:txBody><a:p><a:r><a:t>Bullet One</a:t></a:r></a:p></p:txBody>
+                </p:sp>
+            </p:spTree></p:cSld>
+        </p:sld>"#;
+        let slide = parse_pptx_slide(slide_xml).expect("parse slide");
+        assert_eq!(slide.title.as_deref(), Some("Quarterly Review"));
+        assert_eq!(slide.paragraphs, vec!["Bullet One"]);
+    }
+}

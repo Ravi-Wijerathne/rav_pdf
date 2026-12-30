@@ -25,6 +25,12 @@ jobs:
             name: windows-x86_64
             archive: zip
             binary_ext: .exe
+          # Windows ARM64 (NFR-06.1, cross-compiled on windows-latest)
+          - os: windows-latest
+            target: aarch64-pc-windows-msvc
+            name: windows-arm64
+            archive: zip
+            binary_ext: .exe
           # Linux x86_64 (NFR-06.1)
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
@@ -126,6 +132,9 @@ jobs:
       hashes: ${{ steps.hash.outputs.hashes }}
       release_tag: ${{ steps.vars.outputs.tag }}
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Determine Release Tag
         id: vars
         shell: bash
@@ -140,15 +149,50 @@ jobs:
           merge-multiple: true
           path: dist
 
+      - name: Generate CycloneDX 1.5 SBOM (NFR-10.2)
+        shell: bash
+        run: |
+          SBOM_FILE="dist/ravpdf-${{ steps.vars.outputs.tag }}-sbom.cdx.json"
+          cargo metadata --format-version 1 --locked | python3 -c '
+          import json, sys, datetime, uuid
+          meta = json.load(sys.stdin)
+          components = []
+          for pkg in meta.get("packages", []):
+              name = pkg["name"]
+              version = pkg["version"]
+              comp = {
+                  "type": "library",
+                  "name": name,
+                  "version": version,
+                  "purl": f"pkg:cargo/{name}@{version}",
+              }
+              if pkg.get("license"):
+                  comp["licenses"] = [{"expression": pkg["license"]}]
+              components.append(comp)
+          sbom = {
+              "bomFormat": "CycloneDX",
+              "specVersion": "1.5",
+              "serialNumber": f"urn:uuid:{uuid.uuid4()}",
+              "version": 1,
+              "metadata": {
+                  "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "component": {"type": "application", "name": "ravpdf", "version": sys.argv[1]},
+              },
+              "components": components,
+          }
+          with open(sys.argv[2], "w", encoding="utf-8") as f:
+              json.dump(sbom, f, indent=2)
+          ' "${{ steps.vars.outputs.tag }}" "${SBOM_FILE}"
+
       - name: Compute consolidated checksums and SLSA subjects
         id: hash
         shell: bash
         run: |
           cd dist
           ls -la
-          sha256sum ravpdf-*.zip ravpdf-*.tar.gz > checksums.sha256
+          sha256sum ravpdf-*.zip ravpdf-*.tar.gz ravpdf-*-sbom.cdx.json > checksums.sha256
           cat checksums.sha256
-          echo "hashes=$(sha256sum ravpdf-*.zip ravpdf-*.tar.gz | base64 -w0)" >> "$GITHUB_OUTPUT"
+          echo "hashes=$(sha256sum ravpdf-*.zip ravpdf-*.tar.gz ravpdf-*-sbom.cdx.json | base64 -w0)" >> "$GITHUB_OUTPUT"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -156,6 +200,7 @@ jobs:
           files: |
             dist/ravpdf-*.zip
             dist/ravpdf-*.tar.gz
+            dist/ravpdf-*-sbom.cdx.json
             dist/checksums.sha256
           tag_name: ${{ steps.vars.outputs.tag }}
           name: "Release ${{ steps.vars.outputs.tag }}"

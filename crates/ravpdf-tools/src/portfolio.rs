@@ -91,8 +91,12 @@ impl PortfolioItem {
             "jpg" | "jpeg" => Some("image/jpeg".into()),
             "txt" => Some("text/plain".into()),
             "csv" => Some("text/csv".into()),
-            "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".into()),
-            "docx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document".into()),
+            "xlsx" => {
+                Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet".into())
+            }
+            "docx" => Some(
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document".into(),
+            ),
             "mp4" => Some("video/mp4".into()),
             _ => Some("application/octet-stream".into()),
         };
@@ -134,11 +138,12 @@ pub fn get_portfolio(doc: &PdfDocument) -> Result<Portfolio> {
         .and_then(Object::as_dict)
         .ok_or_else(|| anyhow!("Invalid document catalog"))?;
 
-    let coll_dict = catalog
-        .get_dict("Collection")
-        .or_else(|| {
-            catalog.get("Collection").and_then(|obj| doc.resolve(obj)).and_then(Object::as_dict)
-        });
+    let coll_dict = catalog.get_dict("Collection").or_else(|| {
+        catalog
+            .get("Collection")
+            .and_then(|obj| doc.resolve(obj))
+            .and_then(Object::as_dict)
+    });
 
     let (layout, sort) = if let Some(coll) = coll_dict {
         let layout_str = coll.get_name("D").unwrap_or("D");
@@ -147,7 +152,10 @@ pub fn get_portfolio(doc: &PdfDocument) -> Result<Portfolio> {
         let sort = if let Some(sort_dict) = coll.get_dict("Sort") {
             let field_name = sort_dict.get_name("S").unwrap_or("FileName").to_string();
             let ascending = sort_dict.get_bool("A").unwrap_or(true);
-            PortfolioSort { field_name, ascending }
+            PortfolioSort {
+                field_name,
+                ascending,
+            }
         } else {
             PortfolioSort::default()
         };
@@ -274,12 +282,7 @@ pub fn create_portfolio(
     for (idx, item) in items.iter().take(15).enumerate() {
         let safe_name = item.filename.replace('(', "\\(").replace(')', "\\)");
         let size_kb = (item.size as f64) / 1024.0;
-        let line = format!(
-            "{}. {}  ({:.1} KB)",
-            idx + 1,
-            safe_name,
-            size_kb
-        );
+        let line = format!("{}. {}  ({:.1} KB)", idx + 1, safe_name, size_kb);
         stream_content.push_str(&format!(
             "BT /F1 10 Tf 0.2 0.2 0.2 rg 60 {:.1} Td ({}) Tj ET\n",
             y, line
@@ -478,7 +481,8 @@ mod tests {
         assert_eq!(updated.items.len(), 3);
 
         // Remove item
-        let removed = remove_from_portfolio(&mut doc, "architecture_diagram.png").expect("remove item");
+        let removed =
+            remove_from_portfolio(&mut doc, "architecture_diagram.png").expect("remove item");
         assert!(removed);
 
         let final_port = get_portfolio(&doc).expect("get final");

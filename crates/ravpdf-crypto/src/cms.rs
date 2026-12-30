@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::asn1::*;
-use crate::digital_id::{extract_rsa_public_key_from_cert, DigitalId};
+use crate::digital_id::{
+    extract_issuer_dn_tlv_from_cert, extract_rsa_public_key_from_cert, DigitalId,
+};
 
 /// Verification outcome of a CMS/PKCS#7 detached signature (FR-13.4, FR-13.5).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,16 +40,11 @@ pub fn build_cms_signed_data(
     let now = signing_time.unwrap_or_else(Utc::now);
 
     // 1. DigestAlgorithmIdentifier: SHA-256 (2.16.840.1.101.3.4.2.1)
-    let sha256_alg = encode_sequence(&[
-        encode_oid("2.16.840.1.101.3.4.2.1")?,
-        encode_null(),
-    ]);
+    let sha256_alg = encode_sequence(&[encode_oid("2.16.840.1.101.3.4.2.1")?, encode_null()]);
     let digest_algorithms = encode_set(std::slice::from_ref(&sha256_alg));
 
     // 2. EncapsulatedContentInfo: id-data (1.2.840.113549.1.7.1) without content (detached)
-    let encap_content_info = encode_sequence(&[
-        encode_oid("1.2.840.113549.1.7.1")?,
-    ]);
+    let encap_content_info = encode_sequence(&[encode_oid("1.2.840.113549.1.7.1")?]);
 
     // 3. Certificates: [0] IMPLICIT { certificate_der }
     let certificates = encode_context_tagged(0, &digital_id.certificate_der, true);
@@ -57,7 +54,7 @@ pub fn build_cms_signed_data(
     // - MessageDigest: SHA-256 document hash
     // - SigningTime: UTCTime
     let attr_content_type = encode_sequence(&[
-        encode_oid("1.2.840.113549.1.9.3")?, // contentType
+        encode_oid("1.2.840.113549.1.9.3")?,                // contentType
         encode_set(&[encode_oid("1.2.840.113549.1.7.1")?]), // id-data
     ]);
 
@@ -72,42 +69,28 @@ pub fn build_cms_signed_data(
     ]);
 
     // SignedAttributes must be encoded as SET OF Attribute (ordered for DER hash calculation)
-    let signed_attrs_set = encode_set(&[
-        attr_content_type,
-        attr_signing_time,
-        attr_message_digest,
-    ]);
+    let signed_attrs_set = encode_set(&[attr_content_type, attr_signing_time, attr_message_digest]);
 
-    // Compute signature over DER encoding of SignedAttributes
-    // When hashing signedAttributes for signature, replace tag 0x31 (SET) with 0xA0 [0]
-    let mut attr_bytes_to_hash = signed_attrs_set.clone();
-    if !attr_bytes_to_hash.is_empty() {
-        attr_bytes_to_hash[0] = 0x31; // Must be SET for hashing per RFC 5652 5.4
-    }
-    let attr_hash = Sha256::digest(&attr_bytes_to_hash);
+    // Compute signature over DER encoding of SignedAttributes (TAG_SET per RFC 5652 §5.4)
+    let attr_hash = Sha256::digest(&signed_attrs_set);
     let signature_value = digital_id.sign_sha256(&attr_hash.into());
+    if signature_value.is_empty() {
+        return Err(anyhow!(
+            "Failed to compute RSA signature over SignedAttributes"
+        ));
+    }
 
     // 5. SignerInfo:
     // - Version 1
-    // - SignerIdentifier: IssuerAndSerialNumber
+    // - SignerIdentifier: IssuerAndSerialNumber (exact issuer DN from certificate)
     // - DigestAlgorithm: SHA-256
     // - SignedAttributes [0] IMPLICIT
     // - SignatureAlgorithm: sha256WithRSAEncryption (1.2.840.113549.1.1.11)
     // - Signature: OCTET STRING
-    let sid = encode_sequence(&[
-        encode_sequence(&[
-            encode_set(&[encode_sequence(&[
-                encode_oid("2.5.4.3")?,
-                encode_utf8_string(&digital_id.common_name),
-            ])]),
-        ]),
-        encode_integer_u64(digital_id.serial_number),
-    ]);
+    let issuer_dn_tlv = extract_issuer_dn_tlv_from_cert(&digital_id.certificate_der)?;
+    let sid = encode_sequence(&[issuer_dn_tlv, encode_integer_u64(digital_id.serial_number)]);
 
-    let sig_alg = encode_sequence(&[
-        encode_oid("1.2.840.113549.1.1.11")?,
-        encode_null(),
-    ]);
+    let sig_alg = encode_sequence(&[encode_oid("1.2.840.113549.1.1.11")?, encode_null()]);
 
     let signed_attrs_tagged = {
         let (_, val, _) = parse_tlv(&signed_attrs_set)?;
@@ -166,12 +149,27 @@ pub fn verify_cms_signed_data(
     let _ = ver_val; // CMS version
 
     let (_, _, rem_sd2) = parse_tlv(rem_sd1)?; // digest algorithms
-    let (_, _, rem_sd3) = parse_tlv(rem_sd2)?; // encapContentInfo
-    let (_, certs_val, rem_sd4) = parse_tlv(rem_sd3)?; // certificates
-    let (_, signer_infos_val, _) = parse_tlv(rem_sd4)?; // signerInfos
+    let (_, _, mut rem_sd3) = parse_tlv(rem_sd2)?; // encapContentInfo
+
+    // Optional certificates [0] IMPLICIT
+    let mut certs_val: &[u8] = &[];
+    if let Ok((tag_opt, opt_val, rem_opt)) = parse_tlv(rem_sd3) {
+        if tag_opt == 0xA0 {
+            certs_val = opt_val;
+            rem_sd3 = rem_opt;
+        }
+    }
+    // Optional crls [1] IMPLICIT
+    if let Ok((tag_opt, _, rem_opt)) = parse_tlv(rem_sd3) {
+        if tag_opt == 0xA1 {
+            rem_sd3 = rem_opt;
+        }
+    }
+    let (_, signer_infos_val, _) = parse_tlv(rem_sd3)?; // signerInfos
 
     // Extract certificate signer CN
-    let signer_name = extract_name_from_cert_set(certs_val).unwrap_or_else(|| "Digital Signer".into());
+    let signer_name =
+        extract_name_from_cert_set(certs_val).unwrap_or_else(|| "Digital Signer".into());
 
     // Inspect SignerInfo for SignedAttributes and MessageDigest
     let mut message_digest_found = None;
@@ -181,7 +179,9 @@ pub fn verify_cms_signed_data(
     let si_seq = if let Ok((TAG_SEQUENCE, si_val, _)) = parse_tlv(signer_infos_val) {
         Some(si_val)
     } else if let Ok((TAG_SET, si_set_val, _)) = parse_tlv(signer_infos_val) {
-        parse_tlv(si_set_val).ok().and_then(|(tag, v, _)| if tag == TAG_SEQUENCE { Some(v) } else { None })
+        parse_tlv(si_set_val)
+            .ok()
+            .and_then(|(tag, v, _)| if tag == TAG_SEQUENCE { Some(v) } else { None })
     } else {
         None
     };
@@ -200,6 +200,11 @@ pub fn verify_cms_signed_data(
                         if let Ok((TAG_OID, attr_oid, rem_oid)) = parse_tlv(attr_val) {
                             // 1.2.840.113549.1.9.4 (messageDigest)
                             if attr_oid == [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x04] {
+                                if message_digest_found.is_some() {
+                                    return Err(anyhow!(
+                                        "Duplicate MessageDigest attribute in CMS SignedAttributes"
+                                    ));
+                                }
                                 if let Ok((TAG_SET, md_set, _)) = parse_tlv(rem_oid) {
                                     if let Ok((TAG_OCTET_STRING, md_bytes, _)) = parse_tlv(md_set) {
                                         if md_bytes.len() == 32 {
@@ -213,8 +218,12 @@ pub fn verify_cms_signed_data(
                             // 1.2.840.113549.1.9.5 (signingTime)
                             if attr_oid == [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x05] {
                                 if let Ok((TAG_SET, st_set, _)) = parse_tlv(rem_oid) {
-                                    if let Ok((TAG_UTC_TIME, time_bytes, _)) = parse_tlv(st_set) {
-                                        signing_time_found = Some(String::from_utf8_lossy(time_bytes).into_owned());
+                                    if let Ok((t_tag, time_bytes, _)) = parse_tlv(st_set) {
+                                        if t_tag == TAG_UTC_TIME || t_tag == TAG_GENERALIZED_TIME {
+                                            signing_time_found = Some(
+                                                String::from_utf8_lossy(time_bytes).into_owned(),
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -246,20 +255,7 @@ pub fn verify_cms_signed_data(
 
     match message_digest_found {
         Some(digest) => {
-            if &digest == computed_doc_sha256 {
-                let sig_desc = if rsa_sig_verified {
-                    "2048-bit RSA PKCS#1 v1.5 with SHA-256 (NIST FIPS 186-4)"
-                } else {
-                    "SHA-256 (NIST FIPS 180-4)"
-                };
-                Ok(CmsVerificationResult {
-                    is_valid: true,
-                    signer_name,
-                    signing_time: signing_time_found,
-                    digest_algorithm: sig_desc.into(),
-                    message: "Digital signature and document integrity verified. No post-signing modifications detected.".into(),
-                })
-            } else {
+            if &digest != computed_doc_sha256 {
                 Ok(CmsVerificationResult {
                     is_valid: false,
                     signer_name,
@@ -267,9 +263,27 @@ pub fn verify_cms_signed_data(
                     digest_algorithm: "SHA-256".into(),
                     message: "Document hash mismatch. Document has been modified after signature was applied (FR-13.5).".into(),
                 })
+            } else if !rsa_sig_verified {
+                Ok(CmsVerificationResult {
+                    is_valid: false,
+                    signer_name,
+                    signing_time: signing_time_found,
+                    digest_algorithm: "SHA-256 (RSA verification failed)".into(),
+                    message: "Cryptographic RSA signature verification failed over SignedAttributes (FR-13.4).".into(),
+                })
+            } else {
+                Ok(CmsVerificationResult {
+                    is_valid: true,
+                    signer_name,
+                    signing_time: signing_time_found,
+                    digest_algorithm: "2048-bit RSA PKCS#1 v1.5 with SHA-256 (NIST FIPS 186-4)".into(),
+                    message: "Digital signature and document integrity verified. No post-signing modifications detected.".into(),
+                })
             }
         }
-        None => Err(anyhow!("CMS structure does not contain required MessageDigest attribute")),
+        None => Err(anyhow!(
+            "CMS structure does not contain required MessageDigest attribute"
+        )),
     }
 }
 
@@ -312,13 +326,8 @@ mod tests {
 
     #[test]
     fn test_cms_signed_data_roundtrip() {
-        let did = DigitalId::generate(
-            "Bob Jones",
-            "Certify Global",
-            "bob@certify.org",
-            365,
-        )
-        .expect("create did");
+        let did = DigitalId::generate("Bob Jones", "Certify Global", "bob@certify.org", 365)
+            .expect("create did");
 
         let doc_sha = [0x42u8; 32];
         let cms_der = build_cms_signed_data(&doc_sha, &did, None).expect("build cms");
@@ -332,5 +341,15 @@ mod tests {
         let altered_sha = [0x99u8; 32];
         let tampered_res = verify_cms_signed_data(&cms_der, &altered_sha).expect("verify tampered");
         assert!(!tampered_res.is_valid);
+
+        // Forged RSA signature test (messageDigest matches, RSA signature corrupted)
+        let mut forged = cms_der.clone();
+        let last = forged.len() - 1;
+        forged[last] ^= 0xFF;
+        let forged_res = verify_cms_signed_data(&forged, &doc_sha).expect("verify forged");
+        assert!(
+            !forged_res.is_valid,
+            "forged RSA signature must fail verification"
+        );
     }
 }

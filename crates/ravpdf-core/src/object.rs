@@ -252,7 +252,9 @@ impl PdfStream {
                 for (i, item) in arr.iter().enumerate() {
                     if let Some(name) = item.as_name() {
                         let dict_parm = match parms_obj {
-                            Some(Object::Array(parms_arr)) => parms_arr.get(i).and_then(Object::as_dict),
+                            Some(Object::Array(parms_arr)) => {
+                                parms_arr.get(i).and_then(Object::as_dict)
+                            }
                             Some(Object::Dictionary(d)) => Some(d),
                             _ => None,
                         };

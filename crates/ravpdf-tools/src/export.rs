@@ -1,8 +1,8 @@
 //! Format Conversion and Document Export Engine conforming to ISO 32000-1 Clause 7.7.
 //!
 //! Traceability:
-//! - FR-03.2.4 (Export PDFs to image formats: PNG, JPEG with configurable DPI)
-//! - FR-03.2.5 (Export PDFs to plain text with configurable page range)
+//! - FR-03.2.4 (Export PDFs to image formats: PNG, JPEG, TIFF, BMP, WebP with configurable DPI)
+//! - FR-03.2.5 (Export PDFs to plain text with configurable page range and encoding)
 //! - FR-03.2.6 (Export PDFs to HTML format preserving structure, links, and styling)
 //! - FR-03.2.9 (Export selected pages or page ranges)
 
@@ -21,31 +21,40 @@ use std::io::Cursor;
 pub enum ExportImageFormat {
     Png,
     Jpeg,
+    Tiff,
+    Bmp,
+    Webp,
+}
+
+/// Supported plain-text export encodings (FR-03.2.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ExportTextEncoding {
+    /// UTF-8 without byte-order mark.
+    #[default]
+    Utf8,
+    /// UTF-16 little-endian with BOM (`FF FE`).
+    Utf16Le,
+    /// ISO-8859-1 / Latin-1 (non-representable code points replaced with `?`).
+    Latin1,
 }
 
 /// Exports a PDF document to Microsoft Word (.docx) OpenXML binary format (FR-03.2.1).
 pub fn export_to_docx(doc: &PdfDocument) -> Result<Vec<u8>> {
-    crate::office::export_pdf_to_docx(doc)
-        .map_err(|e| PdfError::InvalidStructure(e.to_string()))
+    crate::office::export_pdf_to_docx(doc).map_err(|e| PdfError::InvalidStructure(e.to_string()))
 }
 
 /// Exports a PDF document to Microsoft Excel (.xlsx) OpenXML binary format (FR-03.2.2).
 pub fn export_to_xlsx(doc: &PdfDocument) -> Result<Vec<u8>> {
-    crate::office::export_pdf_to_xlsx(doc)
-        .map_err(|e| PdfError::InvalidStructure(e.to_string()))
+    crate::office::export_pdf_to_xlsx(doc).map_err(|e| PdfError::InvalidStructure(e.to_string()))
 }
 
 /// Exports a PDF document to Microsoft PowerPoint (.pptx) OpenXML binary format (FR-03.2.3).
 pub fn export_to_pptx(doc: &PdfDocument) -> Result<Vec<u8>> {
-    crate::office::export_pdf_to_pptx(doc)
-        .map_err(|e| PdfError::InvalidStructure(e.to_string()))
+    crate::office::export_pdf_to_pptx(doc).map_err(|e| PdfError::InvalidStructure(e.to_string()))
 }
 
 /// Exports specified pages (or all pages if None) to formatted plain text (FR-03.2.5, FR-03.2.9).
-pub fn export_to_plain_text(
-    doc: &PdfDocument,
-    page_indices: Option<&[usize]>,
-) -> Result<String> {
+pub fn export_to_plain_text(doc: &PdfDocument, page_indices: Option<&[usize]>) -> Result<String> {
     let total_pages = doc.page_count();
     let indices: Vec<usize> = match page_indices {
         Some(list) => list
@@ -65,7 +74,11 @@ pub fn export_to_plain_text(
         if seq > 0 {
             output.push_str("\n\n");
         }
-        output.push_str(&format!("--- Page {} of {} ---\n\n", page_idx + 1, total_pages));
+        output.push_str(&format!(
+            "--- Page {} of {} ---\n\n",
+            page_idx + 1,
+            total_pages
+        ));
         let page_text = extract_page_text(doc, page_idx).unwrap_or_default();
         output.push_str(page_text.trim());
     }
@@ -73,11 +86,40 @@ pub fn export_to_plain_text(
     Ok(output)
 }
 
-/// Exports specified pages (or all pages if None) to structured HTML5 with embedded CSS (FR-03.2.6, FR-03.2.9).
-pub fn export_to_html(
+/// Exports specified pages (or all pages if None) to plain text encoded as UTF-8, UTF-16LE, or Latin-1 (FR-03.2.5, FR-03.2.9).
+pub fn export_to_plain_text_encoded(
     doc: &PdfDocument,
     page_indices: Option<&[usize]>,
-) -> Result<String> {
+    encoding: ExportTextEncoding,
+) -> Result<Vec<u8>> {
+    let text = export_to_plain_text(doc, page_indices)?;
+    match encoding {
+        ExportTextEncoding::Utf8 => Ok(text.into_bytes()),
+        ExportTextEncoding::Utf16Le => {
+            let mut bytes = Vec::with_capacity(2 + text.len() * 2);
+            bytes.extend_from_slice(&[0xFF, 0xFE]);
+            for unit in text.encode_utf16() {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            Ok(bytes)
+        }
+        ExportTextEncoding::Latin1 => {
+            let mut bytes = Vec::with_capacity(text.len());
+            for ch in text.chars() {
+                let code = ch as u32;
+                if code <= 0xFF {
+                    bytes.push(code as u8);
+                } else {
+                    bytes.push(b'?');
+                }
+            }
+            Ok(bytes)
+        }
+    }
+}
+
+/// Exports specified pages (or all pages if None) to structured HTML5 with embedded CSS (FR-03.2.6, FR-03.2.9).
+pub fn export_to_html(doc: &PdfDocument, page_indices: Option<&[usize]>) -> Result<String> {
     let total_pages = doc.page_count();
     let indices: Vec<usize> = match page_indices {
         Some(list) => list
@@ -104,7 +146,10 @@ pub fn export_to_html(
 
     let mut html = String::new();
     html.push_str("<!DOCTYPE html>\n");
-    html.push_str(&format!("<html lang=\"{}\">\n<head>\n", escape_html(&doc_lang)));
+    html.push_str(&format!(
+        "<html lang=\"{}\">\n<head>\n",
+        escape_html(&doc_lang)
+    ));
     html.push_str("  <meta charset=\"utf-8\">\n");
     html.push_str("  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n");
     html.push_str(&format!("  <title>{}</title>\n", escape_html(&doc_title)));
@@ -250,10 +295,7 @@ pub fn export_to_html(
     html.push_str("  </style>\n</head>\n<body>\n");
     html.push_str("  <div class=\"pdf-container\">\n");
     html.push_str("    <header class=\"doc-header\">\n");
-    html.push_str(&format!(
-        "      <h1>{}</h1>\n",
-        escape_html(&doc_title)
-    ));
+    html.push_str(&format!("      <h1>{}</h1>\n", escape_html(&doc_title)));
     html.push_str(&format!(
         "      <div class=\"doc-meta\">Total Pages: {} | Exported with RavPDF</div>\n",
         indices.len()
@@ -261,7 +303,10 @@ pub fn export_to_html(
     html.push_str("    </header>\n\n");
 
     for &page_idx in &indices {
-        html.push_str(&format!("    <article class=\"pdf-page-card\" id=\"page-{}\">\n", page_idx + 1));
+        html.push_str(&format!(
+            "    <article class=\"pdf-page-card\" id=\"page-{}\">\n",
+            page_idx + 1
+        ));
         html.push_str(&format!(
             "      <span class=\"page-indicator\">Page {} of {}</span>\n",
             page_idx + 1,
@@ -294,7 +339,11 @@ pub fn export_to_html(
         if let Ok(annots) = get_page_annotations(doc, page_idx) {
             let mut web_links = Vec::new();
             for annot in annots {
-                if let AnnotationType::Link { action: LinkAction::Uri(uri), .. } = annot.annot_type {
+                if let AnnotationType::Link {
+                    action: LinkAction::Uri(uri),
+                    ..
+                } = annot.annot_type
+                {
                     web_links.push(uri);
                 }
             }
@@ -326,7 +375,7 @@ pub fn export_to_html(
     Ok(html)
 }
 
-/// Exports a single PDF page to raster image bytes (PNG or JPEG) at configurable DPI (FR-03.2.4).
+/// Exports a single PDF page to raster image bytes (PNG, JPEG, TIFF, BMP, or WebP) at configurable DPI (FR-03.2.4).
 pub fn export_page_to_image(
     doc: &PdfDocument,
     page_index: usize,
@@ -354,8 +403,10 @@ pub fn export_page_to_image(
         raw_rgba.push(pixel.alpha());
     }
 
-    let rgba_img = RgbaImage::from_raw(pixmap.width(), pixmap.height(), raw_rgba)
-        .ok_or_else(|| PdfError::ParseError("Failed to construct image buffer from rendered pixmap".into()))?;
+    let rgba_img =
+        RgbaImage::from_raw(pixmap.width(), pixmap.height(), raw_rgba).ok_or_else(|| {
+            PdfError::ParseError("Failed to construct image buffer from rendered pixmap".into())
+        })?;
 
     let dynamic_img = DynamicImage::ImageRgba8(rgba_img);
     let mut encoded_bytes = Vec::new();
@@ -371,6 +422,22 @@ pub fn export_page_to_image(
             DynamicImage::ImageRgb8(rgb_img)
                 .write_to(&mut Cursor::new(&mut encoded_bytes), ImageFormat::Jpeg)
                 .map_err(|e| PdfError::ParseError(format!("JPEG encoding error: {}", e)))?;
+        }
+        ExportImageFormat::Tiff => {
+            dynamic_img
+                .write_to(&mut Cursor::new(&mut encoded_bytes), ImageFormat::Tiff)
+                .map_err(|e| PdfError::ParseError(format!("TIFF encoding error: {}", e)))?;
+        }
+        ExportImageFormat::Bmp => {
+            let rgb_img = dynamic_img.to_rgb8();
+            DynamicImage::ImageRgb8(rgb_img)
+                .write_to(&mut Cursor::new(&mut encoded_bytes), ImageFormat::Bmp)
+                .map_err(|e| PdfError::ParseError(format!("BMP encoding error: {}", e)))?;
+        }
+        ExportImageFormat::Webp => {
+            dynamic_img
+                .write_to(&mut Cursor::new(&mut encoded_bytes), ImageFormat::WebP)
+                .map_err(|e| PdfError::ParseError(format!("WebP encoding error: {}", e)))?;
         }
     }
 
@@ -394,10 +461,7 @@ fn escape_html(input: &str) -> String {
 }
 
 /// Exports specified pages (or all pages if None) to Rich Text Format (RTF 1.5) preserving text formatting (FR-03.2.7, FR-03.2.9).
-pub fn export_to_rtf(
-    doc: &PdfDocument,
-    page_indices: Option<&[usize]>,
-) -> Result<String> {
+pub fn export_to_rtf(doc: &PdfDocument, page_indices: Option<&[usize]>) -> Result<String> {
     let total_pages = doc.page_count();
     let indices: Vec<usize> = match page_indices {
         Some(list) => list.iter().copied().filter(|&i| i < total_pages).collect(),
@@ -406,7 +470,9 @@ pub fn export_to_rtf(
 
     let mut rtf = String::new();
     rtf.push_str("{\\rtf1\\ansi\\ansicpg1252\\deff0\\deflang1033\n");
-    rtf.push_str("{\\fonttbl{\\f0\\fswiss\\fcharset0 Arial;}{\\f1\\fmodern\\fcharset0 Courier New;}}\n");
+    rtf.push_str(
+        "{\\fonttbl{\\f0\\fswiss\\fcharset0 Arial;}{\\f1\\fmodern\\fcharset0 Courier New;}}\n",
+    );
     rtf.push_str("{\\colortbl ;\\red0\\green0\\blue0;\\red0\\green102\\blue204;}\n");
     rtf.push_str("\\viewkind4\\uc1\\pard\\f0\\fs22\n");
 
@@ -429,7 +495,8 @@ pub fn export_to_rtf(
                 last_y = Some(span.y);
 
                 let is_bold = span.font_name.to_lowercase().contains("bold");
-                let is_italic = span.font_name.to_lowercase().contains("italic") || span.font_name.to_lowercase().contains("oblique");
+                let is_italic = span.font_name.to_lowercase().contains("italic")
+                    || span.font_name.to_lowercase().contains("oblique");
                 let fs_half_points = ((span.font_size * 2.0).round() as i64).clamp(8, 144);
 
                 rtf.push_str(&format!("\\fs{} ", fs_half_points));
@@ -561,10 +628,7 @@ fn strip_rtf_to_plain_text(rtf: &str) -> String {
 }
 
 /// Exports tabular text structure from PDF pages as RFC 4180 CSV spreadsheet format (FR-03.2.2, FR-11.3.2).
-pub fn export_to_csv_table(
-    doc: &PdfDocument,
-    page_indices: Option<&[usize]>,
-) -> Result<String> {
+pub fn export_to_csv_table(doc: &PdfDocument, page_indices: Option<&[usize]>) -> Result<String> {
     let total_pages = doc.page_count();
     let indices: Vec<usize> = match page_indices {
         Some(list) => list.iter().copied().filter(|&i| i < total_pages).collect(),
@@ -589,7 +653,11 @@ pub fn export_to_csv_table(
             }
         }
 
-        rows.sort_by(|a, b| b[0].y.partial_cmp(&a[0].y).unwrap_or(std::cmp::Ordering::Equal));
+        rows.sort_by(|a, b| {
+            b[0].y
+                .partial_cmp(&a[0].y)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
 
         for (row_idx, mut row) in rows.into_iter().enumerate() {
             row.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
@@ -635,8 +703,16 @@ mod tests {
     fn test_export_to_plain_text_and_html() {
         let mut doc = PdfDocument::new();
         doc.add_blank_page(612.0, 792.0);
-        append_text_block(&mut doc, 0, "Hello World from RavPDF Export", 50.0, 700.0, 16.0, (0.0, 0.0, 0.0))
-            .expect("append text");
+        append_text_block(
+            &mut doc,
+            0,
+            "Hello World from RavPDF Export",
+            50.0,
+            700.0,
+            16.0,
+            (0.0, 0.0, 0.0),
+        )
+        .expect("append text");
 
         // Plain text export
         let text = export_to_plain_text(&doc, None).expect("export text");
@@ -655,7 +731,8 @@ mod tests {
         assert!(rtf.contains("Hello World from RavPDF Export"));
 
         // RTF import / create PDF (FR-03.1.6)
-        let rtf_doc = create_pdf_from_rtf(&rtf, &ravpdf_edit::TextPdfOptions::default()).expect("create from rtf");
+        let rtf_doc = create_pdf_from_rtf(&rtf, &ravpdf_edit::TextPdfOptions::default())
+            .expect("create from rtf");
         assert!(rtf_doc.page_count() >= 1);
 
         // CSV table export (FR-03.2.2)
@@ -679,5 +756,28 @@ mod tests {
             export_page_to_image(&doc, 0, 72.0, ExportImageFormat::Jpeg).expect("export jpeg");
         assert!(!jpeg_bytes.is_empty());
         assert_eq!(&jpeg_bytes[0..2], b"\xFF\xD8"); // JPEG magic bytes
+
+        let tiff_bytes =
+            export_page_to_image(&doc, 0, 72.0, ExportImageFormat::Tiff).expect("export tiff");
+        assert!(tiff_bytes.starts_with(b"II*\0") || tiff_bytes.starts_with(b"MM\0*"));
+
+        let bmp_bytes =
+            export_page_to_image(&doc, 0, 72.0, ExportImageFormat::Bmp).expect("export bmp");
+        assert!(bmp_bytes.starts_with(b"BM"));
+
+        let webp_bytes =
+            export_page_to_image(&doc, 0, 72.0, ExportImageFormat::Webp).expect("export webp");
+        assert!(webp_bytes.starts_with(b"RIFF") && &webp_bytes[8..12] == b"WEBP");
+
+        // Plain-text encoding options (FR-03.2.5)
+        let u16_bytes = export_to_plain_text_encoded(&doc, None, ExportTextEncoding::Utf16Le)
+            .expect("export utf16le");
+        assert!(u16_bytes.starts_with(&[0xFF, 0xFE]));
+        let latin1_bytes = export_to_plain_text_encoded(&doc, None, ExportTextEncoding::Latin1)
+            .expect("export latin1");
+        assert_eq!(
+            latin1_bytes,
+            export_to_plain_text(&doc, None).unwrap().as_bytes()
+        );
     }
 }

@@ -277,7 +277,8 @@ pub fn detect_skew_angle(img: &RgbaImage, max_angle_deg: f64, step_deg: f64) -> 
             for x in (0..width).step_by(sample_step as usize) {
                 let p = img.get_pixel(x, y);
                 // Inverse luminance (dark ink = higher energy)
-                let lum = 255 - ((p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000);
+                let lum =
+                    255 - ((p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000);
                 if lum > 40 {
                     let dx = x as f64 - center_x;
                     let dy = y as f64 - center_y;
@@ -339,7 +340,11 @@ pub fn rotate_image_bilinear(img: &RgbaImage, angle_deg: f64) -> RgbaImage {
             let src_x = cx + dx * cos_a + dy * sin_a;
             let src_y = cy - dx * sin_a + dy * cos_a;
 
-            if src_x >= 0.0 && src_x < (width - 1) as f64 && src_y >= 0.0 && src_y < (height - 1) as f64 {
+            if src_x >= 0.0
+                && src_x < (width - 1) as f64
+                && src_y >= 0.0
+                && src_y < (height - 1) as f64
+            {
                 let x0 = src_x.floor() as u32;
                 let y0 = src_y.floor() as u32;
                 let x1 = (x0 + 1).min(width - 1);
@@ -399,7 +404,8 @@ pub fn despeckle(img: &RgbaImage) -> (RgbaImage, usize) {
                         let nx = (x as i32 + dx) as u32;
                         let ny = (y as i32 + dy) as u32;
                         let np = img.get_pixel(nx, ny);
-                        let nlum = (np[0] as u32 * 299 + np[1] as u32 * 587 + np[2] as u32 * 114) / 1000;
+                        let nlum =
+                            (np[0] as u32 * 299 + np[1] as u32 * 587 + np[2] as u32 * 114) / 1000;
                         if nlum > 180 {
                             light_neighbors += 1;
                         }
@@ -688,15 +694,7 @@ pub fn batch_scan_to_pdf(
         let pos_y = (target_h - draw_h) / 2.0;
 
         insert_raw_image(
-            &mut doc,
-            page_idx,
-            rgb_bytes,
-            img_w,
-            img_h,
-            pos_x,
-            pos_y,
-            draw_w,
-            draw_h,
+            &mut doc, page_idx, rgb_bytes, img_w, img_h, pos_x, pos_y, draw_w, draw_h,
         )?;
     }
 

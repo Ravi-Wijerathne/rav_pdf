@@ -7,12 +7,12 @@
 //! - FR-02.5 (Create PDFs from plain text files with configurable font, size, margins, line spacing)
 //! - DR-01, DR-02
 
-use std::path::Path;
-use ravpdf_core::document::{paper_sizes, PdfDocument};
-use ravpdf_core::error::{PdfError, Result};
-use ravpdf_core::object::{ObjectId, Object, PdfDictionary, PdfName, PdfStream};
 use crate::content::insert_raw_image;
 use crate::pages::insert_blank_page;
+use ravpdf_core::document::{paper_sizes, PdfDocument};
+use ravpdf_core::error::{PdfError, Result};
+use ravpdf_core::object::{Object, ObjectId, PdfDictionary, PdfName, PdfStream};
+use std::path::Path;
 
 /// Options for generating a PDF from one or more images (FR-02.4).
 #[derive(Debug, Clone)]
@@ -106,15 +106,7 @@ pub fn create_pdf_from_images<P: AsRef<Path>>(
 
         insert_blank_page(&mut doc, page_idx, page_w, page_h)?;
         insert_raw_image(
-            &mut doc,
-            page_idx,
-            raw_bytes,
-            orig_w,
-            orig_h,
-            draw_x,
-            draw_y,
-            draw_w,
-            draw_h,
+            &mut doc, page_idx, raw_bytes, orig_w, orig_h, draw_x, draw_y, draw_w, draw_h,
         )?;
     }
 
@@ -158,15 +150,7 @@ pub fn create_pdf_from_raw_images(
 
         insert_blank_page(&mut doc, page_idx, page_w, page_h)?;
         insert_raw_image(
-            &mut doc,
-            page_idx,
-            raw_bytes,
-            orig_w,
-            orig_h,
-            draw_x,
-            draw_y,
-            draw_w,
-            draw_h,
+            &mut doc, page_idx, raw_bytes, orig_w, orig_h, draw_x, draw_y, draw_w, draw_h,
         )?;
     }
 
@@ -219,7 +203,8 @@ pub fn create_pdf_from_text(text: &str, options: &TextPdfOptions) -> Result<PdfD
     let page_chunks: Vec<&[String]> = wrapped_lines.chunks(max_lines_per_page).collect();
 
     for (page_idx, lines) in page_chunks.iter().enumerate() {
-        let page_id = insert_blank_page(&mut doc, page_idx, options.page_size.0, options.page_size.1)?;
+        let page_id =
+            insert_blank_page(&mut doc, page_idx, options.page_size.0, options.page_size.1)?;
 
         let mut content = String::from("q\nBT\n/F1 ");
         content.push_str(&format!("{:.2} Tf\n0.0 0.0 0.0 rg\n", options.font_size));
@@ -228,7 +213,8 @@ pub fn create_pdf_from_text(text: &str, options: &TextPdfOptions) -> Result<PdfD
             if line.is_empty() {
                 continue;
             }
-            let y = options.page_size.1 - options.margin - (line_idx + 1) as f64 * options.line_spacing;
+            let y =
+                options.page_size.1 - options.margin - (line_idx + 1) as f64 * options.line_spacing;
             let x = options.margin;
 
             let mut escaped = String::with_capacity(line.len() + 8);
@@ -280,7 +266,10 @@ fn attach_stream_and_font_to_page(
         }
         Some(Object::Reference(orig_id)) => {
             let orig = *orig_id;
-            page_dict.insert("Contents", vec![Object::Reference(orig), Object::Reference(stream_id)]);
+            page_dict.insert(
+                "Contents",
+                vec![Object::Reference(orig), Object::Reference(stream_id)],
+            );
         }
         _ => {
             page_dict.insert("Contents", stream_id);
@@ -349,7 +338,10 @@ impl Default for MarkdownPdfOptions {
 /// code blocks (```), horizontal rules (---), and multi-page pagination with headers and footers.
 ///
 /// Conforms to ISO 32000-1 Clause 9 (Text). Traceability: FR-02.5, FR-02.6, FR-03.1.6.
-pub fn create_pdf_from_markdown(markdown: &str, options: &MarkdownPdfOptions) -> Result<PdfDocument> {
+pub fn create_pdf_from_markdown(
+    markdown: &str,
+    options: &MarkdownPdfOptions,
+) -> Result<PdfDocument> {
     let mut doc = PdfDocument::new();
 
     let page_w = options.page_size.0;
@@ -357,8 +349,16 @@ pub fn create_pdf_from_markdown(markdown: &str, options: &MarkdownPdfOptions) ->
     let margin = options.margin;
     let usable_w = (page_w - 2.0 * margin).max(40.0);
 
-    let top_margin = if options.title.is_some() { margin + 28.0 } else { margin };
-    let bottom_margin = if options.include_page_numbers { margin + 24.0 } else { margin };
+    let top_margin = if options.title.is_some() {
+        margin + 28.0
+    } else {
+        margin
+    };
+    let bottom_margin = if options.include_page_numbers {
+        margin + 24.0
+    } else {
+        margin
+    };
 
     let mut pages_instructions: Vec<String> = Vec::new();
     let mut current_page_cmds = String::from("q\n");
@@ -374,11 +374,12 @@ pub fn create_pdf_from_markdown(markdown: &str, options: &MarkdownPdfOptions) ->
         *cur_y = page_h - top_margin;
     };
 
-    let check_page_space = |pages: &mut Vec<String>, cmds: &mut String, cur_y: &mut f64, needed_space: f64| {
-        if *cur_y - needed_space < bottom_margin {
-            flush_page(pages, cmds, cur_y);
-        }
-    };
+    let check_page_space =
+        |pages: &mut Vec<String>, cmds: &mut String, cur_y: &mut f64, needed_space: f64| {
+            if *cur_y - needed_space < bottom_margin {
+                flush_page(pages, cmds, cur_y);
+            }
+        };
 
     for raw_line in markdown.lines() {
         let trimmed = raw_line.trim();
@@ -389,7 +390,12 @@ pub fn create_pdf_from_markdown(markdown: &str, options: &MarkdownPdfOptions) ->
                 let line_h = options.base_font_size * 1.25;
                 let total_h = code_lines.len() as f64 * line_h + 12.0;
 
-                check_page_space(&mut pages_instructions, &mut current_page_cmds, &mut cur_y, total_h);
+                check_page_space(
+                    &mut pages_instructions,
+                    &mut current_page_cmds,
+                    &mut cur_y,
+                    total_h,
+                );
 
                 let box_y = cur_y - total_h;
                 current_page_cmds.push_str(&format!(
@@ -407,7 +413,9 @@ pub fn create_pdf_from_markdown(markdown: &str, options: &MarkdownPdfOptions) ->
                     let esc = crate::content::escape_pdf_string(cl);
                     current_page_cmds.push_str(&format!(
                         "1 0 0 1 {:.2} {:.2} Tm\n({}) Tj\n",
-                        margin + 10.0, code_y, esc
+                        margin + 10.0,
+                        code_y,
+                        esc
                     ));
                     code_y -= line_h;
                 }
@@ -435,11 +443,19 @@ pub fn create_pdf_from_markdown(markdown: &str, options: &MarkdownPdfOptions) ->
 
         // Horizontal rule
         if trimmed == "---" || trimmed == "***" || trimmed == "___" {
-            check_page_space(&mut pages_instructions, &mut current_page_cmds, &mut cur_y, 20.0);
+            check_page_space(
+                &mut pages_instructions,
+                &mut current_page_cmds,
+                &mut cur_y,
+                20.0,
+            );
             cur_y -= 8.0;
             current_page_cmds.push_str(&format!(
                 "q\n0.75 w\n0.80 0.80 0.85 RG\n{:.2} {:.2} m {:.2} {:.2} l S\nQ\n",
-                margin, cur_y, margin + usable_w, cur_y
+                margin,
+                cur_y,
+                margin + usable_w,
+                cur_y
             ));
             cur_y -= 12.0;
             continue;
@@ -449,12 +465,20 @@ pub fn create_pdf_from_markdown(markdown: &str, options: &MarkdownPdfOptions) ->
         if let Some(h1_text) = trimmed.strip_prefix("# ") {
             let font_sz = options.base_font_size * 1.8;
             let spacing = font_sz * 1.35;
-            check_page_space(&mut pages_instructions, &mut current_page_cmds, &mut cur_y, spacing + 14.0);
+            check_page_space(
+                &mut pages_instructions,
+                &mut current_page_cmds,
+                &mut cur_y,
+                spacing + 14.0,
+            );
             cur_y -= 10.0;
             let esc = crate::content::escape_pdf_string(h1_text.trim());
             current_page_cmds.push_str(&format!(
                 "BT\n/F_HB {:.2} Tf\n0.10 0.15 0.30 rg\n1 0 0 1 {:.2} {:.2} Tm\n({}) Tj\nET\n",
-                font_sz, margin, cur_y - font_sz, esc
+                font_sz,
+                margin,
+                cur_y - font_sz,
+                esc
             ));
             cur_y -= spacing + 4.0;
             continue;
@@ -463,12 +487,20 @@ pub fn create_pdf_from_markdown(markdown: &str, options: &MarkdownPdfOptions) ->
         if let Some(h2_text) = trimmed.strip_prefix("## ") {
             let font_sz = options.base_font_size * 1.4;
             let spacing = font_sz * 1.3;
-            check_page_space(&mut pages_instructions, &mut current_page_cmds, &mut cur_y, spacing + 10.0);
+            check_page_space(
+                &mut pages_instructions,
+                &mut current_page_cmds,
+                &mut cur_y,
+                spacing + 10.0,
+            );
             cur_y -= 8.0;
             let esc = crate::content::escape_pdf_string(h2_text.trim());
             current_page_cmds.push_str(&format!(
                 "BT\n/F_HB {:.2} Tf\n0.15 0.20 0.35 rg\n1 0 0 1 {:.2} {:.2} Tm\n({}) Tj\nET\n",
-                font_sz, margin, cur_y - font_sz, esc
+                font_sz,
+                margin,
+                cur_y - font_sz,
+                esc
             ));
             cur_y -= spacing + 2.0;
             continue;
@@ -477,12 +509,20 @@ pub fn create_pdf_from_markdown(markdown: &str, options: &MarkdownPdfOptions) ->
         if let Some(h3_text) = trimmed.strip_prefix("### ") {
             let font_sz = options.base_font_size * 1.15;
             let spacing = font_sz * 1.25;
-            check_page_space(&mut pages_instructions, &mut current_page_cmds, &mut cur_y, spacing + 6.0);
+            check_page_space(
+                &mut pages_instructions,
+                &mut current_page_cmds,
+                &mut cur_y,
+                spacing + 6.0,
+            );
             cur_y -= 6.0;
             let esc = crate::content::escape_pdf_string(h3_text.trim());
             current_page_cmds.push_str(&format!(
                 "BT\n/F_HB {:.2} Tf\n0.20 0.22 0.30 rg\n1 0 0 1 {:.2} {:.2} Tm\n({}) Tj\nET\n",
-                font_sz, margin, cur_y - font_sz, esc
+                font_sz,
+                margin,
+                cur_y - font_sz,
+                esc
             ));
             cur_y -= spacing;
             continue;
@@ -491,10 +531,16 @@ pub fn create_pdf_from_markdown(markdown: &str, options: &MarkdownPdfOptions) ->
         // Blockquote
         if let Some(quote_text) = trimmed.strip_prefix("> ") {
             let quote_w = usable_w - 24.0;
-            let wrapped = wrap_text_to_width(quote_text.trim(), quote_w, options.base_font_size * 0.52);
+            let wrapped =
+                wrap_text_to_width(quote_text.trim(), quote_w, options.base_font_size * 0.52);
             let needed_h = wrapped.len() as f64 * options.line_spacing + 8.0;
 
-            check_page_space(&mut pages_instructions, &mut current_page_cmds, &mut cur_y, needed_h);
+            check_page_space(
+                &mut pages_instructions,
+                &mut current_page_cmds,
+                &mut cur_y,
+                needed_h,
+            );
 
             let bar_x = margin + 4.0;
             let bar_y_top = cur_y;
@@ -513,7 +559,9 @@ pub fn create_pdf_from_markdown(markdown: &str, options: &MarkdownPdfOptions) ->
                 let esc = crate::content::escape_pdf_string(&line);
                 current_page_cmds.push_str(&format!(
                     "1 0 0 1 {:.2} {:.2} Tm\n({}) Tj\n",
-                    margin + 16.0, line_y, esc
+                    margin + 16.0,
+                    line_y,
+                    esc
                 ));
                 line_y -= options.line_spacing;
             }
@@ -531,7 +579,12 @@ pub fn create_pdf_from_markdown(markdown: &str, options: &MarkdownPdfOptions) ->
             let wrapped = wrap_text_to_width(item_text, text_w, options.base_font_size * 0.52);
             let needed_h = wrapped.len() as f64 * options.line_spacing;
 
-            check_page_space(&mut pages_instructions, &mut current_page_cmds, &mut cur_y, needed_h);
+            check_page_space(
+                &mut pages_instructions,
+                &mut current_page_cmds,
+                &mut cur_y,
+                needed_h,
+            );
 
             let dot_x = margin + 4.0;
             let dot_y = cur_y - options.base_font_size * 0.7;
@@ -549,7 +602,45 @@ pub fn create_pdf_from_markdown(markdown: &str, options: &MarkdownPdfOptions) ->
                 let esc = crate::content::escape_pdf_string(&line);
                 current_page_cmds.push_str(&format!(
                     "1 0 0 1 {:.2} {:.2} Tm\n({}) Tj\n",
-                    margin + 16.0, line_y, esc
+                    margin + 16.0,
+                    line_y,
+                    esc
+                ));
+                line_y -= options.line_spacing;
+            }
+            current_page_cmds.push_str("ET\n");
+
+            cur_y -= needed_h + 2.0;
+            continue;
+        }
+
+        // Ordered / numbered list item (e.g. "1. ", "2. ", "10. ")
+        if let Some((marker, item_text)) = parse_ordered_list_item(trimmed) {
+            let indent = (marker.len() as f64 * options.base_font_size * 0.55 + 8.0).max(20.0);
+            let text_w = (usable_w - indent).max(20.0);
+            let wrapped = wrap_text_to_width(item_text, text_w, options.base_font_size * 0.52);
+            let needed_h = wrapped.len() as f64 * options.line_spacing;
+
+            check_page_space(
+                &mut pages_instructions,
+                &mut current_page_cmds,
+                &mut cur_y,
+                needed_h,
+            );
+
+            let esc_marker = crate::content::escape_pdf_string(marker);
+            let mut line_y = cur_y - options.base_font_size;
+            current_page_cmds.push_str(&format!(
+                "BT\n/F1 {:.2} Tf\n0.10 0.10 0.10 rg\n1 0 0 1 {:.2} {:.2} Tm\n({}) Tj\n",
+                options.base_font_size, margin, line_y, esc_marker
+            ));
+            for line in wrapped {
+                let esc = crate::content::escape_pdf_string(&line);
+                current_page_cmds.push_str(&format!(
+                    "1 0 0 1 {:.2} {:.2} Tm\n({}) Tj\n",
+                    margin + indent,
+                    line_y,
+                    esc
                 ));
                 line_y -= options.line_spacing;
             }
@@ -563,7 +654,12 @@ pub fn create_pdf_from_markdown(markdown: &str, options: &MarkdownPdfOptions) ->
         let wrapped = wrap_text_to_width(trimmed, usable_w, options.base_font_size * 0.52);
         let needed_h = wrapped.len() as f64 * options.line_spacing;
 
-        check_page_space(&mut pages_instructions, &mut current_page_cmds, &mut cur_y, needed_h);
+        check_page_space(
+            &mut pages_instructions,
+            &mut current_page_cmds,
+            &mut cur_y,
+            needed_h,
+        );
 
         current_page_cmds.push_str(&format!(
             "BT\n/F1 {:.2} Tf\n0.08 0.08 0.08 rg\n",
@@ -625,6 +721,17 @@ pub fn create_pdf_from_markdown(markdown: &str, options: &MarkdownPdfOptions) ->
     Ok(doc)
 }
 
+fn parse_ordered_list_item(line: &str) -> Option<(&str, &str)> {
+    let dot_idx = line.find(". ")?;
+    let digits = &line[..dot_idx];
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let marker = &line[..=dot_idx];
+    let item_text = line[dot_idx + 2..].trim();
+    Some((marker, item_text))
+}
+
 fn wrap_text_to_width(text: &str, max_w: f64, avg_char_w: f64) -> Vec<String> {
     let max_chars = ((max_w / avg_char_w).floor() as usize).max(8);
     let words: Vec<&str> = text.split_whitespace().collect();
@@ -671,7 +778,10 @@ fn attach_markdown_fonts_to_page(
         }
         Some(Object::Reference(orig_id)) => {
             let orig = *orig_id;
-            page_dict.insert("Contents", vec![Object::Reference(orig), Object::Reference(stream_id)]);
+            page_dict.insert(
+                "Contents",
+                vec![Object::Reference(orig), Object::Reference(stream_id)],
+            );
         }
         _ => {
             page_dict.insert("Contents", stream_id);
@@ -692,7 +802,8 @@ mod tests {
 
     #[test]
     fn test_create_pdf_from_text_multipage() {
-        let sample_text = "Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6\nLine 7\nLine 8\nLine 9\nLine 10";
+        let sample_text =
+            "Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6\nLine 7\nLine 8\nLine 9\nLine 10";
         let options = TextPdfOptions {
             page_size: (300.0, 100.0), // Tiny page so it spans multiple pages
             margin: 20.0,
@@ -760,5 +871,21 @@ Continued content on the next page with extensive explanations.
         assert!(p0_str.contains("RavPDF Architecture Spec")); // Header title
         assert!(p0_str.contains("Page 1 of")); // Footer page numbers
     }
-}
 
+    #[test]
+    fn test_create_pdf_from_markdown_numbered_lists() {
+        let md = "1. First step\n2. Second step\n10. Tenth step\n3.14 is not a list item\n";
+        let options = MarkdownPdfOptions::default();
+        let doc = create_pdf_from_markdown(md, &options).expect("markdown numbered list");
+        let content =
+            String::from_utf8_lossy(&doc.get_page_content(0).expect("page 0")).into_owned();
+        assert!(content.contains("(1.) Tj"));
+        assert!(content.contains("(First step) Tj"));
+        assert!(content.contains("(2.) Tj"));
+        assert!(content.contains("(Second step) Tj"));
+        assert!(content.contains("(10.) Tj"));
+        assert!(content.contains("(Tenth step) Tj"));
+        assert!(content.contains("(3.14 is not a list item) Tj"));
+        assert!(!content.contains("(3.) Tj"));
+    }
+}

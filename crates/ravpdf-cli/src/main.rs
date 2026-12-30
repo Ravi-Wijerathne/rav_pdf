@@ -15,8 +15,9 @@ use ravpdf_core::destinations::{
 };
 use ravpdf_core::document::PdfDocument;
 use ravpdf_crypto::{
-    decrypt_document, encrypt_document_with_algorithm, sign_pdf_document_advanced, DigitalId,
-    DocMdpPermission, EncryptionAlgorithm, Permissions, SigningOptions,
+    apply_rc4_legacy, decrypt_document, derive_object_key_rc4, encrypt_document_with_algorithm,
+    ltv_client, sign_pdf_document_advanced, DigitalId, DocMdpPermission, EncryptionAlgorithm,
+    Permissions, SigningOptions,
 };
 use ravpdf_edit::{
     create_pdf_from_images, create_pdf_from_markdown, create_pdf_from_text, crop_page_image,
@@ -24,8 +25,8 @@ use ravpdf_edit::{
     get_page_boxes, insert_pages_from_document, merge_documents, reorder_page_image, replace_page,
     replace_page_image_from_file, replace_text_span_in_page, rotate_page, set_page_box,
     set_page_image_opacity, split_document, split_document_by_bookmarks, split_document_by_size,
-    split_document_into_single_pages, transform_page_image, ImagePdfOptions,
-    ImageTransformOptions, MarkdownPdfOptions, PageBoxType, TextPdfOptions, ZOrderAction,
+    split_document_into_single_pages, transform_page_image, ImagePdfOptions, ImageTransformOptions,
+    MarkdownPdfOptions, PageBoxType, TextPdfOptions, ZOrderAction,
 };
 use ravpdf_forms::{
     apply_auto_detected_fields, apply_page_tab_order, auto_detect_form_fields, export_form_data,
@@ -34,25 +35,32 @@ use ravpdf_forms::{
 use ravpdf_render::{pixmap_to_png, render_page, Color, RenderOptions};
 use ravpdf_tools::{
     add_3d_annotation, add_measurement_line_annotation, add_printer_marks,
-    add_rich_media_annotation, apply_bates_numbering, apply_text_watermark, audit_accessibility,
-    batch_scan_to_pdf, calculate_distance, compare_documents, convert_document_colors,
+    add_rich_media_annotation, apply_bates_numbering_with_options, apply_image_watermark,
+    apply_text_watermark_with_options, audit_accessibility, batch_scan_to_pdf, build_folder_index,
+    calculate_distance, compare_documents, convert_document_colors, convert_to_pdfa_and_pdfua,
     convert_to_standard, create_pdf_from_rtf, create_portfolio, embed_output_intent,
     execute_all_field_calculations, execute_batch_cancellable, execute_preflight_fixup,
     execute_script, export_comments_to_csv, export_page_to_image, export_to_csv_table,
-    export_to_html, export_to_plain_text, export_to_rtf, extract_3d_stream, extract_all_text,
-    extract_portfolio_item, extract_rich_media_content, flatten_document_transparency,
-    generate_comparison_pdf_report, generate_postscript, get_3d_annotations, get_document_comments,
-    get_document_info, get_document_inks, get_document_javascript, get_output_intents,
-    get_portfolio, get_rich_media_annotations, get_trap_presets, linearize_document,
-    optimize_document, perform_ocr_document, redact_pattern, remediate_all_automatic,
-    run_preflight, set_trap_presets, validate_standard_compliance, AccessibilityStatus,
-    ActionSequence, BatchJob, BookletBinding, ExportImageFormat, JsExecutionContext, LinearUnit,
-    MediaContent, NUpCount, NUpOrder, OcrConfig, OcrOutputMode, PluginPermission, PluginRegistry,
-    PortfolioItem, PortfolioLayout, PreflightFixup, PreflightProfile, PrintJobConfig,
-    PrintLayoutMode, PrinterMarksConfig, RichMediaActivation, RichMediaConfig,
-    RichMediaDeactivation, SampleWatermarkPlugin, ScaleRatio, ScannerJobConfig,
-    StandardConversionConfig, StandardFormat, StandardIccProfile, ThreeDConfig, ThreeDFormat,
-    ThreeDLighting, ThreeDRenderMode, ThreeDView, TransparencyFlattenConfig, TrapPreset,
+    export_to_html, export_to_rtf, extract_3d_stream, extract_all_text, extract_portfolio_item,
+    extract_rich_media_content, filter_comments, flatten_document_transparency,
+    generate_comparison_pdf_report, generate_postscript, get_3d_annotations, get_comment_threads,
+    get_document_comments, get_document_info, get_document_inks, get_document_javascript,
+    get_output_intents, get_portfolio, get_rich_media_annotations, get_trap_presets,
+    optimize_document_to_bytes, perform_ocr_document, redact_pattern, remediate_all_automatic,
+    remove_watermarks, run_preflight, search_document_all_sources, search_document_with_options,
+    search_folder, search_proximity, set_trap_presets, sort_comments, validate_pdfa_and_pdfua,
+    validate_standard_compliance, AccessibilityStatus, ActionSequence, BatchJob, BatesOptions,
+    BatesPosition, BookletBinding, CleanUpOptions, CommentFilter, CommentSortKey,
+    DiscardObjectsOptions, DiscardUserDataOptions, DownsampleMethod, ExportImageFormat,
+    ExportTextEncoding, FullTextIndex, ImageOptimizationOptions, ImageWatermarkOptions,
+    JsExecutionContext, LinearUnit, MediaContent, NUpCount, NUpOrder, OcrConfig, OcrOutputMode,
+    OptimizationOptions, PageSelection, PluginPermission, PluginRegistry, PortfolioItem,
+    PortfolioLayout, PreflightFixup, PreflightProfile, PrintJobConfig, PrintLayoutMode,
+    PrinterMarksConfig, RichMediaActivation, RichMediaConfig, RichMediaDeactivation,
+    SampleWatermarkPlugin, ScaleRatio, ScannerJobConfig, StandardConversionConfig, StandardFormat,
+    StandardIccProfile, TextWatermarkOptions, ThreeDConfig, ThreeDFormat, ThreeDLighting,
+    ThreeDRenderMode, ThreeDView, TransparencyFlattenConfig, TrapPreset, WatermarkLayer,
+    WatermarkPosition,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -69,6 +77,14 @@ struct Cli {
 
     #[arg(short, long, global = true, help = "Verbose diagnostic logging")]
     verbose: bool,
+
+    #[arg(
+        short,
+        long,
+        global = true,
+        help = "Suppress non-error informational output (FR-37.6)"
+    )]
+    quiet: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -109,10 +125,16 @@ enum Commands {
         #[arg(long, help = "Split into individual 1-page documents (FR-07.5)")]
         single_pages: bool,
 
-        #[arg(long, help = "Split by top-level bookmark section boundaries (FR-07.4)")]
+        #[arg(
+            long,
+            help = "Split by top-level bookmark section boundaries (FR-07.4)"
+        )]
         by_bookmarks: bool,
 
-        #[arg(long, help = "Split document chunks by maximum serialized bytes (FR-07.4)")]
+        #[arg(
+            long,
+            help = "Split document chunks by maximum serialized bytes (FR-07.4)"
+        )]
         max_size: Option<usize>,
     },
 
@@ -142,11 +164,60 @@ enum Commands {
         #[arg(long, default_value = "DRAFT", help = "Watermark text string")]
         text: String,
 
+        #[arg(
+            long,
+            help = "Image watermark file path (overrides --text) (FR-18.2.2)"
+        )]
+        image: Option<PathBuf>,
+
         #[arg(long, default_value_t = 0.3, help = "Opacity from 0.0 to 1.0")]
         opacity: f32,
 
         #[arg(long, default_value_t = 45.0, help = "Angle in degrees")]
         angle: f64,
+
+        #[arg(
+            long,
+            default_value_t = 54.0,
+            help = "Font size in points (text watermark)"
+        )]
+        font_size: f64,
+
+        #[arg(long, default_value_t = 1.0, help = "Scale factor (image watermark)")]
+        scale: f64,
+
+        #[arg(
+            long,
+            default_value = "center",
+            help = "Position: center, top-left, top-center, top-right, bottom-left, bottom-center, bottom-right"
+        )]
+        position: String,
+
+        #[arg(
+            long,
+            default_value = "front",
+            help = "Layer: front or behind (FR-18.2.3)"
+        )]
+        layer: String,
+
+        #[arg(
+            long,
+            default_value = "all",
+            help = "Pages: all, odd, even, or comma-separated 1-based list/ranges (FR-18.2.4)"
+        )]
+        pages: String,
+
+        #[arg(long, help = "Show watermark only when printed (FR-18.2.6)")]
+        print_only: bool,
+
+        #[arg(long, help = "Show watermark only on screen (FR-18.2.6)")]
+        screen_only: bool,
+
+        #[arg(
+            long,
+            help = "Remove existing watermarks instead of adding (FR-18.2.5)"
+        )]
+        remove: bool,
     },
 
     #[command(about = "Apply Bates numbering across pages")]
@@ -166,7 +237,28 @@ enum Commands {
         #[arg(long, default_value = "", help = "Bates suffix")]
         suffix: String,
 
-        #[arg(short, long, help = "Output PDF file (for single input)")]
+        #[arg(
+            long,
+            default_value = "bottom-right",
+            help = "Position: top-left, top-center, top-right, bottom-left, bottom-center, bottom-right (FR-18.3.3)"
+        )]
+        position: String,
+
+        #[arg(long, default_value_t = 10.0, help = "Font size in points")]
+        font_size: f64,
+
+        #[arg(
+            long,
+            default_value = "all",
+            help = "Pages: all, odd, even, or comma-separated 1-based list/ranges"
+        )]
+        pages: String,
+
+        #[arg(
+            short,
+            long,
+            help = "Output PDF file (for single input) or directory (for multiple inputs)"
+        )]
         output: Option<PathBuf>,
     },
 
@@ -227,6 +319,12 @@ enum Commands {
             help = "Encryption algorithm: aes128, aes256 (FR-14.4, FR-14.5)"
         )]
         algorithm: String,
+
+        #[arg(
+            long,
+            help = "Comma-separated permissions: print,modify,copy,annotate,forms,accessibility,assemble,print-high,all,none (defaults to all)"
+        )]
+        permissions: Option<String>,
     },
 
     #[command(about = "Decrypt a password-protected PDF")]
@@ -267,9 +365,16 @@ enum Commands {
         #[arg(
             long,
             default_value = "html",
-            help = "Export format: html, txt, rtf, csv, png, jpg"
+            help = "Export format: docx, xlsx, pptx, ps, html, txt, rtf, csv, png, jpg, tiff, bmp, webp"
         )]
         format: String,
+
+        #[arg(
+            long,
+            default_value = "utf8",
+            help = "Text encoding for txt export: utf8, utf16le, latin1 (FR-03.2.5)"
+        )]
+        encoding: String,
 
         #[arg(
             long,
@@ -305,6 +410,24 @@ enum Commands {
 
         #[arg(short, long, help = "Output CSV file path")]
         output: Option<PathBuf>,
+
+        #[arg(long, help = "Filter by author substring (FR-08.3.4)")]
+        author: Option<String>,
+
+        #[arg(long, help = "Filter by review status (FR-08.3.4)")]
+        status: Option<String>,
+
+        #[arg(long = "type", help = "Filter by annotation subtype (FR-08.3.4)")]
+        annot_type: Option<String>,
+
+        #[arg(long, help = "Sort by: page, date, author, type (FR-08.3.5)")]
+        sort: Option<String>,
+
+        #[arg(long, help = "Sort in descending order (FR-08.3.5)")]
+        desc: bool,
+
+        #[arg(long, help = "Output recursive reply threads via /IRT (FR-08.3.2)")]
+        threads: bool,
     },
 
     #[command(about = "Measure linear distance between two points on a PDF page (FR-26.1)")]
@@ -364,6 +487,60 @@ enum Commands {
             help = "Linearize document for fast web view streaming (FR-02.8)"
         )]
         linearize: bool,
+
+        #[arg(
+            long,
+            help = "Compress indirect objects into PDF 1.5+ /ObjStm and /XRef streams (FR-25.11)"
+        )]
+        objstm: bool,
+
+        #[arg(
+            long,
+            help = "Target DPI for bilinear downsampling of eligible 8-bpc images (FR-25.3)"
+        )]
+        downsample_dpi: Option<f64>,
+
+        #[arg(long, help = "Discard document structure tags (FR-25.6)")]
+        discard_tags: bool,
+
+        #[arg(
+            long,
+            help = "Discard non-widget/non-link comment annotations (FR-25.7)"
+        )]
+        discard_comments: bool,
+
+        #[arg(long, help = "Discard form field values (FR-25.7)")]
+        discard_form_data: bool,
+
+        #[arg(long, help = "Discard page thumbnails (FR-25.6)")]
+        discard_thumbnails: bool,
+
+        #[arg(long, help = "Discard embedded file attachments (FR-25.7)")]
+        discard_attachments: bool,
+
+        #[arg(long, help = "Discard private /PieceInfo metadata (FR-25.7)")]
+        discard_private_metadata: bool,
+
+        #[arg(
+            long,
+            help = "Discard external URI/GoToR/Launch link annotations (FR-25.7)"
+        )]
+        discard_external_links: bool,
+
+        #[arg(long, help = "Consolidate byte-identical duplicate streams (FR-25.8)")]
+        consolidate_duplicates: bool,
+
+        #[arg(long, help = "Remove broken bookmark outline destinations (FR-25.8)")]
+        remove_invalid_bookmarks: bool,
+
+        #[arg(long, help = "Remove broken internal link annotations (FR-25.8)")]
+        remove_invalid_links: bool,
+
+        #[arg(
+            long,
+            help = "Target PDF version compatibility (1.3-1.7 or 2.0) (FR-25.10)"
+        )]
+        target_version: Option<String>,
     },
 
     #[command(about = "Execute sandboxed Acrobat JavaScript or form calculations (FR-12)")]
@@ -409,10 +586,9 @@ enum Commands {
         #[arg(
             short,
             long,
-            required = true,
-            help = "Output PostScript (.ps) file path"
+            help = "Output PostScript (.ps) file path (optional when --submit is passed)"
         )]
-        output: PathBuf,
+        output: Option<PathBuf>,
 
         #[arg(
             long,
@@ -426,10 +602,60 @@ enum Commands {
 
         #[arg(long, help = "N-up pages per sheet (2, 4, 6, 9, 16)")]
         nup: Option<usize>,
+
+        #[arg(
+            long,
+            help = "Submit the PDF directly to the host OS print spooler (FR-35.1)"
+        )]
+        submit: bool,
+
+        #[arg(
+            long,
+            help = "Target OS printer name (defaults to system default printer)"
+        )]
+        printer: Option<String>,
+
+        #[arg(long, default_value_t = 1, help = "Number of copies for OS printing")]
+        copies: u32,
     },
 
-    #[command(about = "List registered plugins, capabilities, and extension manifests (FR-36)")]
-    Plugins {},
+    #[command(
+        about = "List registered plugins or execute a sandboxed WASM plugin module (FR-36.2, FR-36.3)"
+    )]
+    Plugins {
+        #[arg(
+            long,
+            help = "Optional WebAssembly (.wasm) plugin binary to execute inside wasmi sandbox (FR-36.3)"
+        )]
+        wasm: Option<PathBuf>,
+
+        #[arg(
+            long,
+            default_value = "add",
+            help = "Exported WASM function name (() -> i32 or (i32, i32) -> i32)"
+        )]
+        export: String,
+
+        #[arg(
+            long,
+            help = "Optional comma-separated pair of i32 arguments (e.g. '19,23')"
+        )]
+        args: Option<String>,
+
+        #[arg(
+            long,
+            default_value_t = 1_000_000,
+            help = "Instruction fuel cap for sandboxed WASM execution (FR-36.6)"
+        )]
+        max_fuel: u64,
+
+        #[arg(
+            long,
+            default_value_t = 16,
+            help = "Linear memory limit in MiB for sandboxed WASM execution (FR-36.6)"
+        )]
+        max_memory_mb: usize,
+    },
 
     #[command(
         about = "Manage AcroForm fields, import/export data, autodetect, and tab order (FR-11)"
@@ -474,6 +700,7 @@ enum Commands {
 
         #[arg(
             long,
+            alias = "language",
             default_value = "eng",
             help = "Recognition language code (e.g. eng, spa, fra, deu) (FR-16.3)"
         )]
@@ -560,6 +787,31 @@ enum Commands {
             help = "Embed Document Security Store (/DSS) for Long-Term Validation (LTV) (FR-13.8)"
         )]
         ltv: bool,
+
+        #[arg(
+            long,
+            help = "Load signing identity from an RFC 7292 PKCS#12 (.p12/.pfx) archive (FR-13.1)"
+        )]
+        p12: Option<PathBuf>,
+
+        #[arg(
+            long,
+            help = "Export the signing Digital ID as an RFC 7292 PKCS#12 (.p12/.pfx) archive (FR-13.1)"
+        )]
+        export_p12: Option<PathBuf>,
+
+        #[arg(
+            long,
+            default_value = "",
+            help = "Password for --p12 or --export-p12 archives"
+        )]
+        p12_password: String,
+
+        #[arg(
+            long,
+            help = "Optional RFC 3161 Time Stamp Authority URL; saves raw TimeStampResp to <output>.tsr (FR-13.9)"
+        )]
+        tsa_url: Option<String>,
     },
 
     #[command(
@@ -823,10 +1075,12 @@ enum Commands {
     },
 
     #[command(
-        about = "Convert an external document or image (TXT, MD, HTML, PNG, JPG, BMP) to PDF (FR-02.2, FR-03.1, FR-37.2)"
+        about = "Convert an external document or image (TXT, MD, RTF, DOCX, XLSX, PPTX, PNG, JPG, BMP) to PDF (FR-02.2, FR-03.1, FR-37.2)"
     )]
     Convert {
-        #[arg(help = "Input file to convert (.txt, .md, .html, .png, .jpg, etc.)")]
+        #[arg(
+            help = "Input file to convert (.txt, .md, .rtf, .svg, .html, .docx, .xlsx, .pptx, .png, .jpg, etc.)"
+        )]
         input: PathBuf,
 
         #[arg(short, long, required = true, help = "Output PDF file path")]
@@ -834,6 +1088,13 @@ enum Commands {
 
         #[arg(long, help = "Document title header")]
         title: Option<String>,
+
+        #[arg(
+            long,
+            default_value_t = 150.0,
+            help = "Rasterization DPI for SVG imports (FR-03.1.4)"
+        )]
+        dpi: f32,
     },
 
     #[command(
@@ -1074,7 +1335,11 @@ enum Commands {
         #[arg(help = "Target PDF document")]
         input: PathBuf,
 
-        #[arg(long, default_value_t = 1, help = "Target 1-based page number to replace")]
+        #[arg(
+            long,
+            default_value_t = 1,
+            help = "Target 1-based page number to replace"
+        )]
         target_page: usize,
 
         #[arg(long, required = true, help = "Source PDF document to take page from")]
@@ -1098,7 +1363,10 @@ enum Commands {
         #[arg(long, required = true, help = "Source PDF document to take pages from")]
         source_doc: PathBuf,
 
-        #[arg(long, help = "Comma-separated 1-based source page numbers (e.g. '1,2,3', default all)")]
+        #[arg(
+            long,
+            help = "Comma-separated 1-based source page numbers (e.g. '1,2,3', default all)"
+        )]
         source_pages: Option<String>,
 
         #[arg(short, long, required = true, help = "Output PDF file path")]
@@ -1111,7 +1379,9 @@ enum Commands {
         action: DestCommands,
     },
 
-    #[command(about = "Inspect and configure page boundary boxes: MediaBox, CropBox, BleedBox, TrimBox, ArtBox (FR-06.8)")]
+    #[command(
+        about = "Inspect and configure page boundary boxes: MediaBox, CropBox, BleedBox, TrimBox, ArtBox (FR-06.8)"
+    )]
     PageBoxes {
         #[arg(help = "Input PDF file")]
         input: PathBuf,
@@ -1127,6 +1397,238 @@ enum Commands {
 
         #[arg(short, long, help = "Output PDF file (if setting box)")]
         output: Option<PathBuf>,
+    },
+
+    #[command(about = "Search a PDF file, folder of PDFs, or full-text index (FR-34.1 - FR-34.6)")]
+    Search {
+        #[arg(help = "Input PDF file or folder path")]
+        target: PathBuf,
+
+        #[arg(long, default_value = "", help = "Search text or regular expression")]
+        query: String,
+
+        #[arg(long, help = "Treat query as a regular expression (FR-34.2)")]
+        regex: bool,
+
+        #[arg(long, help = "Case-sensitive matching (FR-34.2)")]
+        case_sensitive: bool,
+
+        #[arg(long, help = "Whole-word matching only (FR-34.2)")]
+        whole_word: bool,
+
+        #[arg(
+            long,
+            help = "Search page text, bookmarks, annotations, and form fields (FR-34.4)"
+        )]
+        all_sources: bool,
+
+        #[arg(
+            long,
+            help = "Recurse into subdirectories when searching/indexing a folder (FR-34.3)"
+        )]
+        recursive: bool,
+
+        #[arg(
+            long,
+            help = "Second term for word-distance proximity search (FR-34.5)"
+        )]
+        proximity_with: Option<String>,
+
+        #[arg(
+            long,
+            default_value_t = 5,
+            help = "Maximum word distance for proximity search (FR-34.5)"
+        )]
+        max_distance: usize,
+
+        #[arg(
+            long,
+            help = "Build and save a JSON full-text catalog index from target folder (FR-34.6)"
+        )]
+        build_index: Option<PathBuf>,
+
+        #[arg(
+            long,
+            help = "Query an existing JSON full-text catalog index (FR-34.6)"
+        )]
+        use_index: Option<PathBuf>,
+    },
+
+    #[command(
+        about = "Shape Unicode text using OpenType GSUB/GPOS tables via rustybuzz (FR-04, NFR-09.1)"
+    )]
+    ShapeText {
+        #[arg(long, required = true, help = "Path to a TrueType/OpenType font file")]
+        font: PathBuf,
+
+        #[arg(long, required = true, help = "Unicode text run to shape")]
+        text: String,
+
+        #[arg(long, default_value_t = 12.0, help = "Font size in PDF points")]
+        size: f32,
+    },
+
+    #[command(
+        about = "Render multiple PDF pages concurrently to PNG files using Rayon (NFR-01.4)"
+    )]
+    RenderBatch {
+        #[arg(help = "Input PDF file")]
+        input: PathBuf,
+
+        #[arg(short, long, required = true, help = "Output directory for PNG images")]
+        output_dir: PathBuf,
+
+        #[arg(
+            long,
+            default_value = "all",
+            help = "Page selector ('all', 'odd', 'even', or '1-3,5')"
+        )]
+        pages: String,
+
+        #[arg(long, default_value_t = 150.0, help = "Render DPI")]
+        dpi: f32,
+    },
+
+    #[command(
+        about = "RFC 3161 timestamping, CRL fetching, and OCSP HTTPS clients (FR-13.8, FR-13.9)"
+    )]
+    Ltv {
+        #[command(subcommand)]
+        action: LtvCommands,
+    },
+
+    #[command(about = "Build (.eml) or send a PDF review email over SMTP with rustls TLS (FR-31)")]
+    ReviewEmail {
+        #[arg(long, required = true, help = "Sender email address")]
+        from: String,
+
+        #[arg(long, required = true, help = "Recipient email address")]
+        to: String,
+
+        #[arg(long, required = true, help = "Email subject line")]
+        subject: String,
+
+        #[arg(
+            long,
+            default_value = "Please review the attached PDF document.",
+            help = "Plain-text email body"
+        )]
+        body: String,
+
+        #[arg(long, help = "Optional PDF file path to attach")]
+        attach: Option<PathBuf>,
+
+        #[arg(
+            long,
+            help = "Write RFC 5322 message offline to an .eml file instead of SMTP"
+        )]
+        output_eml: Option<PathBuf>,
+
+        #[arg(long, help = "SMTP relay host (required unless --output-eml is set)")]
+        smtp_host: Option<String>,
+
+        #[arg(long, default_value_t = 587, help = "SMTP relay port")]
+        smtp_port: u16,
+
+        #[arg(long, default_value = "", help = "SMTP username")]
+        smtp_user: String,
+
+        #[arg(long, default_value = "", help = "SMTP password")]
+        smtp_pass: String,
+    },
+
+    #[command(
+        about = "Legacy RC4-40/128 stream cipher interoperability tool (weak cipher; FR-14.6, FR-14.7)"
+    )]
+    Rc4Legacy {
+        #[arg(
+            long,
+            required = true,
+            help = "Hex-encoded RC4 key (10 hex chars=40-bit, 20=80-bit, 32=128-bit)"
+        )]
+        key_hex: String,
+
+        #[arg(short, long, required = true, help = "Input raw bytes file")]
+        input: PathBuf,
+
+        #[arg(short, long, required = true, help = "Output raw bytes file")]
+        output: PathBuf,
+
+        #[arg(
+            long,
+            help = "Optional PDF object number for ISO 32000-1 Alg. 1 key derivation"
+        )]
+        obj: Option<u32>,
+
+        #[arg(long, default_value_t = 0, help = "PDF object generation number")]
+        r#gen: u16,
+    },
+}
+
+#[derive(Subcommand)]
+enum LtvCommands {
+    #[command(about = "Build an offline DER RFC 3161 TimeStampReq (.tsq) from a file (FR-13.9)")]
+    TimestampReq {
+        #[arg(short, long, required = true, help = "Input file to hash with SHA-256")]
+        input: PathBuf,
+
+        #[arg(short, long, required = true, help = "Output .tsq DER file path")]
+        output: PathBuf,
+
+        #[arg(long, help = "Optional integer nonce")]
+        nonce: Option<u64>,
+    },
+
+    #[command(about = "Request an RFC 3161 timestamp token over HTTPS/HTTP (FR-13.9)")]
+    Timestamp {
+        #[arg(long, required = true, help = "TSA endpoint URL")]
+        url: String,
+
+        #[arg(short, long, required = true, help = "Input file to hash with SHA-256")]
+        input: PathBuf,
+
+        #[arg(
+            short,
+            long,
+            required = true,
+            help = "Output TimeStampResp (.tsr) file path"
+        )]
+        output: PathBuf,
+
+        #[arg(long, default_value_t = 15, help = "Timeout in seconds")]
+        timeout: u64,
+    },
+
+    #[command(about = "Download a DER-encoded CRL over HTTPS/HTTP (FR-13.8)")]
+    FetchCrl {
+        #[arg(long, required = true, help = "CRL endpoint URL")]
+        url: String,
+
+        #[arg(short, long, required = true, help = "Output .crl file path")]
+        output: PathBuf,
+
+        #[arg(long, default_value_t = 15, help = "Timeout in seconds")]
+        timeout: u64,
+    },
+
+    #[command(about = "POST a DER-encoded OCSPRequest to an OCSP responder (FR-13.8)")]
+    Ocsp {
+        #[arg(long, required = true, help = "OCSP responder URL")]
+        url: String,
+
+        #[arg(long, required = true, help = "DER-encoded OCSPRequest file path")]
+        request: PathBuf,
+
+        #[arg(
+            short,
+            long,
+            required = true,
+            help = "Output OCSPResponse DER file path"
+        )]
+        output: PathBuf,
+
+        #[arg(long, default_value_t = 15, help = "Timeout in seconds")]
+        timeout: u64,
     },
 }
 
@@ -1152,7 +1654,11 @@ enum DestCommands {
         #[arg(long, default_value_t = 1, help = "1-based target page index")]
         page: usize,
 
-        #[arg(long, default_value = "fit", help = "View fit mode: fit, fith, fitv, xyz")]
+        #[arg(
+            long,
+            default_value = "fit",
+            help = "View fit mode: fit, fith, fitv, xyz"
+        )]
         fit: String,
     },
 
@@ -1291,7 +1797,7 @@ enum StandardsCommands {
         #[arg(
             long,
             default_value = "pdfa-1b",
-            help = "Target format: pdfa-1b, pdfa-2b, pdfa-3b, pdfx-1a, pdfx-3, pdfx-4, pdfe-1"
+            help = "Target format: pdfa-1a, pdfa-1b, pdfa-2a, pdfa-2b, pdfa-2u, pdfa-3a, pdfa-3b, pdfa-4, pdfx-1a, pdfx-3, pdfx-4, pdfx-5, pdfe-1"
         )]
         format: String,
 
@@ -1301,6 +1807,12 @@ enum StandardsCommands {
             help = "ICC profile for OutputIntent: srgb, swop, fogra39, gracol, japancolor"
         )]
         icc: String,
+
+        #[arg(
+            long,
+            help = "Enforce simultaneous PDF/A and PDF/UA-1 compliance (FR-22.7)"
+        )]
+        with_pdfua: bool,
     },
 
     #[command(about = "Validate document against ISO standard profile rules (FR-22.4)")]
@@ -1311,9 +1823,15 @@ enum StandardsCommands {
         #[arg(
             long,
             default_value = "pdfa-1b",
-            help = "Target format to validate: pdfa-1b, pdfa-2b, pdfa-3b, pdfx-1a, pdfx-3, pdfx-4, pdfe-1"
+            help = "Target format: pdfa-1a, pdfa-1b, pdfa-2a, pdfa-2b, pdfa-2u, pdfa-3a, pdfa-3b, pdfa-4, pdfx-1a, pdfx-3, pdfx-4, pdfx-5, pdfe-1"
         )]
         format: String,
+
+        #[arg(
+            long,
+            help = "Validate simultaneous PDF/A and PDF/UA-1 compliance (FR-22.7)"
+        )]
+        with_pdfua: bool,
     },
 }
 
@@ -1715,7 +2233,7 @@ fn main() -> Result<()> {
                     "metadata": info,
                 });
                 println!("{}", serde_json::to_string_pretty(&json).unwrap());
-            } else {
+            } else if !cli.quiet {
                 println!("=== RavPDF Document Info ===");
                 println!("File: {}", input.display());
                 println!("Version: PDF {}.{}", doc.version.0, doc.version.1);
@@ -1749,7 +2267,7 @@ fn main() -> Result<()> {
                         "output": output.to_string_lossy(),
                     })
                 );
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Successfully merged {} documents into {}",
                     inputs.len(),
@@ -1771,7 +2289,9 @@ fn main() -> Result<()> {
 
             let (split_docs, names): (Vec<PdfDocument>, Vec<String>) = if single_pages {
                 let docs = split_document_into_single_pages(&doc)?;
-                let names = (1..=docs.len()).map(|i| format!("page_{}.pdf", i)).collect();
+                let names = (1..=docs.len())
+                    .map(|i| format!("page_{}.pdf", i))
+                    .collect();
                 (docs, names)
             } else if by_bookmarks {
                 let named_docs = split_document_by_bookmarks(&doc)?;
@@ -1780,7 +2300,13 @@ fn main() -> Result<()> {
                 for (i, (title, d)) in named_docs.into_iter().enumerate() {
                     let sanitized: String = title
                         .chars()
-                        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                        .map(|c| {
+                            if c.is_alphanumeric() || c == '-' || c == '_' {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
                         .collect();
                     names.push(format!("part_{}_{}.pdf", i + 1, sanitized));
                     docs.push(d);
@@ -1788,31 +2314,57 @@ fn main() -> Result<()> {
                 (docs, names)
             } else if let Some(max_bytes) = max_size {
                 let docs = split_document_by_size(&doc, max_bytes)?;
-                let names = (1..=docs.len()).map(|i| format!("part_{}.pdf", i)).collect();
+                let names = (1..=docs.len())
+                    .map(|i| format!("part_{}.pdf", i))
+                    .collect();
                 (docs, names)
             } else {
                 let mut ranges = Vec::new();
-                for part in pages.split(',') {
-                    let bounds: Vec<&str> = part.split('-').collect();
-                    if bounds.len() == 2 {
-                        if let (Ok(s), Ok(e)) = (
-                            bounds[0].trim().parse::<usize>(),
-                            bounds[1].trim().parse::<usize>(),
-                        ) {
-                            if s >= 1 && e >= s {
-                                ranges.push((s - 1, e - 1));
-                            }
+                for raw_part in pages.split(',') {
+                    let part = raw_part.trim();
+                    if part.is_empty() {
+                        return Err(anyhow!(
+                            "Malformed --pages entry: empty segment in '{}'",
+                            pages
+                        ));
+                    }
+                    if let Some((start_s, end_s)) = part.split_once('-') {
+                        let s = start_s.trim().parse::<usize>().map_err(|_| {
+                            anyhow!("Malformed --pages range '{}': invalid start page", part)
+                        })?;
+                        let e = end_s.trim().parse::<usize>().map_err(|_| {
+                            anyhow!("Malformed --pages range '{}': invalid end page", part)
+                        })?;
+                        if s == 0 || e < s {
+                            return Err(anyhow!(
+                                "Invalid --pages range '{}': expected 1-based start<=end",
+                                part
+                            ));
                         }
-                    } else if bounds.len() == 1 {
-                        if let Ok(s) = bounds[0].trim().parse::<usize>() {
-                            if s >= 1 {
-                                ranges.push((s - 1, s - 1));
-                            }
+                        ranges.push((s - 1, e - 1));
+                    } else {
+                        let s = part.parse::<usize>().map_err(|_| {
+                            anyhow!(
+                                "Malformed --pages entry '{}': expected page number or start-end range",
+                                part
+                            )
+                        })?;
+                        if s == 0 {
+                            return Err(anyhow!(
+                                "Invalid --pages entry '{}': page numbers are 1-based",
+                                part
+                            ));
                         }
+                        ranges.push((s - 1, s - 1));
                     }
                 }
+                if ranges.is_empty() {
+                    return Err(anyhow!("No page ranges provided in --pages '{}'", pages));
+                }
                 let docs = split_document(&doc, &ranges)?;
-                let names = (1..=docs.len()).map(|i| format!("part_{}.pdf", i)).collect();
+                let names = (1..=docs.len())
+                    .map(|i| format!("part_{}.pdf", i))
+                    .collect();
                 (docs, names)
             };
 
@@ -1830,7 +2382,7 @@ fn main() -> Result<()> {
                         "output": output.to_string_lossy(),
                     })
                 );
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Successfully split document into {} parts in {}",
                     split_docs.len(),
@@ -1864,24 +2416,107 @@ fn main() -> Result<()> {
             }
 
             doc.save_to_file(&output)?;
-            println!(
-                "Rotated pages by {}° and saved to {}",
-                angle,
-                output.display()
-            );
+            if !cli.quiet {
+                println!(
+                    "Rotated pages by {}° and saved to {}",
+                    angle,
+                    output.display()
+                );
+            }
         }
 
         Commands::Watermark {
             input,
             output,
             text,
+            image,
             opacity,
             angle,
+            font_size,
+            scale,
+            position,
+            layer,
+            pages,
+            print_only,
+            screen_only,
+            remove,
         } => {
+            if print_only && screen_only {
+                return Err(anyhow!("Cannot combine --print-only and --screen-only"));
+            }
             let mut doc = PdfDocument::load_from_file(&input)?;
-            apply_text_watermark(&mut doc, &text, opacity, angle, 54.0)?;
-            doc.save_to_file(&output)?;
-            println!("Watermark applied and saved to {}", output.display());
+            if remove {
+                let removed = remove_watermarks(&mut doc)?;
+                doc.save_to_file(&output)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "status": "success", "removed": removed, "output": output.to_string_lossy() })
+                    );
+                } else if !cli.quiet {
+                    println!(
+                        "Removed {} watermark stream(s) -> {}",
+                        removed,
+                        output.display()
+                    );
+                }
+            } else {
+                let pos = parse_watermark_position(&position)?;
+                let wm_layer = match layer.to_ascii_lowercase().as_str() {
+                    "behind" | "under" => WatermarkLayer::Behind,
+                    "front" | "over" => WatermarkLayer::InFront,
+                    _ => {
+                        return Err(anyhow!(
+                            "Unknown --layer '{}'. Expected front or behind",
+                            layer
+                        ))
+                    }
+                };
+                let page_sel = parse_page_selection(&pages)?;
+                let appear_on_screen = !print_only;
+                let appear_when_printed = !screen_only;
+
+                let applied = if let Some(img_path) = image {
+                    let opts = ImageWatermarkOptions {
+                        opacity,
+                        scale,
+                        angle_degrees: angle,
+                        position: pos,
+                        layer: wm_layer,
+                        pages: page_sel,
+                        appear_on_screen,
+                        appear_when_printed,
+                    };
+                    apply_image_watermark(&mut doc, &img_path, &opts)?
+                } else {
+                    let opts = TextWatermarkOptions {
+                        text,
+                        font_size,
+                        opacity,
+                        angle_degrees: angle,
+                        position: pos,
+                        layer: wm_layer,
+                        pages: page_sel,
+                        appear_on_screen,
+                        appear_when_printed,
+                        ..Default::default()
+                    };
+                    apply_text_watermark_with_options(&mut doc, &opts)?
+                };
+                doc.save_to_file(&output)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({ "status": "success", "pages_watermarked": applied, "output": output.to_string_lossy() })
+                    );
+                } else if !cli.quiet {
+                    println!(
+                        "Watermark applied to {} page(s) and saved to {}",
+                        applied,
+                        output.display()
+                    );
+                }
+            }
         }
 
         Commands::Bates {
@@ -1890,20 +2525,119 @@ fn main() -> Result<()> {
             start,
             digits,
             suffix,
+            position,
+            font_size,
+            pages,
             output,
         } => {
-            let out_path = output.unwrap_or_else(|| PathBuf::from("bates_output.pdf"));
-            let mut doc = PdfDocument::load_from_file(&inputs[0])?;
-            apply_bates_numbering(&mut doc, &prefix, start, digits, &suffix)?;
-            doc.save_to_file(&out_path)?;
-            println!("Bates numbering applied to {}", out_path.display());
+            let bates_pos = parse_bates_position(&position)?;
+            let page_sel = parse_page_selection(&pages)?;
+            if inputs.len() == 1 {
+                let out_path = output.unwrap_or_else(|| PathBuf::from("bates_output.pdf"));
+                let mut doc = PdfDocument::load_from_file(&inputs[0])?;
+                let opts = BatesOptions {
+                    prefix,
+                    start_num: start,
+                    digits,
+                    suffix,
+                    position: bates_pos,
+                    font_size,
+                    pages: page_sel,
+                    ..Default::default()
+                };
+                let next_num = apply_bates_numbering_with_options(&mut doc, &opts)?;
+                let applied = next_num.saturating_sub(start);
+                doc.save_to_file(&out_path)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "success",
+                            "files": [{
+                                "input": inputs[0].to_string_lossy(),
+                                "output": out_path.to_string_lossy(),
+                                "start": start,
+                                "pages": applied,
+                            }],
+                            "next_number": next_num,
+                        })
+                    );
+                } else if !cli.quiet {
+                    println!("Bates numbering applied to {}", out_path.display());
+                }
+            } else {
+                let out_dir = output.unwrap_or_else(|| PathBuf::from("bates_output"));
+                fs::create_dir_all(&out_dir)?;
+                let mut next_num = start;
+                let mut used_names = std::collections::HashSet::new();
+                let mut file_reports = Vec::new();
+                for (idx, input_path) in inputs.iter().enumerate() {
+                    let mut doc = PdfDocument::load_from_file(input_path)?;
+                    let file_start = next_num;
+                    let opts = BatesOptions {
+                        prefix: prefix.clone(),
+                        start_num: file_start,
+                        digits,
+                        suffix: suffix.clone(),
+                        position: bates_pos,
+                        font_size,
+                        pages: page_sel.clone(),
+                        ..Default::default()
+                    };
+                    next_num = apply_bates_numbering_with_options(&mut doc, &opts)?;
+                    let applied = next_num.saturating_sub(file_start);
+                    let base_name = input_path
+                        .file_name()
+                        .ok_or_else(|| {
+                            anyhow!("Input path '{}' has no file name", input_path.display())
+                        })?
+                        .to_string_lossy()
+                        .to_string();
+                    let out_name = if used_names.insert(base_name.clone()) {
+                        base_name
+                    } else {
+                        let dedup = format!("{}_{}", idx + 1, base_name);
+                        used_names.insert(dedup.clone());
+                        dedup
+                    };
+                    let out_file = out_dir.join(out_name);
+                    doc.save_to_file(&out_file)?;
+                    file_reports.push(serde_json::json!({
+                        "input": input_path.to_string_lossy(),
+                        "output": out_file.to_string_lossy(),
+                        "start": file_start,
+                        "pages": applied,
+                    }));
+                }
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "success",
+                            "files": file_reports,
+                            "output_dir": out_dir.to_string_lossy(),
+                            "next_number": next_num,
+                        })
+                    );
+                } else if !cli.quiet {
+                    println!(
+                        "Bates numbering applied across {} files in {} (numbers {}-{})",
+                        inputs.len(),
+                        out_dir.display(),
+                        start,
+                        next_num.saturating_sub(1)
+                    );
+                }
+            }
         }
 
         Commands::Flatten { input, output } => {
             let mut doc = PdfDocument::load_from_file(&input)?;
             flatten_form(&mut doc)?;
             doc.save_to_file(&output)?;
-            println!("Form fields flattened in {}", output.display());
+            if !cli.quiet {
+                println!("Form fields flattened in {}", output.display());
+            }
         }
 
         Commands::ExtractText { input, output } => {
@@ -1926,11 +2660,13 @@ fn main() -> Result<()> {
             let mut doc = PdfDocument::load_from_file(&input)?;
             let count = redact_pattern(&mut doc, &pattern, &replacement)?;
             doc.save_to_file(&output)?;
-            println!(
-                "Redacted {} matching instances; saved to {}",
-                count,
-                output.display()
-            );
+            if !cli.quiet {
+                println!(
+                    "Redacted {} matching instances; saved to {}",
+                    count,
+                    output.display()
+                );
+            }
         }
 
         Commands::Encrypt {
@@ -1939,6 +2675,7 @@ fn main() -> Result<()> {
             password,
             owner_password,
             algorithm,
+            permissions,
         } => {
             let mut doc = PdfDocument::load_from_file(&input)?;
             let owner = if owner_password.is_empty() {
@@ -1950,19 +2687,19 @@ fn main() -> Result<()> {
                 "aes128" | "128" => EncryptionAlgorithm::Aes128,
                 _ => EncryptionAlgorithm::Aes256,
             };
-            encrypt_document_with_algorithm(
-                &mut doc,
-                &password,
-                owner,
-                Permissions::all_permitted(),
-                algo,
-            )?;
+            let perms = match permissions.as_deref() {
+                Some(spec) => parse_permissions(spec)?,
+                None => Permissions::all_permitted(),
+            };
+            encrypt_document_with_algorithm(&mut doc, &password, owner, perms, algo)?;
             doc.save_to_file(&output)?;
-            println!(
-                "Document encrypted with {}: {}",
-                algo.display_name(),
-                output.display()
-            );
+            if !cli.quiet {
+                println!(
+                    "Document encrypted with {}: {}",
+                    algo.display_name(),
+                    output.display()
+                );
+            }
         }
 
         Commands::Decrypt {
@@ -1973,7 +2710,9 @@ fn main() -> Result<()> {
             let mut doc = PdfDocument::load_from_file(&input)?;
             decrypt_document(&mut doc, &password)?;
             doc.save_to_file(&output)?;
-            println!("Document decrypted: {}", output.display());
+            if !cli.quiet {
+                println!("Document decrypted: {}", output.display());
+            }
         }
 
         Commands::Render {
@@ -1998,13 +2737,16 @@ fn main() -> Result<()> {
             let pixmap = render_page(&doc, page - 1, &options)?;
             let png_bytes = pixmap_to_png(&pixmap)?;
             fs::write(&output, png_bytes)?;
-            println!("Rendered page {} to {}", page, output.display());
+            if !cli.quiet {
+                println!("Rendered page {} to {}", page, output.display());
+            }
         }
 
         Commands::Export {
             input,
             output,
             format,
+            encoding,
             page,
             dpi,
         } => {
@@ -2014,43 +2756,74 @@ fn main() -> Result<()> {
                 "docx" | "word" => {
                     let bytes = ravpdf_tools::export_pdf_to_docx(&doc)?;
                     fs::write(&output, bytes)?;
-                    println!("Exported Word document (.docx) to {}", output.display());
+                    if !cli.quiet {
+                        println!("Exported Word document (.docx) to {}", output.display());
+                    }
                 }
                 "xlsx" | "excel" => {
                     let bytes = ravpdf_tools::export_pdf_to_xlsx(&doc)?;
                     fs::write(&output, bytes)?;
-                    println!("Exported Excel spreadsheet (.xlsx) to {}", output.display());
+                    if !cli.quiet {
+                        println!("Exported Excel spreadsheet (.xlsx) to {}", output.display());
+                    }
                 }
                 "pptx" | "powerpoint" => {
                     let bytes = ravpdf_tools::export_pdf_to_pptx(&doc)?;
                     fs::write(&output, bytes)?;
-                    println!("Exported PowerPoint presentation (.pptx) to {}", output.display());
+                    if !cli.quiet {
+                        println!(
+                            "Exported PowerPoint presentation (.pptx) to {}",
+                            output.display()
+                        );
+                    }
                 }
                 "ps" | "postscript" => {
                     let config = ravpdf_tools::PrintJobConfig::default();
                     let ps = ravpdf_tools::generate_postscript(&doc, &config)?;
                     fs::write(&output, ps)?;
-                    println!("Exported PostScript (.ps) to {}", output.display());
+                    if !cli.quiet {
+                        println!("Exported PostScript (.ps) to {}", output.display());
+                    }
                 }
                 "html" => {
                     let html = export_to_html(&doc, None)?;
                     fs::write(&output, html)?;
-                    println!("Exported HTML to {}", output.display());
+                    if !cli.quiet {
+                        println!("Exported HTML to {}", output.display());
+                    }
                 }
                 "txt" | "text" => {
-                    let txt = export_to_plain_text(&doc, None)?;
-                    fs::write(&output, txt)?;
-                    println!("Exported text to {}", output.display());
+                    let enc = match encoding.to_lowercase().as_str() {
+                        "utf8" | "utf-8" => ExportTextEncoding::Utf8,
+                        "utf16le" | "utf-16le" | "utf16" => ExportTextEncoding::Utf16Le,
+                        "latin1" | "iso-8859-1" => ExportTextEncoding::Latin1,
+                        other => {
+                            eprintln!(
+                                "Error: Unsupported text encoding '{}'. Choose from: utf8, utf16le, latin1",
+                                other
+                            );
+                            std::process::exit(1);
+                        }
+                    };
+                    let bytes = ravpdf_tools::export_to_plain_text_encoded(&doc, None, enc)?;
+                    fs::write(&output, bytes)?;
+                    if !cli.quiet {
+                        println!("Exported text ({:?}) to {}", enc, output.display());
+                    }
                 }
                 "rtf" => {
                     let rtf = export_to_rtf(&doc, None)?;
                     fs::write(&output, rtf)?;
-                    println!("Exported RTF to {}", output.display());
+                    if !cli.quiet {
+                        println!("Exported RTF to {}", output.display());
+                    }
                 }
                 "csv" => {
                     let csv = export_to_csv_table(&doc, None)?;
                     fs::write(&output, csv)?;
-                    println!("Exported CSV table to {}", output.display());
+                    if !cli.quiet {
+                        println!("Exported CSV table to {}", output.display());
+                    }
                 }
                 "png" => {
                     if page == 0 || page > doc.page_count() {
@@ -2059,12 +2832,14 @@ fn main() -> Result<()> {
                     }
                     let bytes = export_page_to_image(&doc, page - 1, dpi, ExportImageFormat::Png)?;
                     fs::write(&output, bytes)?;
-                    println!(
-                        "Exported page {} as PNG ({:.0} DPI) to {}",
-                        page,
-                        dpi,
-                        output.display()
-                    );
+                    if !cli.quiet {
+                        println!(
+                            "Exported page {} as PNG ({:.0} DPI) to {}",
+                            page,
+                            dpi,
+                            output.display()
+                        );
+                    }
                 }
                 "jpg" | "jpeg" => {
                     if page == 0 || page > doc.page_count() {
@@ -2073,16 +2848,66 @@ fn main() -> Result<()> {
                     }
                     let bytes = export_page_to_image(&doc, page - 1, dpi, ExportImageFormat::Jpeg)?;
                     fs::write(&output, bytes)?;
-                    println!(
-                        "Exported page {} as JPEG ({:.0} DPI) to {}",
-                        page,
-                        dpi,
-                        output.display()
-                    );
+                    if !cli.quiet {
+                        println!(
+                            "Exported page {} as JPEG ({:.0} DPI) to {}",
+                            page,
+                            dpi,
+                            output.display()
+                        );
+                    }
+                }
+                "tiff" | "tif" => {
+                    if page == 0 || page > doc.page_count() {
+                        eprintln!("Error: page number out of range (1-{})", doc.page_count());
+                        std::process::exit(1);
+                    }
+                    let bytes = export_page_to_image(&doc, page - 1, dpi, ExportImageFormat::Tiff)?;
+                    fs::write(&output, bytes)?;
+                    if !cli.quiet {
+                        println!(
+                            "Exported page {} as TIFF ({:.0} DPI) to {}",
+                            page,
+                            dpi,
+                            output.display()
+                        );
+                    }
+                }
+                "bmp" => {
+                    if page == 0 || page > doc.page_count() {
+                        eprintln!("Error: page number out of range (1-{})", doc.page_count());
+                        std::process::exit(1);
+                    }
+                    let bytes = export_page_to_image(&doc, page - 1, dpi, ExportImageFormat::Bmp)?;
+                    fs::write(&output, bytes)?;
+                    if !cli.quiet {
+                        println!(
+                            "Exported page {} as BMP ({:.0} DPI) to {}",
+                            page,
+                            dpi,
+                            output.display()
+                        );
+                    }
+                }
+                "webp" => {
+                    if page == 0 || page > doc.page_count() {
+                        eprintln!("Error: page number out of range (1-{})", doc.page_count());
+                        std::process::exit(1);
+                    }
+                    let bytes = export_page_to_image(&doc, page - 1, dpi, ExportImageFormat::Webp)?;
+                    fs::write(&output, bytes)?;
+                    if !cli.quiet {
+                        println!(
+                            "Exported page {} as WebP ({:.0} DPI) to {}",
+                            page,
+                            dpi,
+                            output.display()
+                        );
+                    }
                 }
                 other => {
                     eprintln!(
-                        "Error: Unsupported export format '{}'. Choose from: docx, xlsx, pptx, ps, html, txt, rtf, csv, png, jpg",
+                        "Error: Unsupported export format '{}'. Choose from: docx, xlsx, pptx, ps, html, txt, rtf, csv, png, jpg, tiff, bmp, webp",
                         other
                     );
                     std::process::exit(1);
@@ -2097,13 +2922,16 @@ fn main() -> Result<()> {
         } => {
             let mut doc = PdfDocument::load_from_file(&input)?;
             let report = if auto_fix {
+                let out_path = output.as_ref().ok_or_else(|| {
+                    anyhow!("--output path is required when --auto-fix is specified")
+                })?;
                 let default_title = input
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("Accessible Document");
                 let remediated = remediate_all_automatic(&mut doc, default_title, "en-US")?;
-                if let Some(ref out_path) = output {
-                    doc.save_to_file(out_path)?;
+                doc.save_to_file(out_path)?;
+                if !cli.json && !cli.quiet {
                     println!("Saved remediated PDF to {}", out_path.display());
                 }
                 remediated
@@ -2113,7 +2941,7 @@ fn main() -> Result<()> {
 
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
-            } else {
+            } else if !cli.quiet {
                 println!("=== PDF/UA & WCAG 2.1 Accessibility Audit ===");
                 println!("Document: {}", input.display());
                 println!(
@@ -2140,34 +2968,95 @@ fn main() -> Result<()> {
             }
         }
 
-        Commands::Comments { input, output } => {
+        Commands::Comments {
+            input,
+            output,
+            author,
+            status,
+            annot_type,
+            sort,
+            desc,
+            threads,
+        } => {
             let doc = PdfDocument::load_from_file(&input)?;
-            let comments = get_document_comments(&doc)?;
-
-            if let Some(ref out_path) = output {
-                let csv = export_comments_to_csv(&comments);
-                fs::write(out_path, csv)?;
-                println!(
-                    "Exported {} comments to CSV: {}",
-                    comments.len(),
-                    out_path.display()
-                );
-            } else if cli.json {
-                println!("{}", serde_json::to_string_pretty(&comments).unwrap());
+            if threads {
+                let thread_tree = get_comment_threads(&doc)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&thread_tree)?);
+                } else if !cli.quiet {
+                    println!("=== Comment Threads (Roots: {}) ===", thread_tree.len());
+                    for t in &thread_tree {
+                        println!(
+                            "[Page {}] {}: {} - \"{}\" ({} direct replies)",
+                            t.root.page_index + 1,
+                            t.root.comment_type,
+                            t.root.author,
+                            t.root.contents,
+                            t.replies.len()
+                        );
+                    }
+                }
             } else {
-                println!(
-                    "=== Document Review Comments (Total: {}) ===",
-                    comments.len()
-                );
-                for (i, c) in comments.iter().enumerate() {
+                let raw_comments = get_document_comments(&doc)?;
+                let filter = CommentFilter {
+                    annot_type,
+                    author,
+                    status,
+                    ..Default::default()
+                };
+                let mut comments = filter_comments(&raw_comments, &filter);
+                if let Some(ref key_str) = sort {
+                    let key = match key_str.to_ascii_lowercase().as_str() {
+                        "page" => CommentSortKey::Page,
+                        "date" => CommentSortKey::Date,
+                        "author" => CommentSortKey::Author,
+                        "type" => CommentSortKey::Type,
+                        _ => {
+                            return Err(anyhow!(
+                                "Unknown --sort '{}'. Expected: page, date, author, type",
+                                key_str
+                            ))
+                        }
+                    };
+                    sort_comments(&mut comments, key, !desc);
+                }
+
+                if let Some(ref out_path) = output {
+                    let csv = export_comments_to_csv(&comments);
+                    fs::write(out_path, csv)?;
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "status": "success",
+                                "comments": comments.len(),
+                                "output": out_path.to_string_lossy(),
+                            })
+                        );
+                    } else if !cli.quiet {
+                        println!(
+                            "Exported {} comments to CSV: {}",
+                            comments.len(),
+                            out_path.display()
+                        );
+                    }
+                } else if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&comments)?);
+                } else if !cli.quiet {
                     println!(
-                        "#{}. [Page {}] {}: {} - \"{}\"",
-                        i + 1,
-                        c.page_index + 1,
-                        c.comment_type,
-                        c.author,
-                        c.contents
+                        "=== Document Review Comments (Total: {}) ===",
+                        comments.len()
                     );
+                    for (i, c) in comments.iter().enumerate() {
+                        println!(
+                            "#{}. [Page {}] {}: {} - \"{}\"",
+                            i + 1,
+                            c.page_index + 1,
+                            c.comment_type,
+                            c.author,
+                            c.contents
+                        );
+                    }
                 }
             }
         }
@@ -2196,12 +3085,14 @@ fn main() -> Result<()> {
             if let Some(ref out_path) = output {
                 add_measurement_line_annotation(&mut doc, page_idx, &dist_res, (0.0, 0.45, 0.85))?;
                 doc.save_to_file(out_path)?;
-                println!("Saved measured and annotated PDF to {}", out_path.display());
+                if !cli.json && !cli.quiet {
+                    println!("Saved measured and annotated PDF to {}", out_path.display());
+                }
             }
 
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&dist_res).unwrap());
-            } else {
+            } else if !cli.quiet {
                 println!("=== RavPDF Dimension Measurement ===");
                 println!("Document: {}", input.display());
                 println!("Page: {}", page);
@@ -2236,11 +3127,13 @@ fn main() -> Result<()> {
 
                 let doc = create_portfolio(&items, port_layout, &title, None)?;
                 doc.save_to_file(&output)?;
-                println!(
-                    "Created PDF Portfolio with {} files: {}",
-                    items.len(),
-                    output.display()
-                );
+                if !cli.quiet {
+                    println!(
+                        "Created PDF Portfolio with {} files: {}",
+                        items.len(),
+                        output.display()
+                    );
+                }
             }
 
             PortfolioCommands::List { input } => {
@@ -2249,7 +3142,7 @@ fn main() -> Result<()> {
 
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&portfolio).unwrap());
-                } else {
+                } else if !cli.quiet {
                     println!("=== PDF Portfolio: \"{}\" ===", portfolio.title);
                     if let Some(ref desc) = portfolio.description {
                         println!("Description: {}", desc);
@@ -2282,7 +3175,9 @@ fn main() -> Result<()> {
                     if let Some(data) = extract_portfolio_item(&doc, target_name)? {
                         let target_path = output.join(target_name);
                         fs::write(&target_path, data)?;
-                        println!("Extracted {} to {}", target_name, target_path.display());
+                        if !cli.quiet {
+                            println!("Extracted {} to {}", target_name, target_path.display());
+                        }
                     } else {
                         eprintln!("Error: File '{}' not found in portfolio", target_name);
                         std::process::exit(1);
@@ -2295,11 +3190,13 @@ fn main() -> Result<()> {
                         fs::write(&target_path, &item.data)?;
                         extracted_count += 1;
                     }
-                    println!(
-                        "Extracted all {} files to {}",
-                        extracted_count,
-                        output.display()
-                    );
+                    if !cli.quiet {
+                        println!(
+                            "Extracted all {} files to {}",
+                            extracted_count,
+                            output.display()
+                        );
+                    }
                 }
             }
         },
@@ -2308,25 +3205,68 @@ fn main() -> Result<()> {
             input,
             output,
             linearize,
+            objstm,
+            downsample_dpi,
+            discard_tags,
+            discard_comments,
+            discard_form_data,
+            discard_thumbnails,
+            discard_attachments,
+            discard_private_metadata,
+            discard_external_links,
+            consolidate_duplicates,
+            remove_invalid_bookmarks,
+            remove_invalid_links,
+            target_version,
         } => {
             let mut doc = PdfDocument::load_from_file(&input)?;
-            let stats = optimize_document(&mut doc)?;
+            let parsed_ver = match target_version {
+                Some(ref v) => Some(parse_target_version(v)?),
+                None => None,
+            };
+            let images = match downsample_dpi {
+                Some(dpi) => ImageOptimizationOptions {
+                    target_dpi: dpi,
+                    threshold_dpi: dpi * 1.25,
+                    method: DownsampleMethod::Bilinear,
+                    recompress_flate: true,
+                },
+                None => ImageOptimizationOptions::default(),
+            };
+            let opts = OptimizationOptions {
+                images,
+                flatten_transparency: None,
+                discard_objects: DiscardObjectsOptions {
+                    remove_thumbnails: discard_thumbnails,
+                    remove_document_tags: discard_tags,
+                    ..Default::default()
+                },
+                discard_user_data: DiscardUserDataOptions {
+                    remove_comments: discard_comments,
+                    remove_form_data: discard_form_data,
+                    remove_private_metadata: discard_private_metadata,
+                    remove_attachments: discard_attachments,
+                    remove_unreferenced_objects: true,
+                    remove_external_links: discard_external_links,
+                },
+                clean_up: CleanUpOptions {
+                    remove_invalid_bookmarks,
+                    remove_invalid_links,
+                    compress_streams: true,
+                    consolidate_duplicate_resources: consolidate_duplicates,
+                    linearize,
+                    use_object_streams: objstm,
+                    target_pdf_version: parsed_ver,
+                },
+            };
 
-            if linearize {
-                let lin_bytes = linearize_document(&doc)?;
-                fs::write(&output, lin_bytes)?;
-                println!(
-                    "Optimized and linearized PDF written to {}",
-                    output.display()
-                );
-            } else {
-                doc.save_to_file(&output)?;
-                println!("Optimized PDF written to {}", output.display());
-            }
+            let (out_bytes, stats) = optimize_document_to_bytes(&mut doc, &opts)?;
+            fs::write(&output, out_bytes)?;
 
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&stats).unwrap());
-            } else {
+                println!("{}", serde_json::to_string_pretty(&stats)?);
+            } else if !cli.quiet {
+                println!("Optimized PDF written to {}", output.display());
                 println!("=== Optimization Summary ===");
                 println!("Original Size: {} bytes", stats.original_bytes);
                 println!("Optimized Size: {} bytes", stats.optimized_bytes);
@@ -2337,6 +3277,139 @@ fn main() -> Result<()> {
                 );
                 println!("Streams Compressed: {}", stats.streams_compressed);
                 println!("Dead Objects Pruned: {}", stats.objects_removed);
+                if stats.images_downsampled > 0 {
+                    println!("Images Downsampled: {}", stats.images_downsampled);
+                }
+                if stats.duplicates_consolidated > 0 {
+                    println!("Duplicates Consolidated: {}", stats.duplicates_consolidated);
+                }
+            }
+        }
+
+        Commands::Search {
+            target,
+            query,
+            regex,
+            case_sensitive,
+            whole_word,
+            all_sources,
+            recursive,
+            proximity_with,
+            max_distance,
+            build_index,
+            use_index,
+        } => {
+            if let Some(index_out) = build_index {
+                let index = build_folder_index(&target, recursive)?;
+                let json = index.to_json()?;
+                fs::write(&index_out, json)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "success",
+                            "documents": index.documents.len(),
+                            "terms": index.postings.len(),
+                            "output": index_out.to_string_lossy(),
+                        })
+                    );
+                } else if !cli.quiet {
+                    println!(
+                        "Indexed {} PDF(s) ({} unique terms) -> {}",
+                        index.documents.len(),
+                        index.postings.len(),
+                        index_out.display()
+                    );
+                }
+            } else if let Some(index_path) = use_index {
+                let json = fs::read_to_string(&index_path)?;
+                let index = FullTextIndex::from_json(&json)?;
+                let hits = index.search(&query);
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&hits)?);
+                } else if !cli.quiet {
+                    println!("Found {} indexed page hit(s)", hits.len());
+                    for h in &hits {
+                        println!("  {} (Page {})", h.doc_id, h.page_index + 1);
+                    }
+                }
+            } else if target.is_dir() {
+                let hits = search_folder(
+                    &target,
+                    recursive,
+                    &query,
+                    regex,
+                    case_sensitive,
+                    whole_word,
+                )?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&hits)?);
+                } else if !cli.quiet {
+                    println!(
+                        "Found {} match(es) across folder '{}'",
+                        hits.len(),
+                        target.display()
+                    );
+                    for h in &hits {
+                        println!(
+                            "  {} [Page {}]: {}",
+                            h.path.display(),
+                            h.match_info.page_index + 1,
+                            h.match_info.context_snippet
+                        );
+                    }
+                }
+            } else {
+                let doc = PdfDocument::load_from_file(&target)?;
+                if let Some(ref term_b) = proximity_with {
+                    let hits =
+                        search_proximity(&doc, &query, term_b, max_distance, case_sensitive)?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&hits)?);
+                    } else if !cli.quiet {
+                        println!("Found {} proximity match(es)", hits.len());
+                        for h in &hits {
+                            println!(
+                                "  [Page {}, distance {}]: {}",
+                                h.page_index + 1,
+                                h.word_distance,
+                                h.context_snippet
+                            );
+                        }
+                    }
+                } else if all_sources {
+                    let hits = search_document_all_sources(
+                        &doc,
+                        &query,
+                        regex,
+                        case_sensitive,
+                        whole_word,
+                    )?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&hits)?);
+                    } else if !cli.quiet {
+                        println!("Found {} match(es) across all sources", hits.len());
+                        for h in &hits {
+                            println!("  [{:?}] {}: {}", h.source, h.label, h.context_snippet);
+                        }
+                    }
+                } else {
+                    let hits = search_document_with_options(
+                        &doc,
+                        &query,
+                        regex,
+                        case_sensitive,
+                        whole_word,
+                    )?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&hits)?);
+                    } else if !cli.quiet {
+                        println!("Found {} match(es)", hits.len());
+                        for h in &hits {
+                            println!("  [Page {}]: {}", h.page_index + 1, h.context_snippet);
+                        }
+                    }
+                }
             }
         }
 
@@ -2352,35 +3425,61 @@ fn main() -> Result<()> {
 
             // Run document-level scripts if any
             let doc_scripts = get_document_javascript(&doc)?;
+            let scripts_count = doc_scripts.len();
             for (name, s) in doc_scripts {
                 execute_script(&mut ctx, &s)?;
-                if !cli.json {
+                if !cli.json && !cli.quiet {
                     println!("Executed document script '{}'", name);
                 }
             }
 
-            if let Some(code) = eval {
+            let eval_result = if let Some(code) = eval {
                 let res = execute_script(&mut ctx, &code)?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&res)?);
-                } else {
+                } else if !cli.quiet {
                     println!("Result: {:?}", res);
+                }
+                Some(res)
+            } else {
+                None
+            };
+
+            let calc_count = if calculate_all {
+                let count = execute_all_field_calculations(&mut ctx)?;
+                if !cli.json && !cli.quiet {
+                    println!("Calculated {} form field(s)", count);
+                }
+                Some(count)
+            } else {
+                None
+            };
+
+            if !cli.json && !cli.quiet {
+                for msg in &ctx.console_log {
+                    println!("[JS Console] {}", msg);
                 }
             }
 
-            if calculate_all {
-                let count = execute_all_field_calculations(&mut ctx)?;
-                println!("Calculated {} form field(s)", count);
-            }
-
-            for msg in &ctx.console_log {
-                println!("[JS Console] {}", msg);
-            }
-
-            if let Some(out_path) = output {
+            if let Some(ref out_path) = output {
                 ctx.sync_to_document(&mut doc)?;
-                doc.save_to_file(&out_path)?;
-                println!("Updated PDF saved to {}", out_path.display());
+                doc.save_to_file(out_path)?;
+                if !cli.json && !cli.quiet {
+                    println!("Updated PDF saved to {}", out_path.display());
+                }
+            }
+
+            if cli.json && eval_result.is_none() {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "success",
+                        "scripts_executed": scripts_count,
+                        "calculations_run": calc_count,
+                        "console_log": ctx.console_log,
+                        "output": output.as_ref().map(|p| p.to_string_lossy().to_string()),
+                    })
+                );
             }
         }
 
@@ -2406,11 +3505,13 @@ fn main() -> Result<()> {
 
             let doc = batch_scan_to_pdf(&images, &config)?;
             doc.save_to_file(&output)?;
-            println!(
-                "Processed {} scanned page(s) -> {}",
-                inputs.len(),
-                output.display()
-            );
+            if !cli.quiet {
+                println!(
+                    "Processed {} scanned page(s) -> {}",
+                    inputs.len(),
+                    output.display()
+                );
+            }
         }
 
         Commands::Print {
@@ -2419,67 +3520,138 @@ fn main() -> Result<()> {
             pages,
             booklet,
             nup,
+            submit,
+            printer,
+            copies,
         } => {
-            let doc = PdfDocument::load_from_file(&input)?;
-            let layout_mode = if booklet {
-                PrintLayoutMode::Booklet {
-                    binding: BookletBinding::LeftToRight,
-                    subset: ravpdf_tools::BookletSubset::BothSides,
+            if submit {
+                ravpdf_tools::submit_pdf_to_os_printer(&input, printer.as_deref(), copies)?;
+                if !cli.quiet {
+                    println!(
+                        "Submitted '{}' ({} copy/copies) to OS print spooler",
+                        input.display(),
+                        copies.max(1)
+                    );
                 }
-            } else if let Some(n) = nup {
-                let nup_count = match n {
-                    2 => NUpCount::TwoUp,
-                    4 => NUpCount::FourUp,
-                    6 => NUpCount::SixUp,
-                    9 => NUpCount::NineUp,
-                    16 => NUpCount::SixteenUp,
-                    _ => NUpCount::TwoUp,
+            }
+            if let Some(out_path) = output {
+                let doc = PdfDocument::load_from_file(&input)?;
+                let layout_mode = if booklet {
+                    PrintLayoutMode::Booklet {
+                        binding: BookletBinding::LeftToRight,
+                        subset: ravpdf_tools::BookletSubset::BothSides,
+                    }
+                } else if let Some(n) = nup {
+                    let nup_count = match n {
+                        2 => NUpCount::TwoUp,
+                        4 => NUpCount::FourUp,
+                        6 => NUpCount::SixUp,
+                        9 => NUpCount::NineUp,
+                        16 => NUpCount::SixteenUp,
+                        _ => NUpCount::TwoUp,
+                    };
+                    PrintLayoutMode::NUp {
+                        count: nup_count,
+                        order: NUpOrder::Horizontal,
+                        draw_border: true,
+                    }
+                } else {
+                    PrintLayoutMode::Standard
                 };
-                PrintLayoutMode::NUp {
-                    count: nup_count,
-                    order: NUpOrder::Horizontal,
-                    draw_border: true,
-                }
-            } else {
-                PrintLayoutMode::Standard
-            };
-            let config = PrintJobConfig {
-                page_range_str: pages,
-                layout_mode,
-                ..Default::default()
-            };
+                let config = PrintJobConfig {
+                    page_range_str: pages,
+                    layout_mode,
+                    ..Default::default()
+                };
 
-            let ps = generate_postscript(&doc, &config)?;
-            fs::write(&output, ps)?;
-            println!("PostScript print job written to {}", output.display());
+                let ps = generate_postscript(&doc, &config)?;
+                fs::write(&out_path, ps)?;
+                if !cli.quiet {
+                    println!("PostScript print job written to {}", out_path.display());
+                }
+            } else if !submit {
+                return Err(anyhow!(
+                    "Either --output <file.ps> or --submit is required for 'ravpdf print'"
+                ));
+            }
         }
 
-        Commands::Plugins {} => {
-            let mut registry = PluginRegistry::new();
-            let sample = Box::new(SampleWatermarkPlugin::new());
-            let permissions = [
-                PluginPermission::UiExtension,
-                PluginPermission::DocumentTransform,
-            ];
-            registry.register_plugin(sample, &permissions)?;
-
-            let plugins = registry.list_plugins();
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&plugins)?);
-            } else {
-                println!("=== Registered RavPDF Extensions ===");
-                for p in plugins {
-                    println!("ID: {}", p.manifest.id);
-                    println!("Name: {}", p.manifest.name);
+        Commands::Plugins {
+            wasm,
+            export,
+            args,
+            max_fuel,
+            max_memory_mb,
+        } => {
+            if let Some(wasm_path) = wasm {
+                let wasm_bytes = fs::read(&wasm_path)?;
+                let limits = ravpdf_tools::WasmExecutionLimits {
+                    max_fuel,
+                    max_memory_bytes: max_memory_mb.saturating_mul(1024 * 1024),
+                };
+                let runtime = ravpdf_tools::WasmPluginRuntime::from_bytes(&wasm_bytes, limits)?;
+                let result = if let Some(arg_str) = args {
+                    let parts: Vec<&str> = arg_str.split(',').map(str::trim).collect();
+                    if parts.len() != 2 {
+                        return Err(anyhow!(
+                            "--args expects exactly two comma-separated i32 values (e.g. '19,23')"
+                        ));
+                    }
+                    let a: i32 = parts[0]
+                        .parse()
+                        .map_err(|_| anyhow!("Invalid i32 argument '{}'", parts[0]))?;
+                    let b: i32 = parts[1]
+                        .parse()
+                        .map_err(|_| anyhow!("Invalid i32 argument '{}'", parts[1]))?;
+                    runtime.call_i32_i32_to_i32(&export, a, b)?
+                } else {
+                    runtime.call_i32(&export)?
+                };
+                if cli.json {
                     println!(
-                        "Version: {} (Min RavPDF: {})",
-                        p.manifest.version, p.manifest.min_ravpdf_version
+                        "{}",
+                        serde_json::json!({
+                            "status": "success",
+                            "wasm": wasm_path.display().to_string(),
+                            "export": export,
+                            "result": result,
+                        })
                     );
-                    println!("Author: {}", p.manifest.author);
-                    println!("Description: {}", p.manifest.description);
-                    println!("Enabled: {}", p.enabled);
-                    println!("Permissions: {:?}", p.granted_permissions);
-                    println!("------------------------------------");
+                } else if !cli.quiet {
+                    println!(
+                        "WASM '{}' -> {}() = {}",
+                        wasm_path.display(),
+                        export,
+                        result
+                    );
+                }
+            } else {
+                let mut registry = PluginRegistry::new();
+                let sample = Box::new(SampleWatermarkPlugin::new());
+                let permissions = [
+                    PluginPermission::UiExtension,
+                    PluginPermission::DocumentTransform,
+                ];
+                registry.register_plugin(sample, &permissions)?;
+
+                let plugins = registry.list_plugins();
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&plugins)?);
+                } else if !cli.quiet {
+                    println!("=== Registered RavPDF Extensions ===");
+                    for p in plugins {
+                        println!("ID: {}", p.manifest.id);
+                        println!("Name: {}", p.manifest.name);
+                        println!(
+                            "Version: {} (Min RavPDF: {})",
+                            p.manifest.version, p.manifest.min_ravpdf_version
+                        );
+                        println!("Author: {}", p.manifest.author);
+                        println!("Description: {}", p.manifest.description);
+                        println!("Enabled: {}", p.enabled);
+                        println!("Permissions: {:?}", p.granted_permissions);
+                        println!("------------------------------------");
+                    }
                 }
             }
         }
@@ -2503,7 +3675,7 @@ fn main() -> Result<()> {
                             "output": output.to_string_lossy(),
                         })
                     );
-                } else {
+                } else if !cli.quiet {
                     println!("Exported form data ({:?}) to {}", fmt, output.display());
                 }
             }
@@ -2536,7 +3708,7 @@ fn main() -> Result<()> {
                             "output": output.to_string_lossy(),
                         })
                     );
-                } else {
+                } else if !cli.quiet {
                     println!(
                         "Imported {} form field(s) ({:?}) -> {}",
                         updated,
@@ -2582,7 +3754,7 @@ fn main() -> Result<()> {
                             "output": output.to_string_lossy(),
                         })
                     );
-                } else {
+                } else if !cli.quiet {
                     println!(
                         "Auto-detected and applied {} form field(s) -> {}",
                         detected_count,
@@ -2625,7 +3797,7 @@ fn main() -> Result<()> {
                             "output": output.to_string_lossy(),
                         })
                     );
-                } else {
+                } else if !cli.quiet {
                     println!(
                         "Applied {:?} tab order and saved to {}",
                         tab_order,
@@ -2716,7 +3888,7 @@ fn main() -> Result<()> {
                             "output": output.to_string_lossy(),
                         })
                     );
-                } else {
+                } else if !cli.quiet {
                     println!(
                         "Embedded rich media annotation ({:?}) on page {} -> {}",
                         annot_id,
@@ -2767,7 +3939,7 @@ fn main() -> Result<()> {
                         })
                         .collect();
                     println!("{}", serde_json::to_string_pretty(&json)?);
-                } else {
+                } else if !cli.quiet {
                     println!(
                         "=== Rich Media Annotations (Total: {}) ===",
                         all_media.len()
@@ -2798,7 +3970,9 @@ fn main() -> Result<()> {
                 if let Some(target) = annots.get(index) {
                     if let Some(bytes) = extract_rich_media_content(&doc, target.id)? {
                         fs::write(&output, bytes)?;
-                        println!("Extracted media stream to {}", output.display());
+                        if !cli.quiet {
+                            println!("Extracted media stream to {}", output.display());
+                        }
                     } else {
                         eprintln!("Error: Annotation does not contain an embedded stream (may be external URL)");
                         std::process::exit(1);
@@ -2868,7 +4042,7 @@ fn main() -> Result<()> {
                             "output": output.to_string_lossy(),
                         })
                     );
-                } else {
+                } else if !cli.quiet {
                     println!(
                         "Embedded 3D model ({:?}) annotation ({:?}) on page {} -> {}",
                         fmt,
@@ -2916,7 +4090,7 @@ fn main() -> Result<()> {
                         })
                         .collect();
                     println!("{}", serde_json::to_string_pretty(&json)?);
-                } else {
+                } else if !cli.quiet {
                     println!("=== 3D Annotations (Total: {}) ===", all_3d.len());
                     for (p, a) in all_3d {
                         println!(
@@ -2939,11 +4113,13 @@ fn main() -> Result<()> {
                 if let Some(target) = annots.get(index) {
                     if let Some(bytes) = extract_3d_stream(&doc, target.id)? {
                         fs::write(&output, &bytes)?;
-                        println!(
-                            "Extracted 3D stream ({} bytes) to {}",
-                            bytes.len(),
-                            output.display()
-                        );
+                        if !cli.quiet {
+                            println!(
+                                "Extracted 3D stream ({} bytes) to {}",
+                                bytes.len(),
+                                output.display()
+                            );
+                        }
                     } else {
                         eprintln!("Error: 3D stream not found on annotation");
                         std::process::exit(1);
@@ -2977,7 +4153,7 @@ fn main() -> Result<()> {
                     actions: seq.actions,
                 };
 
-                if !cli.json {
+                if !cli.json && !cli.quiet {
                     println!("=== Action Wizard Batch Runner ===");
                     println!("Sequence: \"{}\"", seq.name);
                     println!("Description: {}", seq.description);
@@ -2992,7 +4168,7 @@ fn main() -> Result<()> {
                     &job,
                     None,
                     Some(&|current, total, file| {
-                        if !cli.json {
+                        if !cli.json && !cli.quiet {
                             let fname = file.file_name().and_then(|n| n.to_str()).unwrap_or("?");
                             println!("[{}/{}] Processing: {}", current, total, fname);
                         }
@@ -3001,7 +4177,7 @@ fn main() -> Result<()> {
 
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&result)?);
-                } else {
+                } else if !cli.quiet {
                     println!("\n=== Execution Summary ===");
                     println!("Total Files: {}", result.total_files);
                     println!("Succeeded: {}", result.successful_files);
@@ -3045,7 +4221,7 @@ fn main() -> Result<()> {
                             "output": output.to_string_lossy(),
                         })
                     );
-                } else {
+                } else if !cli.quiet {
                     println!(
                         "Saved \"{}\" template recipe to {}",
                         template.name,
@@ -3091,7 +4267,7 @@ fn main() -> Result<()> {
 
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&result)?);
-            } else {
+            } else if !cli.quiet {
                 println!("Successfully performed OCR on '{}'", input.display());
                 println!("  Processed pages: {}", result.pages.len());
                 println!("  Total words recognized: {}", result.total_words);
@@ -3117,6 +4293,10 @@ fn main() -> Result<()> {
             certify,
             permission,
             ltv,
+            p12,
+            export_p12,
+            p12_password,
+            tsa_url,
         } => {
             let doc = PdfDocument::load_from_file(&input)?;
             let curr_page = page.saturating_sub(1);
@@ -3125,7 +4305,16 @@ fn main() -> Result<()> {
             } else {
                 None
             };
-            let digital_id = DigitalId::generate(&signer, &org, &email, 365)?;
+            let digital_id = if let Some(ref p12_path) = p12 {
+                let bytes = fs::read(p12_path)?;
+                DigitalId::from_rfc7292_pkcs12(&bytes, &p12_password)?
+            } else {
+                DigitalId::generate(&signer, &org, &email, 365)?
+            };
+            if let Some(ref out_p12) = export_p12 {
+                let p12_bytes = digital_id.to_rfc7292_pkcs12(&p12_password)?;
+                fs::write(out_p12, p12_bytes)?;
+            }
 
             let doc_mdp_perm = match permission.to_ascii_lowercase().as_str() {
                 "form-filling" | "forms" => DocMdpPermission::FormFilling,
@@ -3137,7 +4326,7 @@ fn main() -> Result<()> {
                 field_name: "Signature1".to_string(),
                 reason: reason.clone(),
                 location: location.clone(),
-                contact_info: Some(email.clone()),
+                contact_info: Some(digital_id.email.clone()),
                 rect,
                 is_certification: certify,
                 certification_permission: if certify { Some(doc_mdp_perm) } else { None },
@@ -3147,12 +4336,22 @@ fn main() -> Result<()> {
             let signed_bytes = sign_pdf_document_advanced(doc, curr_page, &digital_id, &opts)?;
             fs::write(&output, &signed_bytes)?;
 
+            let mut tsr_output: Option<String> = None;
+            if let Some(ref url) = tsa_url {
+                use sha2::{Digest, Sha256};
+                let digest: [u8; 32] = Sha256::digest(&signed_bytes).into();
+                let tsr = ltv_client::request_rfc3161_timestamp(url, &digest, None, 15)?;
+                let tsr_path = output.with_extension("tsr");
+                fs::write(&tsr_path, tsr)?;
+                tsr_output = Some(tsr_path.display().to_string());
+            }
+
             if cli.json {
                 let info = serde_json::json!({
                     "status": "success",
-                    "signer": signer,
-                    "organization": org,
-                    "email": email,
+                    "signer": digital_id.common_name,
+                    "organization": digital_id.organization,
+                    "email": digital_id.email,
                     "reason": reason,
                     "location": location,
                     "page": page,
@@ -3160,16 +4359,19 @@ fn main() -> Result<()> {
                     "is_certification": certify,
                     "certification_permission": if certify { Some(doc_mdp_perm.description()) } else { None },
                     "has_ltv": ltv,
+                    "p12_imported": p12.is_some(),
+                    "p12_exported": export_p12.as_ref().map(|p| p.display().to_string()),
+                    "tsa_response": tsr_output,
                     "output": output.display().to_string(),
                 });
                 println!("{}", serde_json::to_string_pretty(&info)?);
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Successfully digitally signed document '{}'",
                     input.display()
                 );
-                println!("  Signer: {}", signer);
-                println!("  Organization: {}", org);
+                println!("  Signer: {}", digital_id.common_name);
+                println!("  Organization: {}", digital_id.organization);
                 println!("  Reason: {}", reason);
                 println!("  Location: {}", location);
                 println!(
@@ -3197,9 +4399,15 @@ fn main() -> Result<()> {
         } => {
             let mut doc = PdfDocument::load_from_file(&input)?;
             let p_enum = match profile.to_lowercase().as_str() {
+                "pdfa1b" | "pdfa-1b" | "pdf/a-1b" => PreflightProfile::PdfA1b,
                 "print" | "printproduction" => PreflightProfile::PrintProduction,
                 "quality" | "generalquality" => PreflightProfile::GeneralQuality,
-                _ => PreflightProfile::PdfA1b,
+                _ => {
+                    return Err(anyhow!(
+                        "Unknown preflight profile '{}'. Expected one of: pdfa1b, print, quality",
+                        profile
+                    ));
+                }
             };
 
             let report = run_preflight(&doc, p_enum);
@@ -3219,7 +4427,7 @@ fn main() -> Result<()> {
                     val["fixup_applied"] = serde_json::Value::String(s.clone());
                 }
                 println!("{}", serde_json::to_string_pretty(&val)?);
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Preflight Audit for '{}' [{}]",
                     input.display(),
@@ -3244,6 +4452,10 @@ fn main() -> Result<()> {
                 if let Some(ref s) = fixup_summary {
                     println!("\n  Fixups applied: {}", s);
                 }
+            }
+
+            if !report.is_compliant {
+                std::process::exit(1);
             }
         }
 
@@ -3280,7 +4492,7 @@ fn main() -> Result<()> {
                         "output": output.display().to_string(),
                     });
                     println!("{}", serde_json::to_string_pretty(&info)?);
-                } else {
+                } else if !cli.quiet {
                     println!(
                         "Successfully embedded Output Intent in '{}'",
                         input.display()
@@ -3298,7 +4510,7 @@ fn main() -> Result<()> {
 
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&intents)?);
-                } else {
+                } else if !cli.quiet {
                     println!("Output Intents in '{}':", input.display());
                     if intents.is_empty() {
                         println!("  (No output intents configured)");
@@ -3332,7 +4544,7 @@ fn main() -> Result<()> {
                         "output": output.display().to_string(),
                     });
                     println!("{}", serde_json::to_string_pretty(&info)?);
-                } else {
+                } else if !cli.quiet {
                     println!("Converted document colors for '{}'", input.display());
                     println!("  Target Color Space: {}", target);
                     println!("  Modified Content Streams: {}", modified);
@@ -3376,7 +4588,7 @@ fn main() -> Result<()> {
                         "output": output.display().to_string(),
                     });
                     println!("{}", serde_json::to_string_pretty(&res)?);
-                } else {
+                } else if !cli.quiet {
                     println!("Added prepress printer marks to '{}'", input.display());
                     println!("  Pages Marked: {}", pages_marked);
                     println!(
@@ -3393,7 +4605,7 @@ fn main() -> Result<()> {
 
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&inks)?);
-                } else {
+                } else if !cli.quiet {
                     println!("Document Ink Plates in '{}':", input.display());
                     for (i, ink) in inks.iter().enumerate() {
                         let kind = if ink.is_spot {
@@ -3430,7 +4642,7 @@ fn main() -> Result<()> {
 
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&rep)?);
-                } else {
+                } else if !cli.quiet {
                     println!("Flattened document transparency in '{}'", input.display());
                     println!("  ExtGState Flattened: {}", rep.extgstate_flattened);
                     println!("  Transparency Groups Removed: {}", rep.groups_removed);
@@ -3464,7 +4676,7 @@ fn main() -> Result<()> {
                             "output": out.display().to_string(),
                         });
                         println!("{}", serde_json::to_string_pretty(&res)?);
-                    } else {
+                    } else if !cli.quiet {
                         println!("Configured trap preset in '{}'", input.display());
                         println!("  Name: {}", preset.name);
                         println!(
@@ -3477,7 +4689,7 @@ fn main() -> Result<()> {
                     let presets = get_trap_presets(&doc);
                     if cli.json {
                         println!("{}", serde_json::to_string_pretty(&presets)?);
-                    } else {
+                    } else if !cli.quiet {
                         println!("Trap Presets in '{}':", input.display());
                         for (i, p) in presets.iter().enumerate() {
                             println!(
@@ -3499,24 +4711,17 @@ fn main() -> Result<()> {
                 output,
                 format,
                 icc,
+                with_pdfua,
             } => {
                 let mut doc = PdfDocument::load_from_file(&input)?;
-                let std_enum = match format.to_lowercase().replace(['-', '/'], "").as_str() {
-                    "pdfa1b" | "a1b" => StandardFormat::PdfA1b,
-                    "pdfa2b" | "a2b" => StandardFormat::PdfA2b,
-                    "pdfa3b" | "a3b" => StandardFormat::PdfA3b,
-                    "pdfx1a" | "x1a" => StandardFormat::PdfX1a,
-                    "pdfx3" | "x3" => StandardFormat::PdfX3,
-                    "pdfx4" | "x4" => StandardFormat::PdfX4,
-                    "pdfe1" | "e1" => StandardFormat::PdfE1,
-                    _ => StandardFormat::PdfA1b,
-                };
+                let std_enum = parse_standard_format(&format)?;
 
                 let icc_enum = match icc.to_lowercase().as_str() {
                     "swop" => StandardIccProfile::USWebCoatedSWOP,
                     "fogra39" | "fogra" => StandardIccProfile::FOGRA39,
                     "gracol" => StandardIccProfile::GRACoL2006,
                     "japancolor" | "japan" => StandardIccProfile::JapanColor2001Coated,
+                    _ if std_enum.is_pdf_x() => StandardIccProfile::USWebCoatedSWOP,
                     _ => StandardIccProfile::SRgb,
                 };
 
@@ -3526,12 +4731,16 @@ fn main() -> Result<()> {
                     ..Default::default()
                 };
 
-                let rep = convert_to_standard(&mut doc, &cfg)?;
+                let rep = if with_pdfua {
+                    convert_to_pdfa_and_pdfua(&mut doc, &cfg, "Accessible Document", "en-US")?
+                } else {
+                    convert_to_standard(&mut doc, &cfg)?
+                };
                 doc.save_to_file(&output)?;
 
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&rep)?);
-                } else {
+                } else if !cli.quiet {
                     println!(
                         "Converted document to standard '{}'",
                         std_enum.display_name()
@@ -3547,24 +4756,23 @@ fn main() -> Result<()> {
                 }
             }
 
-            StandardsCommands::Validate { input, format } => {
+            StandardsCommands::Validate {
+                input,
+                format,
+                with_pdfua,
+            } => {
                 let doc = PdfDocument::load_from_file(&input)?;
-                let std_enum = match format.to_lowercase().replace(['-', '/'], "").as_str() {
-                    "pdfa1b" | "a1b" => StandardFormat::PdfA1b,
-                    "pdfa2b" | "a2b" => StandardFormat::PdfA2b,
-                    "pdfa3b" | "a3b" => StandardFormat::PdfA3b,
-                    "pdfx1a" | "x1a" => StandardFormat::PdfX1a,
-                    "pdfx3" | "x3" => StandardFormat::PdfX3,
-                    "pdfx4" | "x4" => StandardFormat::PdfX4,
-                    "pdfe1" | "e1" => StandardFormat::PdfE1,
-                    _ => StandardFormat::PdfA1b,
-                };
+                let std_enum = parse_standard_format(&format)?;
 
-                let rep = validate_standard_compliance(&doc, std_enum);
+                let rep = if with_pdfua {
+                    validate_pdfa_and_pdfua(&doc, std_enum)
+                } else {
+                    validate_standard_compliance(&doc, std_enum)
+                };
 
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&rep)?);
-                } else {
+                } else if !cli.quiet {
                     let status = if rep.is_compliant {
                         "COMPLIANT"
                     } else {
@@ -3616,7 +4824,7 @@ fn main() -> Result<()> {
                     "spans": json_spans,
                 });
                 println!("{}", serde_json::to_string_pretty(&json)?);
-            } else {
+            } else if !cli.quiet {
                 println!("=== Extracted Text Spans (Page {}) ===", page);
                 println!("Found {} text spans:", spans.len());
                 for (i, span) in spans.iter().enumerate() {
@@ -3678,7 +4886,7 @@ fn main() -> Result<()> {
                     "replacements_count": count,
                 });
                 println!("{}", serde_json::to_string_pretty(&json)?);
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Replaced {} occurrence(s) of '{}' with '{}' on page {}.",
                     count, find, replace, page
@@ -3715,7 +4923,7 @@ fn main() -> Result<()> {
                     "page_count": count,
                 });
                 println!("{}", serde_json::to_string_pretty(&json)?);
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Generated {} page(s) PDF document from Markdown: {}",
                     count,
@@ -3769,7 +4977,7 @@ fn main() -> Result<()> {
                     })
                     .collect();
                 println!("{}", serde_json::to_string_pretty(&json_items)?);
-            } else {
+            } else if !cli.quiet {
                 println!("=== RavPDF Page Images ({}) ===", all_page_images.len());
                 for (p, im) in &all_page_images {
                     println!(
@@ -3882,7 +5090,7 @@ fn main() -> Result<()> {
                     "deleted": delete,
                 });
                 println!("{}", serde_json::to_string_pretty(&json)?);
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Successfully updated image '/{}' on page {} -> {}",
                     name,
@@ -3944,7 +5152,7 @@ fn main() -> Result<()> {
                     "object_id": format!("{} {} R", stamp_id.number, stamp_id.generation),
                 });
                 println!("{}", serde_json::to_string_pretty(&json)?);
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Applied '{}' stamp on page {} -> {}",
                     s_type.label(),
@@ -3972,7 +5180,7 @@ fn main() -> Result<()> {
                     let name_b = modified.file_name().unwrap_or_default().to_string_lossy();
                     let rep_doc = generate_comparison_pdf_report(&report, &name_a, &name_b)?;
                     rep_doc.save_to_file(out_path)?;
-                    if !cli.json {
+                    if !cli.json && !cli.quiet {
                         println!("Comparison report PDF generated: {}", out_path.display());
                     }
                 } else if out_path
@@ -3981,17 +5189,24 @@ fn main() -> Result<()> {
                 {
                     let json = serde_json::to_string_pretty(&report)?;
                     fs::write(out_path, json)?;
-                    if !cli.json {
+                    if !cli.json && !cli.quiet {
                         println!("Comparison report JSON saved: {}", out_path.display());
                     }
+                } else {
+                    return Err(anyhow!(
+                        "Unsupported comparison output extension for '{}'. Expected .pdf or .json",
+                        out_path.display()
+                    ));
                 }
             }
 
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
-            } else if output.as_ref().map_or(true, |p| {
-                !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
-            }) {
+            } else if !cli.quiet
+                && output.as_ref().map_or(true, |p| {
+                    !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+                })
+            {
                 println!("=== RavPDF Document Comparison ===");
                 println!("Original: {}", original.display());
                 println!("Modified: {}", modified.display());
@@ -4032,7 +5247,7 @@ fn main() -> Result<()> {
                     "files": saved.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
                 });
                 println!("{}", serde_json::to_string_pretty(&json)?);
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Extracted {} images into '{}'",
                     saved.len(),
@@ -4045,6 +5260,7 @@ fn main() -> Result<()> {
             input,
             output,
             title,
+            dpi,
         } => {
             let ext = input
                 .extension()
@@ -4071,15 +5287,33 @@ fn main() -> Result<()> {
                 }
                 "docx" | "doc" => {
                     let bytes = fs::read(&input)?;
-                    ravpdf_tools::import_docx_from_bytes(&bytes, &ravpdf_tools::OfficeImportOptions::default())?
+                    ravpdf_tools::import_docx_from_bytes(
+                        &bytes,
+                        &ravpdf_tools::OfficeImportOptions::default(),
+                    )?
                 }
                 "xlsx" | "xls" => {
                     let bytes = fs::read(&input)?;
-                    ravpdf_tools::import_xlsx_from_bytes(&bytes, &ravpdf_tools::OfficeImportOptions::default())?
+                    ravpdf_tools::import_xlsx_from_bytes(
+                        &bytes,
+                        &ravpdf_tools::OfficeImportOptions::default(),
+                    )?
                 }
                 "pptx" | "ppt" => {
                     let bytes = fs::read(&input)?;
-                    ravpdf_tools::import_pptx_from_bytes(&bytes, &ravpdf_tools::OfficeImportOptions::default())?
+                    ravpdf_tools::import_pptx_from_bytes(
+                        &bytes,
+                        &ravpdf_tools::OfficeImportOptions::default(),
+                    )?
+                }
+                "svg" => {
+                    let bytes = fs::read(&input)?;
+                    ravpdf_tools::create_pdf_from_svg(&bytes, dpi)?
+                }
+                "html" | "htm" => {
+                    let content = fs::read_to_string(&input)?;
+                    let opts = TextPdfOptions::default();
+                    ravpdf_tools::create_pdf_from_html(&content, &opts)?
                 }
                 _ => {
                     let content = fs::read_to_string(&input)?;
@@ -4098,7 +5332,7 @@ fn main() -> Result<()> {
                     "status": "success",
                 });
                 println!("{}", serde_json::to_string_pretty(&json)?);
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Converted '{}' -> '{}' ({} pages)",
                     input.display(),
@@ -4110,21 +5344,12 @@ fn main() -> Result<()> {
 
         Commands::Validate { input, standard } => {
             let doc = PdfDocument::load_from_file(&input)?;
-            let std_enum = match standard.to_lowercase().replace('-', "").as_str() {
-                "pdfa1b" | "a1b" => StandardFormat::PdfA1b,
-                "pdfa2b" | "a2b" => StandardFormat::PdfA2b,
-                "pdfa3b" | "a3b" => StandardFormat::PdfA3b,
-                "pdfx1a" | "x1a" => StandardFormat::PdfX1a,
-                "pdfx3" | "x3" => StandardFormat::PdfX3,
-                "pdfx4" | "x4" => StandardFormat::PdfX4,
-                "pdfe1" | "e1" => StandardFormat::PdfE1,
-                _ => StandardFormat::PdfA1b,
-            };
+            let std_enum = parse_standard_format(&standard)?;
             let rep = validate_standard_compliance(&doc, std_enum);
 
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
-            } else {
+            } else if !cli.quiet {
                 let status = if rep.is_compliant {
                     "COMPLIANT"
                 } else {
@@ -4139,6 +5364,10 @@ fn main() -> Result<()> {
                 for c in &rep.checks {
                     println!("[{}] {} (Passed: {})", c.code, c.description, c.passed);
                 }
+            }
+
+            if !rep.is_compliant {
+                std::process::exit(1);
             }
         }
 
@@ -4239,7 +5468,7 @@ fn main() -> Result<()> {
                     "object_id": format!("{} {} R", obj_id.number, obj_id.generation),
                 });
                 println!("{}", serde_json::to_string_pretty(&json)?);
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Added shape '{}' on page {} -> {}",
                     shape,
@@ -4299,7 +5528,7 @@ fn main() -> Result<()> {
                     "object_id": format!("{} {} R", obj_id.number, obj_id.generation),
                 });
                 println!("{}", serde_json::to_string_pretty(&json)?);
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Added freehand ink on page {} -> {}",
                     page,
@@ -4345,7 +5574,7 @@ fn main() -> Result<()> {
                     "erased": erased_any,
                 });
                 println!("{}", serde_json::to_string_pretty(&json)?);
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Erased ink strokes at ({}, {}) on page {} (modified: {}) -> {}",
                     x,
@@ -4402,7 +5631,7 @@ fn main() -> Result<()> {
                     "object_id": format!("{} {} R", obj_id.number, obj_id.generation),
                 });
                 println!("{}", serde_json::to_string_pretty(&json)?);
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Added callout '{}' on page {} -> {}",
                     text,
@@ -4450,7 +5679,7 @@ fn main() -> Result<()> {
                     "object_id": format!("{} {} R", obj_id.number, obj_id.generation),
                 });
                 println!("{}", serde_json::to_string_pretty(&json)?);
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Added typewriter text '{}' on page {} -> {}",
                     text,
@@ -4509,7 +5738,7 @@ fn main() -> Result<()> {
                     "object_id": format!("{} {} R", obj_id.number, obj_id.generation),
                 });
                 println!("{}", serde_json::to_string_pretty(&json)?);
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Added '{}' annotation on page {} -> {}",
                     annot_type,
@@ -4532,10 +5761,18 @@ fn main() -> Result<()> {
             let total_source = source.page_count();
 
             if target_page == 0 || target_page > total_target {
-                return Err(anyhow!("Target page {} out of range (1..={})", target_page, total_target));
+                return Err(anyhow!(
+                    "Target page {} out of range (1..={})",
+                    target_page,
+                    total_target
+                ));
             }
             if source_page == 0 || source_page > total_source {
-                return Err(anyhow!("Source page {} out of range (1..={})", source_page, total_source));
+                return Err(anyhow!(
+                    "Source page {} out of range (1..={})",
+                    source_page,
+                    total_source
+                ));
             }
 
             replace_page(&mut target, target_page - 1, &source, source_page - 1)?;
@@ -4551,7 +5788,7 @@ fn main() -> Result<()> {
                         "output": output.to_string_lossy(),
                     })
                 );
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Replaced page {} with page {} from '{}' -> {}",
                     target_page,
@@ -4598,7 +5835,7 @@ fn main() -> Result<()> {
                         "output": output.to_string_lossy(),
                     })
                 );
-            } else {
+            } else if !cli.quiet {
                 println!(
                     "Inserted {} page(s) at position {} -> {}",
                     count.len(),
@@ -4615,7 +5852,7 @@ fn main() -> Result<()> {
 
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&dests)?);
-                } else {
+                } else if !cli.quiet {
                     println!("=== Named Destinations ({}) ===", dests.len());
                     for (i, d) in dests.iter().enumerate() {
                         let page_str = format!("Page {}", d.page_index + 1);
@@ -4661,7 +5898,7 @@ fn main() -> Result<()> {
                             "output": output.to_string_lossy(),
                         })
                     );
-                } else {
+                } else if !cli.quiet {
                     println!(
                         "Added named destination '{}' on page {} -> {}",
                         name,
@@ -4690,7 +5927,7 @@ fn main() -> Result<()> {
                             "output": output.to_string_lossy(),
                         })
                     );
-                } else {
+                } else if !cli.quiet {
                     println!(
                         "Removed named destination '{}' (found: {}) -> {}",
                         name,
@@ -4724,10 +5961,9 @@ fn main() -> Result<()> {
                     _ => PageBoxType::MediaBox,
                 };
 
-                let coords = rect
-                    .as_deref()
-                    .and_then(parse_rect)
-                    .ok_or_else(|| anyhow!("--rect 'x1,y1,x2,y2' is required when setting a page box"))?;
+                let coords = rect.as_deref().and_then(parse_rect).ok_or_else(|| {
+                    anyhow!("--rect 'x1,y1,x2,y2' is required when setting a page box")
+                })?;
 
                 set_page_box(&mut doc, page_idx, box_type, coords)?;
 
@@ -4746,7 +5982,7 @@ fn main() -> Result<()> {
                             "output": out_path.to_string_lossy(),
                         })
                     );
-                } else {
+                } else if !cli.quiet {
                     println!(
                         "Set {:?} on page {} to {:?} -> {}",
                         box_type,
@@ -4759,7 +5995,7 @@ fn main() -> Result<()> {
                 let boxes = get_page_boxes(&doc, page_idx)?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&boxes)?);
-                } else {
+                } else if !cli.quiet {
                     println!("=== Page {} Boundary Boxes ===", page);
                     println!("MediaBox: {:?}", boxes.media_box);
                     println!("CropBox:  {:?}", boxes.crop_box);
@@ -4769,9 +6005,387 @@ fn main() -> Result<()> {
                 }
             }
         }
+
+        Commands::ShapeText { font, text, size } => {
+            let font_bytes = fs::read(&font)?;
+            let run = ravpdf_tools::shape_text_run(&font_bytes, &text, size)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&run)?);
+            } else if !cli.quiet {
+                println!(
+                    "Shaped {} glyph(s) (upem={}, rtl={}, advance={:.2}pt)",
+                    run.glyphs.len(),
+                    run.units_per_em,
+                    run.is_rtl,
+                    run.total_x_advance
+                );
+                for g in &run.glyphs {
+                    println!(
+                        "  gid={} cluster={} adv=({:.2}, {:.2}) off=({:.2}, {:.2})",
+                        g.glyph_id, g.cluster, g.x_advance, g.y_advance, g.x_offset, g.y_offset
+                    );
+                }
+            }
+        }
+
+        Commands::RenderBatch {
+            input,
+            output_dir,
+            pages,
+            dpi,
+        } => {
+            let doc = PdfDocument::load_from_file(&input)?;
+            fs::create_dir_all(&output_dir)?;
+            let total = doc.page_count();
+            let sel = parse_page_selection(&pages)?;
+            let indices: Vec<usize> = (0..total).filter(|&i| sel.matches_page(i)).collect();
+            let opts = ravpdf_render::RenderOptions {
+                zoom: (dpi / 72.0).clamp(0.25, 33.33),
+                rotation: 0,
+                background_color: ravpdf_render::Color::WHITE,
+                hidden_ocgs: std::collections::HashSet::new(),
+            };
+            let rendered = ravpdf_render::render_pages_parallel(&doc, &indices, &opts);
+            let mut count = 0usize;
+            for (idx, res) in rendered {
+                let pm = res?;
+                let png = ravpdf_render::pixmap_to_png(&pm)?;
+                let out_file = output_dir.join(format!("page_{}.png", idx + 1));
+                fs::write(&out_file, png)?;
+                count += 1;
+            }
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "success",
+                        "rendered_pages": count,
+                        "output_dir": output_dir.display().to_string(),
+                    })
+                );
+            } else if !cli.quiet {
+                println!(
+                    "Rendered {} page(s) in parallel to '{}'",
+                    count,
+                    output_dir.display()
+                );
+            }
+        }
+
+        Commands::Ltv { action } => match action {
+            LtvCommands::TimestampReq {
+                input,
+                output,
+                nonce,
+            } => {
+                use sha2::{Digest, Sha256};
+                let bytes = fs::read(&input)?;
+                let digest: [u8; 32] = Sha256::digest(&bytes).into();
+                let req = ltv_client::build_rfc3161_timestamp_req(&digest, nonce, true)?;
+                fs::write(&output, &req)?;
+                if !cli.quiet {
+                    println!(
+                        "Wrote RFC 3161 TimeStampReq ({} bytes) to {}",
+                        req.len(),
+                        output.display()
+                    );
+                }
+            }
+            LtvCommands::Timestamp {
+                url,
+                input,
+                output,
+                timeout,
+            } => {
+                use sha2::{Digest, Sha256};
+                let bytes = fs::read(&input)?;
+                let digest: [u8; 32] = Sha256::digest(&bytes).into();
+                let resp = ltv_client::request_rfc3161_timestamp(&url, &digest, None, timeout)?;
+                fs::write(&output, &resp)?;
+                if !cli.quiet {
+                    println!(
+                        "Saved RFC 3161 TimeStampResp ({} bytes) to {}",
+                        resp.len(),
+                        output.display()
+                    );
+                }
+            }
+            LtvCommands::FetchCrl {
+                url,
+                output,
+                timeout,
+            } => {
+                let crl = ltv_client::fetch_crl_der(&url, timeout)?;
+                fs::write(&output, &crl)?;
+                if !cli.quiet {
+                    println!("Saved CRL ({} bytes) to {}", crl.len(), output.display());
+                }
+            }
+            LtvCommands::Ocsp {
+                url,
+                request,
+                output,
+                timeout,
+            } => {
+                let req_der = fs::read(&request)?;
+                let resp = ltv_client::post_ocsp_request(&url, &req_der, timeout)?;
+                fs::write(&output, &resp)?;
+                if !cli.quiet {
+                    println!(
+                        "Saved OCSPResponse ({} bytes) to {}",
+                        resp.len(),
+                        output.display()
+                    );
+                }
+            }
+        },
+
+        Commands::ReviewEmail {
+            from,
+            to,
+            subject,
+            body,
+            attach,
+            output_eml,
+            smtp_host,
+            smtp_port,
+            smtp_user,
+            smtp_pass,
+        } => {
+            let attachment = if let Some(ref p) = attach {
+                let name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("document.pdf")
+                    .to_string();
+                let data = fs::read(p)?;
+                Some((name, data))
+            } else {
+                None
+            };
+            let attach_ref = attachment.as_ref().map(|(n, b)| (n.as_str(), b.clone()));
+            let msg =
+                ravpdf_tools::build_review_email_message(&from, &to, &subject, &body, attach_ref)?;
+            if let Some(eml_path) = output_eml {
+                fs::write(&eml_path, msg.formatted())?;
+                if !cli.quiet {
+                    println!("Wrote RFC 5322 review email to {}", eml_path.display());
+                }
+            } else if let Some(host) = smtp_host {
+                let cfg = ravpdf_tools::ReviewEmailConfig {
+                    smtp_host: host,
+                    smtp_port,
+                    username: smtp_user,
+                    password: smtp_pass,
+                    from_address: from,
+                };
+                ravpdf_tools::send_review_email(&cfg, &msg)?;
+                if !cli.quiet {
+                    println!("Sent review email to {}", to);
+                }
+            } else {
+                return Err(anyhow!(
+                    "Either --output-eml <path> or --smtp-host <host> is required"
+                ));
+            }
+        }
+
+        Commands::Rc4Legacy {
+            key_hex,
+            input,
+            output,
+            obj,
+            r#gen,
+        } => {
+            if !cli.quiet {
+                eprintln!(
+                    "Warning: RC4 is cryptographically weak and provided strictly for legacy PDF interoperability (FR-14.6, FR-14.7)."
+                );
+            }
+            let raw_key = parse_hex_bytes(&key_hex)?;
+            let eff_key = if let Some(obj_num) = obj {
+                derive_object_key_rc4(&raw_key, obj_num, r#gen)
+            } else {
+                raw_key
+            };
+            let data = fs::read(&input)?;
+            let out_bytes = apply_rc4_legacy(&eff_key, &data)?;
+            fs::write(&output, out_bytes)?;
+            if !cli.quiet {
+                println!(
+                    "Processed {} bytes with legacy RC4 -> {}",
+                    data.len(),
+                    output.display()
+                );
+            }
+        }
     }
 
     Ok(())
+}
+
+fn parse_hex_bytes(hex: &str) -> Result<Vec<u8>> {
+    let cleaned = hex.trim();
+    if cleaned.is_empty() || cleaned.len() % 2 != 0 {
+        return Err(anyhow!(
+            "Hex key must have a non-zero even number of digits"
+        ));
+    }
+    let mut out = Vec::with_capacity(cleaned.len() / 2);
+    for i in (0..cleaned.len()).step_by(2) {
+        let byte = u8::from_str_radix(&cleaned[i..i + 2], 16)
+            .map_err(|_| anyhow!("Invalid hex byte '{}'", &cleaned[i..i + 2]))?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+fn parse_standard_format(s: &str) -> Result<StandardFormat> {
+    match s.to_lowercase().replace(['-', '/'], "").as_str() {
+        "pdfa1a" | "a1a" => Ok(StandardFormat::PdfA1a),
+        "pdfa1b" | "a1b" => Ok(StandardFormat::PdfA1b),
+        "pdfa2a" | "a2a" => Ok(StandardFormat::PdfA2a),
+        "pdfa2b" | "a2b" => Ok(StandardFormat::PdfA2b),
+        "pdfa2u" | "a2u" => Ok(StandardFormat::PdfA2u),
+        "pdfa3a" | "a3a" => Ok(StandardFormat::PdfA3a),
+        "pdfa3b" | "a3b" => Ok(StandardFormat::PdfA3b),
+        "pdfa4" | "a4" => Ok(StandardFormat::PdfA4),
+        "pdfx1a" | "x1a" => Ok(StandardFormat::PdfX1a),
+        "pdfx3" | "x3" => Ok(StandardFormat::PdfX3),
+        "pdfx4" | "x4" => Ok(StandardFormat::PdfX4),
+        "pdfx5" | "x5" => Ok(StandardFormat::PdfX5),
+        "pdfe1" | "e1" => Ok(StandardFormat::PdfE1),
+        _ => Err(anyhow!(
+            "Unknown standard format '{}'. Expected one of: pdfa-1a, pdfa-1b, pdfa-2a, pdfa-2b, pdfa-2u, pdfa-3a, pdfa-3b, pdfa-4, pdfx-1a, pdfx-3, pdfx-4, pdfx-5, pdfe-1",
+            s
+        )),
+    }
+}
+
+fn parse_page_selection(s: &str) -> Result<PageSelection> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") {
+        return Ok(PageSelection::All);
+    }
+    if trimmed.eq_ignore_ascii_case("odd") {
+        return Ok(PageSelection::Odd);
+    }
+    if trimmed.eq_ignore_ascii_case("even") {
+        return Ok(PageSelection::Even);
+    }
+    let mut pages = Vec::new();
+    for part in trimmed.split(',') {
+        let p = part.trim();
+        if let Some((a, b)) = p.split_once('-') {
+            let start: usize = a
+                .trim()
+                .parse()
+                .map_err(|_| anyhow!("Invalid page range '{}'", p))?;
+            let end: usize = b
+                .trim()
+                .parse()
+                .map_err(|_| anyhow!("Invalid page range '{}'", p))?;
+            if start == 0 || end == 0 || start > end {
+                return Err(anyhow!(
+                    "Invalid page range '{}' (must be 1-based start<=end)",
+                    p
+                ));
+            }
+            for num in start..=end {
+                pages.push(num);
+            }
+        } else {
+            let num: usize = p
+                .parse()
+                .map_err(|_| anyhow!("Invalid page selector '{}'", p))?;
+            if num == 0 {
+                return Err(anyhow!("Page numbers must be >= 1"));
+            }
+            pages.push(num);
+        }
+    }
+    Ok(PageSelection::Range(pages))
+}
+
+fn parse_watermark_position(s: &str) -> Result<WatermarkPosition> {
+    match s.to_ascii_lowercase().as_str() {
+        "center" => Ok(WatermarkPosition::Center),
+        "top-left" => Ok(WatermarkPosition::TopLeft),
+        "top-center" => Ok(WatermarkPosition::TopCenter),
+        "top-right" => Ok(WatermarkPosition::TopRight),
+        "bottom-left" => Ok(WatermarkPosition::BottomLeft),
+        "bottom-center" => Ok(WatermarkPosition::BottomCenter),
+        "bottom-right" => Ok(WatermarkPosition::BottomRight),
+        _ => Err(anyhow!(
+            "Unknown watermark position '{}'. Expected center, top-left, top-center, top-right, bottom-left, bottom-center, bottom-right",
+            s
+        )),
+    }
+}
+
+fn parse_bates_position(s: &str) -> Result<BatesPosition> {
+    match s.to_ascii_lowercase().as_str() {
+        "top-left" => Ok(BatesPosition::TopLeft),
+        "top-center" => Ok(BatesPosition::TopCenter),
+        "top-right" => Ok(BatesPosition::TopRight),
+        "bottom-left" => Ok(BatesPosition::BottomLeft),
+        "bottom-center" => Ok(BatesPosition::BottomCenter),
+        "bottom-right" => Ok(BatesPosition::BottomRight),
+        _ => Err(anyhow!(
+            "Unknown Bates position '{}'. Expected top-left, top-center, top-right, bottom-left, bottom-center, bottom-right",
+            s
+        )),
+    }
+}
+
+fn parse_target_version(s: &str) -> Result<(u8, u8)> {
+    let trimmed = s.trim();
+    let (maj_s, min_s) = trimmed.split_once('.').ok_or_else(|| {
+        anyhow!(
+            "Invalid PDF version '{}'; expected format like 1.5 or 2.0",
+            s
+        )
+    })?;
+    let maj: u8 = maj_s
+        .parse()
+        .map_err(|_| anyhow!("Invalid major PDF version in '{}'", s))?;
+    let min: u8 = min_s
+        .parse()
+        .map_err(|_| anyhow!("Invalid minor PDF version in '{}'", s))?;
+    Ok((maj, min))
+}
+
+fn parse_permissions(s: &str) -> Result<Permissions> {
+    let trimmed = s.trim();
+    if trimmed.eq_ignore_ascii_case("all") {
+        return Ok(Permissions::all_permitted());
+    }
+    if trimmed.eq_ignore_ascii_case("none") || trimmed.is_empty() {
+        return Ok(Permissions::new(0));
+    }
+    let mut flags: i32 = 0;
+    for token in trimmed.split(',') {
+        match token.trim().to_ascii_lowercase().as_str() {
+            "" => {}
+            "all" => return Ok(Permissions::all_permitted()),
+            "none" => flags = 0,
+            "print" => flags |= Permissions::PRINT,
+            "modify" => flags |= Permissions::MODIFY,
+            "copy" => flags |= Permissions::COPY,
+            "annotate" => flags |= Permissions::ANNOTATE,
+            "forms" | "fill-forms" => flags |= Permissions::FILL_FORMS,
+            "accessibility" => flags |= Permissions::ACCESSIBILITY,
+            "assemble" => flags |= Permissions::ASSEMBLE,
+            "print-high" | "printhigh" => flags |= Permissions::PRINT_HIGH_RES,
+            other => {
+                return Err(anyhow!(
+                    "Unknown permission '{}'. Valid values: print, modify, copy, annotate, forms, accessibility, assemble, print-high, all, none",
+                    other
+                ));
+            }
+        }
+    }
+    Ok(Permissions::new(flags))
 }
 
 fn parse_rect(s: &str) -> Option<[f64; 4]> {

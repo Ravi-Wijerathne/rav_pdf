@@ -76,6 +76,9 @@ pub fn rotate_pixmap(src: Pixmap, angle: i64) -> Result<Pixmap> {
     Ok(dst)
 }
 
+/// Maximum total pixels allowed for a single rendered page pixmap (256 MiB RGBA).
+const MAX_RENDER_PIXELS: u64 = 64 * 1024 * 1024;
+
 /// Renders a single PDF page into a high-resolution software `tiny_skia::Pixmap`.
 pub fn render_page(
     doc: &PdfDocument,
@@ -86,11 +89,46 @@ pub fn render_page(
         .get_page(page_index)
         .ok_or_else(|| PdfError::InvalidStructure(format!("Page {} out of range", page_index)))?;
 
+    if !options.zoom.is_finite() || options.zoom <= 0.0 {
+        return Err(PdfError::InvalidStructure(format!(
+            "Invalid render zoom factor: {}",
+            options.zoom
+        )));
+    }
+
     let box_width = (page.crop_box[2] - page.crop_box[0]).abs();
     let box_height = (page.crop_box[3] - page.crop_box[1]).abs();
+    if !box_width.is_finite() || !box_height.is_finite() {
+        return Err(PdfError::InvalidStructure(
+            "Invalid non-finite page CropBox dimensions".into(),
+        ));
+    }
 
-    let px_width = ((box_width as f32) * options.zoom).round().max(1.0) as u32;
-    let px_height = ((box_height as f32) * options.zoom).round().max(1.0) as u32;
+    let raw_w = (box_width * options.zoom as f64).round().max(1.0);
+    let raw_h = (box_height * options.zoom as f64).round().max(1.0);
+    if !raw_w.is_finite()
+        || !raw_h.is_finite()
+        || raw_w > u32::MAX as f64
+        || raw_h > u32::MAX as f64
+    {
+        return Err(PdfError::InvalidStructure(
+            "Requested page render dimensions overflow u32".into(),
+        ));
+    }
+
+    let px_width = raw_w as u32;
+    let px_height = raw_h as u32;
+    let total_pixels = (px_width as u64)
+        .checked_mul(px_height as u64)
+        .ok_or_else(|| {
+            PdfError::InvalidStructure("Requested page render dimensions overflow".into())
+        })?;
+    if total_pixels > MAX_RENDER_PIXELS {
+        return Err(PdfError::InvalidStructure(format!(
+            "Requested page render dimensions {}x{} exceed safe limit ({} pixels)",
+            px_width, px_height, MAX_RENDER_PIXELS
+        )));
+    }
 
     let mut pixmap = Pixmap::new(px_width, px_height)
         .ok_or_else(|| PdfError::ParseError("Failed to allocate Pixmap buffer".into()))?;
@@ -102,11 +140,24 @@ pub fn render_page(
         let mut interpreter =
             ContentInterpreter::with_doc(&mut pixmap, doc, page.crop_box, options.zoom);
         interpreter.hidden_ocgs = options.hidden_ocgs.clone();
-        let _ = interpreter.interpret(&content_bytes, page.resources.as_ref());
+        if let Err(err) = interpreter.interpret(&content_bytes, page.resources.as_ref()) {
+            tracing::warn!(
+                page = page_index,
+                error = %err,
+                "Content stream interpretation failed; returning partial render"
+            );
+        }
     }
 
     // Render annotations on top of content streams (FR-01.1.1, FR-08, FR-09, FR-10)
-    render_page_annotations(&mut pixmap, doc, page_index, page.crop_box, options.zoom);
+    annotation::render_page_annotations_with_ocgs(
+        &mut pixmap,
+        doc,
+        page_index,
+        page.crop_box,
+        options.zoom,
+        &options.hidden_ocgs,
+    );
 
     let effective_rotation = (page.rotate + options.rotation).rem_euclid(360);
     rotate_pixmap(pixmap, effective_rotation)
@@ -136,6 +187,19 @@ pub fn render_thumbnail(
     };
 
     render_page(doc, page_index, &options)
+}
+
+/// Renders multiple pages concurrently across available CPU cores using Rayon (NFR-01.4).
+pub fn render_pages_parallel(
+    doc: &PdfDocument,
+    page_indices: &[usize],
+    options: &RenderOptions,
+) -> Vec<(usize, Result<Pixmap>)> {
+    use rayon::prelude::*;
+    page_indices
+        .par_iter()
+        .map(|&idx| (idx, render_page(doc, idx, options)))
+        .collect()
 }
 
 /// Encodes a Pixmap to PNG byte buffer.
@@ -186,6 +250,21 @@ mod tests {
         let options = RenderOptions::default();
         let pixmap = render_page(&doc, 0, &options).expect("render vector content");
         assert_eq!(pixmap.width(), 612);
+    }
+
+    #[test]
+    fn test_render_pages_parallel() {
+        let mut doc = PdfDocument::new();
+        for _ in 0..4 {
+            doc.add_blank_page(200.0, 200.0);
+        }
+        let results = render_pages_parallel(&doc, &[0, 1, 2, 3], &RenderOptions::default());
+        assert_eq!(results.len(), 4);
+        for (i, (idx, res)) in results.into_iter().enumerate() {
+            assert_eq!(idx, i);
+            let pm = res.expect("parallel render");
+            assert_eq!((pm.width(), pm.height()), (200, 200));
+        }
     }
 
     #[test]
@@ -319,7 +398,8 @@ mod tests {
         let mut src = Pixmap::new(10, 20).unwrap();
         src.fill(Color::WHITE);
         // Paint pixel at x: 2, y: 4 with red
-        src.pixels_mut()[4 * 10 + 2] = tiny_skia::PremultipliedColorU8::from_rgba(255, 0, 0, 255).unwrap();
+        src.pixels_mut()[4 * 10 + 2] =
+            tiny_skia::PremultipliedColorU8::from_rgba(255, 0, 0, 255).unwrap();
 
         // 90 deg clockwise: dimensions swap to 20x10.
         // Formula: x' = h - 1 - y = 20 - 1 - 4 = 15; y' = x = 2
@@ -386,5 +466,379 @@ mod tests {
         let p270 = render_page(&doc, 0, &opt270).unwrap();
         assert_eq!(p270.width(), 200);
         assert_eq!(p270.height(), 100);
+    }
+
+    #[test]
+    fn test_render_page_dimension_guard() {
+        let mut doc = PdfDocument::new();
+        doc.add_blank_page(20_000.0, 20_000.0);
+        let err = render_page(&doc, 0, &RenderOptions::default());
+        assert!(err.is_err(), "oversized page render must return Err");
+
+        let mut doc2 = PdfDocument::new();
+        doc2.add_blank_page(612.0, 792.0);
+        let bad_zoom = RenderOptions {
+            zoom: 1000.0,
+            ..Default::default()
+        };
+        assert!(render_page(&doc2, 0, &bad_zoom).is_err());
+        let nan_zoom = RenderOptions {
+            zoom: f32::NAN,
+            ..Default::default()
+        };
+        assert!(render_page(&doc2, 0, &nan_zoom).is_err());
+    }
+
+    #[test]
+    fn test_render_cs_calrgb_and_indexed() {
+        use ravpdf_core::object::{Object, PdfDictionary, PdfName, PdfString};
+
+        let mut doc = PdfDocument::new();
+        let content =
+            b"/CS_CAL cs\n 1 0 0 scn\n 0 0 50 50 re\n f\n /CS_IDX cs\n 1 scn\n 50 0 50 50 re\n f\n";
+        doc.add_page_with_content(100.0, 50.0, content.to_vec());
+
+        let page_id = doc.page_ids()[0];
+        if let Some(Object::Dictionary(page_dict)) = doc.objects.get_mut(&page_id) {
+            let mut cs_dict = PdfDictionary::new();
+
+            let mut cal_dict = PdfDictionary::new();
+            cal_dict.insert(
+                "WhitePoint",
+                Object::Array(vec![
+                    Object::Real(0.95047),
+                    Object::Real(1.0),
+                    Object::Real(1.08883),
+                ]),
+            );
+            cal_dict.insert(
+                "Matrix",
+                Object::Array(vec![
+                    Object::Real(0.4124),
+                    Object::Real(0.2126),
+                    Object::Real(0.0193),
+                    Object::Real(0.3576),
+                    Object::Real(0.7152),
+                    Object::Real(0.1192),
+                    Object::Real(0.1805),
+                    Object::Real(0.0722),
+                    Object::Real(0.9505),
+                ]),
+            );
+            cs_dict.insert(
+                "CS_CAL",
+                Object::Array(vec![
+                    Object::Name(PdfName::new("CalRGB")),
+                    Object::Dictionary(cal_dict),
+                ]),
+            );
+
+            // Index 0 = black, Index 1 = pure green (0, 255, 0)
+            cs_dict.insert(
+                "CS_IDX",
+                Object::Array(vec![
+                    Object::Name(PdfName::new("Indexed")),
+                    Object::Name(PdfName::new("DeviceRGB")),
+                    Object::Integer(1),
+                    Object::String(PdfString::from_bytes(vec![0, 0, 0, 0, 255, 0])),
+                ]),
+            );
+
+            let mut res = PdfDictionary::new();
+            res.insert("ColorSpace", Object::Dictionary(cs_dict));
+            page_dict.insert("Resources", Object::Dictionary(res));
+        }
+
+        let pixmap = render_page(&doc, 0, &RenderOptions::default()).expect("render cs");
+        let cal_px = pixmap.pixel(25, 25).unwrap();
+        assert!(cal_px.red() > 150 && cal_px.red() > cal_px.blue());
+
+        let idx_px = pixmap.pixel(75, 25).unwrap();
+        assert_eq!(idx_px.red(), 0);
+        assert_eq!(idx_px.green(), 255);
+        assert_eq!(idx_px.blue(), 0);
+    }
+
+    #[test]
+    fn test_render_dash_pattern_operator() {
+        let mut doc = PdfDocument::new();
+        // Horizontal line at y=25 from x=0 to x=100 with dash [10 10] phase 0
+        let content = b"1 0 0 RG\n 4 w\n [10 10] 0 d\n 0 25 m\n 100 25 l\n S\n";
+        doc.add_page_with_content(100.0, 50.0, content.to_vec());
+
+        let pixmap = render_page(&doc, 0, &RenderOptions::default()).expect("render dashed line");
+        let on_dash = pixmap.pixel(5, 25).unwrap();
+        let off_gap = pixmap.pixel(15, 25).unwrap();
+        assert_eq!(on_dash.red(), 255);
+        assert_eq!(on_dash.green(), 0);
+        assert_eq!(off_gap.red(), 255);
+        assert_eq!(off_gap.green(), 255);
+        assert_eq!(off_gap.blue(), 255);
+    }
+
+    #[test]
+    fn test_render_axial_shading_color_stops() {
+        use ravpdf_core::object::{Object, PdfDictionary, PdfName};
+
+        let mut doc = PdfDocument::new();
+        let content = b"/Sh1 sh\n";
+        doc.add_page_with_content(100.0, 50.0, content.to_vec());
+
+        let mut func = PdfDictionary::new();
+        func.insert("FunctionType", 2);
+        func.insert(
+            "Domain",
+            Object::Array(vec![Object::Real(0.0), Object::Real(1.0)]),
+        );
+        func.insert(
+            "C0",
+            Object::Array(vec![
+                Object::Real(1.0),
+                Object::Real(0.0),
+                Object::Real(0.0),
+            ]),
+        );
+        func.insert(
+            "C1",
+            Object::Array(vec![
+                Object::Real(0.0),
+                Object::Real(0.0),
+                Object::Real(1.0),
+            ]),
+        );
+        func.insert("N", Object::Real(1.0));
+
+        let mut sh = PdfDictionary::new();
+        sh.insert("ShadingType", 2);
+        sh.insert("ColorSpace", PdfName::new("DeviceRGB"));
+        sh.insert(
+            "Coords",
+            Object::Array(vec![
+                Object::Real(0.0),
+                Object::Real(25.0),
+                Object::Real(100.0),
+                Object::Real(25.0),
+            ]),
+        );
+        sh.insert("Function", Object::Dictionary(func));
+
+        let page_id = doc.page_ids()[0];
+        if let Some(Object::Dictionary(page_dict)) = doc.objects.get_mut(&page_id) {
+            let mut shadings = PdfDictionary::new();
+            shadings.insert("Sh1", Object::Dictionary(sh));
+            let mut res = PdfDictionary::new();
+            res.insert("Shading", Object::Dictionary(shadings));
+            page_dict.insert("Resources", Object::Dictionary(res));
+        }
+
+        let pixmap = render_page(&doc, 0, &RenderOptions::default()).expect("render axial shading");
+        let left = pixmap.pixel(2, 25).unwrap();
+        let right = pixmap.pixel(98, 25).unwrap();
+        assert!(
+            left.red() > left.blue(),
+            "left stop should be reddish: {:?}",
+            left
+        );
+        assert!(
+            right.blue() > right.red(),
+            "right stop should be bluish: {:?}",
+            right
+        );
+    }
+
+    #[test]
+    fn test_render_ocg_nested_bmc_emc_stays_hidden() {
+        let mut doc = PdfDocument::new();
+        let content =
+            b"/OC /HiddenLayer BDC\n /Span BMC\n EMC\n 0 1 0 rg\n 0 0 100 100 re\n f\n EMC\n";
+        doc.add_page_with_content(100.0, 100.0, content.to_vec());
+
+        let mut hidden = std::collections::HashSet::new();
+        hidden.insert("HiddenLayer".to_string());
+
+        let options = RenderOptions {
+            hidden_ocgs: hidden,
+            ..Default::default()
+        };
+        let pixmap = render_page(&doc, 0, &options).expect("render nested ocg");
+        let px = pixmap.pixel(50, 50).unwrap();
+        assert_eq!((px.red(), px.green(), px.blue()), (255, 255, 255));
+    }
+
+    #[test]
+    fn test_render_form_xobject_recursion_guard() {
+        use ravpdf_core::object::{Object, PdfDictionary, PdfName, PdfStream};
+
+        let mut doc = PdfDocument::new();
+        let form_id = doc.next_object_id();
+        let mut form_dict = PdfDictionary::new();
+        form_dict.insert("Type", PdfName::new("XObject"));
+        form_dict.insert("Subtype", PdfName::new("Form"));
+        form_dict.insert(
+            "BBox",
+            Object::Array(vec![
+                Object::Real(0.0),
+                Object::Real(0.0),
+                Object::Real(100.0),
+                Object::Real(100.0),
+            ]),
+        );
+        let mut form_xobjs = PdfDictionary::new();
+        form_xobjs.insert("SelfForm", form_id);
+        let mut form_res = PdfDictionary::new();
+        form_res.insert("XObject", Object::Dictionary(form_xobjs));
+        form_dict.insert("Resources", Object::Dictionary(form_res));
+
+        let form_stream = PdfStream::with_plain_data(form_dict, b"/SelfForm Do\n".to_vec());
+        doc.objects.insert(form_id, Object::Stream(form_stream));
+
+        doc.add_page_with_content(100.0, 100.0, b"/SelfForm Do\n".to_vec());
+        let page_id = doc.page_ids()[0];
+        if let Some(Object::Dictionary(page_dict)) = doc.objects.get_mut(&page_id) {
+            let mut xobjs = PdfDictionary::new();
+            xobjs.insert("SelfForm", form_id);
+            let mut res = PdfDictionary::new();
+            res.insert("XObject", Object::Dictionary(xobjs));
+            page_dict.insert("Resources", Object::Dictionary(res));
+        }
+
+        let pixmap = render_page(&doc, 0, &RenderOptions::default()).expect("bounded recursion");
+        assert_eq!(pixmap.width(), 100);
+    }
+
+    #[test]
+    fn test_render_image_dimension_overflow_guard() {
+        use ravpdf_core::object::{Object, PdfDictionary, PdfName, PdfStream};
+
+        let mut doc = PdfDocument::new();
+        let img_id = doc.next_object_id();
+        let mut img_dict = PdfDictionary::new();
+        img_dict.insert("Type", PdfName::new("XObject"));
+        img_dict.insert("Subtype", PdfName::new("Image"));
+        img_dict.insert("Width", Object::Integer(100_000));
+        img_dict.insert("Height", Object::Integer(100_000));
+        img_dict.insert("ColorSpace", PdfName::new("DeviceRGB"));
+        img_dict.insert("BitsPerComponent", 8);
+        doc.objects.insert(
+            img_id,
+            Object::Stream(PdfStream::with_plain_data(img_dict, vec![255, 0, 0])),
+        );
+
+        doc.add_page_with_content(100.0, 100.0, b"/Huge Do\n".to_vec());
+        let page_id = doc.page_ids()[0];
+        if let Some(Object::Dictionary(page_dict)) = doc.objects.get_mut(&page_id) {
+            let mut xobjs = PdfDictionary::new();
+            xobjs.insert("Huge", img_id);
+            let mut res = PdfDictionary::new();
+            res.insert("XObject", Object::Dictionary(xobjs));
+            page_dict.insert("Resources", Object::Dictionary(res));
+        }
+
+        let pixmap = render_page(&doc, 0, &RenderOptions::default()).expect("skip huge image");
+        let px = pixmap.pixel(50, 50).unwrap();
+        assert_eq!((px.red(), px.green(), px.blue()), (255, 255, 255));
+    }
+
+    #[test]
+    fn test_render_1bit_image_default_decode_polarity() {
+        use ravpdf_core::object::{Object, PdfDictionary, PdfName, PdfStream};
+
+        let mut doc = PdfDocument::new();
+        let img_id = doc.next_object_id();
+        let mut img_dict = PdfDictionary::new();
+        img_dict.insert("Type", PdfName::new("XObject"));
+        img_dict.insert("Subtype", PdfName::new("Image"));
+        img_dict.insert("Width", 2);
+        img_dict.insert("Height", 1);
+        img_dict.insert("ColorSpace", PdfName::new("DeviceGray"));
+        img_dict.insert("BitsPerComponent", 1);
+        // Bit 0 (left) = 1 -> white under default /Decode [0 1]; Bit 1 (right) = 0 -> black
+        doc.objects.insert(
+            img_id,
+            Object::Stream(PdfStream::with_plain_data(img_dict, vec![0b1000_0000])),
+        );
+
+        doc.add_page_with_content(
+            100.0,
+            100.0,
+            b"q\n 100 0 0 100 0 0 cm\n /Mono Do\n Q\n".to_vec(),
+        );
+        let page_id = doc.page_ids()[0];
+        if let Some(Object::Dictionary(page_dict)) = doc.objects.get_mut(&page_id) {
+            let mut xobjs = PdfDictionary::new();
+            xobjs.insert("Mono", img_id);
+            let mut res = PdfDictionary::new();
+            res.insert("XObject", Object::Dictionary(xobjs));
+            page_dict.insert("Resources", Object::Dictionary(res));
+        }
+
+        let pixmap = render_page(&doc, 0, &RenderOptions::default()).expect("render 1-bit image");
+        let left = pixmap.pixel(5, 50).unwrap();
+        let right = pixmap.pixel(95, 50).unwrap();
+        assert_eq!((left.red(), left.green(), left.blue()), (255, 255, 255));
+        assert_eq!((right.red(), right.green(), right.blue()), (0, 0, 0));
+    }
+
+    #[test]
+    fn test_render_annotation_ap_n_state_and_bbox() {
+        use ravpdf_core::object::{Object, PdfDictionary, PdfName, PdfStream};
+
+        let mut doc = PdfDocument::new();
+        doc.add_blank_page(100.0, 100.0);
+
+        let ap_yes_id = doc.next_object_id();
+        let mut ap_dict = PdfDictionary::new();
+        ap_dict.insert("Type", PdfName::new("XObject"));
+        ap_dict.insert("Subtype", PdfName::new("Form"));
+        ap_dict.insert(
+            "BBox",
+            Object::Array(vec![
+                Object::Real(0.0),
+                Object::Real(0.0),
+                Object::Real(20.0),
+                Object::Real(20.0),
+            ]),
+        );
+        // Draws oversized red rect; /BBox must clip to [0,0,20,20] mapped onto /Rect [10,10,50,50]
+        let ap_stream =
+            PdfStream::with_plain_data(ap_dict, b"1 0 0 rg\n -10 -10 100 100 re\n f\n".to_vec());
+        doc.objects.insert(ap_yes_id, Object::Stream(ap_stream));
+
+        let annot_id = doc.next_object_id();
+        let mut annot = PdfDictionary::new();
+        annot.insert("Type", PdfName::new("Annot"));
+        annot.insert("Subtype", PdfName::new("Widget"));
+        annot.insert(
+            "Rect",
+            Object::Array(vec![
+                Object::Real(10.0),
+                Object::Real(10.0),
+                Object::Real(50.0),
+                Object::Real(50.0),
+            ]),
+        );
+        annot.insert("AS", PdfName::new("Yes"));
+        let mut states = PdfDictionary::new();
+        states.insert("Yes", ap_yes_id);
+        let mut ap = PdfDictionary::new();
+        ap.insert("N", Object::Dictionary(states));
+        annot.insert("AP", Object::Dictionary(ap));
+        doc.objects.insert(annot_id, Object::Dictionary(annot));
+
+        let page_id = doc.page_ids()[0];
+        if let Some(Object::Dictionary(page_dict)) = doc.objects.get_mut(&page_id) {
+            page_dict.insert("Annots", Object::Array(vec![Object::Reference(annot_id)]));
+        }
+
+        let pixmap = render_page(&doc, 0, &RenderOptions::default()).expect("render annot ap");
+        // Inside Rect [10..50, PDF y 10..50 -> pixmap y 50..90] should be red
+        let inside = pixmap.pixel(30, 70).unwrap();
+        assert_eq!((inside.red(), inside.green(), inside.blue()), (255, 0, 0));
+        // Outside Rect should stay white (clipped by /BBox)
+        let outside = pixmap.pixel(70, 70).unwrap();
+        assert_eq!(
+            (outside.red(), outside.green(), outside.blue()),
+            (255, 255, 255)
+        );
     }
 }

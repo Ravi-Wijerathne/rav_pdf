@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.ravpdf.RavPDF</id>
+  <name>RAV PDF</name>
+  <summary>Rust-based PDF viewer, editor, forms, and compliance tool</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <description>
+    <p>
+      RAV PDF is a fast, memory-safe PDF editor written in Rust conforming to ISO 32000-1 and
+      ISO 32000-2, with a desktop GUI and headless CLI.
+    </p>
+  </description>
+  <launchable type="desktop-id">ravpdf.desktop</launchable>
+  <provides>
+    <binary>ravpdf-gui</binary>
+    <binary>ravpdf</binary>
+    <mediatype>application/pdf</mediatype>
+    <mediatype>application/vnd.fdf</mediatype>
+    <mediatype>application/vnd.adobe.xfdf</mediatype>
+  </provides>
+  <releases>
+    <release version="0.1.0" date="2026-12-30"/>
+  </releases>
+</component>

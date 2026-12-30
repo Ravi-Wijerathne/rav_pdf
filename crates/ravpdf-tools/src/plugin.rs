@@ -2,8 +2,8 @@
 //!
 //! Traceability:
 //! - FR-36.1: Public Rust trait-based plugin API for third-party extensions.
-//! - FR-36.2: Dynamic and registry-based plugin loading at startup.
-//! - FR-36.3: Capability-based security permissions and sandboxing.
+//! - FR-36.2: Dynamic shared-library plugin loading (`libloading`) and registry-based loading.
+//! - FR-36.3: Sandboxed WASM-based plugin runtime (`wasmi` with fuel metering & memory caps).
 //! - FR-36.4: UI and document hooks: menus, toolbar buttons, context menus, lifecycle events.
 //! - FR-36.5: Plugin versioning, metadata manifests, and compatibility validation.
 //! - FR-36.6: Sandboxing and permission enforcement against unauthorized access.
@@ -370,14 +370,8 @@ impl PluginRegistry {
 
 /// Helper function to validate semver compatibility (FR-36.5).
 fn is_version_compatible(required: &str, current: &str) -> bool {
-    let req_parts: Vec<u32> = required
-        .split('.')
-        .filter_map(|s| s.parse().ok())
-        .collect();
-    let cur_parts: Vec<u32> = current
-        .split('.')
-        .filter_map(|s| s.parse().ok())
-        .collect();
+    let req_parts: Vec<u32> = required.split('.').filter_map(|s| s.parse().ok()).collect();
+    let cur_parts: Vec<u32> = current.split('.').filter_map(|s| s.parse().ok()).collect();
 
     if req_parts.len() < 2 || cur_parts.len() < 2 {
         return true;
@@ -391,6 +385,177 @@ fn is_version_compatible(required: &str, current: &str) -> bool {
         return false;
     }
     true
+}
+
+// ============================================================================
+// Dynamic Shared Library Plugin Loader (FR-36.2)
+// ============================================================================
+
+/// Expected C ABI version returned by `ravpdf_plugin_abi_version` in dynamic plugins (FR-36.2).
+pub const RAVPDF_PLUGIN_ABI_VERSION: u32 = 1;
+
+/// Loaded dynamic shared-library handle holding the library alive alongside its parsed manifest (FR-36.2).
+///
+/// Note: native dynamic libraries execute in-process with the host's privileges; untrusted
+/// third-party code requires a separate WASM sandbox runtime (FR-36.3).
+pub struct DynamicPluginHandle {
+    _library: libloading::Library,
+    pub path: std::path::PathBuf,
+    pub manifest: PluginManifest,
+}
+
+/// Loads a native shared library plugin (`.dll` / `.so` / `.dylib`), checks its ABI version,
+/// and reads its JSON [`PluginManifest`] (FR-36.2, FR-36.5).
+///
+/// # Safety
+/// The caller must trust the target shared library path. The library must export:
+/// - `extern "C" fn ravpdf_plugin_abi_version() -> u32`
+/// - `extern "C" fn ravpdf_plugin_manifest_json() -> *const std::ffi::c_char` returning a
+///   valid, NUL-terminated UTF-8 string valid for at least the lifetime of the loaded library.
+pub unsafe fn load_dynamic_plugin_manifest(path: &std::path::Path) -> Result<DynamicPluginHandle> {
+    let library = libloading::Library::new(path)
+        .map_err(|e| anyhow!("Failed to load plugin library '{}': {}", path.display(), e))?;
+
+    let abi_fn: libloading::Symbol<unsafe extern "C" fn() -> u32> = library
+        .get(b"ravpdf_plugin_abi_version\0")
+        .map_err(|e| anyhow!("Missing symbol 'ravpdf_plugin_abi_version': {}", e))?;
+    let abi_version = abi_fn();
+    if abi_version != RAVPDF_PLUGIN_ABI_VERSION {
+        return Err(anyhow!(
+            "Incompatible plugin ABI version {} (expected {})",
+            abi_version,
+            RAVPDF_PLUGIN_ABI_VERSION
+        ));
+    }
+
+    let manifest_fn: libloading::Symbol<unsafe extern "C" fn() -> *const std::ffi::c_char> =
+        library
+            .get(b"ravpdf_plugin_manifest_json\0")
+            .map_err(|e| anyhow!("Missing symbol 'ravpdf_plugin_manifest_json': {}", e))?;
+    let ptr = manifest_fn();
+    if ptr.is_null() {
+        return Err(anyhow!("Plugin returned null manifest JSON pointer"));
+    }
+    let json = std::ffi::CStr::from_ptr(ptr)
+        .to_str()
+        .map_err(|e| anyhow!("Plugin manifest JSON is not valid UTF-8: {}", e))?;
+    let manifest: PluginManifest = serde_json::from_str(json)
+        .map_err(|e| anyhow!("Failed to parse plugin manifest JSON: {}", e))?;
+
+    if !is_version_compatible(&manifest.min_ravpdf_version, env!("CARGO_PKG_VERSION")) {
+        return Err(anyhow!(
+            "Plugin '{}' requires RavPDF >= {}, current is {}",
+            manifest.id,
+            manifest.min_ravpdf_version,
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
+
+    Ok(DynamicPluginHandle {
+        _library: library,
+        path: path.to_path_buf(),
+        manifest,
+    })
+}
+
+// ============================================================================
+// Sandboxed WASM Plugin Runtime (FR-36.3, FR-36.6)
+// ============================================================================
+
+/// Resource limits enforced on sandboxed WebAssembly plugin execution (FR-36.3, FR-36.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WasmExecutionLimits {
+    /// Maximum instruction fuel allowed per invocation (prevents infinite loops).
+    pub max_fuel: u64,
+    /// Maximum linear memory growth allowed in bytes.
+    pub max_memory_bytes: usize,
+}
+
+impl Default for WasmExecutionLimits {
+    fn default() -> Self {
+        Self {
+            max_fuel: 1_000_000,
+            max_memory_bytes: 16 * 1024 * 1024, // 16 MiB
+        }
+    }
+}
+
+/// Pure-Rust sandboxed WebAssembly plugin runtime backed by `wasmi` (FR-36.3, FR-36.6).
+///
+/// Plugins execute with zero ambient OS/filesystem/network imports, deterministic fuel metering,
+/// and strict linear-memory bounds.
+pub struct WasmPluginRuntime {
+    engine: wasmi::Engine,
+    module: wasmi::Module,
+    limits: WasmExecutionLimits,
+}
+
+impl WasmPluginRuntime {
+    /// Validates and compiles a WebAssembly plugin binary under the configured sandbox limits.
+    pub fn from_bytes(wasm_bytes: &[u8], limits: WasmExecutionLimits) -> Result<Self> {
+        let mut config = wasmi::Config::default();
+        config.consume_fuel(true);
+        let engine = wasmi::Engine::new(&config);
+        let module = wasmi::Module::new(&engine, wasm_bytes)
+            .map_err(|e| anyhow!("Failed to compile WASM plugin module: {}", e))?;
+        Ok(Self {
+            engine,
+            module,
+            limits,
+        })
+    }
+
+    /// Invokes an exported `() -> i32` function inside a fresh sandboxed store (e.g., ABI version probe).
+    pub fn call_i32(&self, export_name: &str) -> Result<i32> {
+        let limiter = wasmi::StoreLimitsBuilder::new()
+            .memory_size(self.limits.max_memory_bytes)
+            .trap_on_grow_failure(true)
+            .build();
+        let mut store = wasmi::Store::new(&self.engine, limiter);
+        store.limiter(|state| state);
+        store
+            .set_fuel(self.limits.max_fuel)
+            .map_err(|e| anyhow!("Failed to configure WASM fuel: {}", e))?;
+
+        let linker = wasmi::Linker::<wasmi::StoreLimits>::new(&self.engine);
+        let pre = linker
+            .instantiate(&mut store, &self.module)
+            .map_err(|e| anyhow!("Failed to instantiate WASM plugin: {}", e))?;
+        let instance = pre
+            .start(&mut store)
+            .map_err(|e| anyhow!("WASM plugin start failed: {}", e))?;
+        let func = instance
+            .get_typed_func::<(), i32>(&store, export_name)
+            .map_err(|e| anyhow!("Missing or mistyped WASM export '{}': {}", export_name, e))?;
+        func.call(&mut store, ())
+            .map_err(|e| anyhow!("WASM plugin execution trapped: {}", e))
+    }
+
+    /// Invokes an exported `(i32, i32) -> i32` transform hook inside a fresh sandboxed store.
+    pub fn call_i32_i32_to_i32(&self, export_name: &str, a: i32, b: i32) -> Result<i32> {
+        let limiter = wasmi::StoreLimitsBuilder::new()
+            .memory_size(self.limits.max_memory_bytes)
+            .trap_on_grow_failure(true)
+            .build();
+        let mut store = wasmi::Store::new(&self.engine, limiter);
+        store.limiter(|state| state);
+        store
+            .set_fuel(self.limits.max_fuel)
+            .map_err(|e| anyhow!("Failed to configure WASM fuel: {}", e))?;
+
+        let linker = wasmi::Linker::<wasmi::StoreLimits>::new(&self.engine);
+        let pre = linker
+            .instantiate(&mut store, &self.module)
+            .map_err(|e| anyhow!("Failed to instantiate WASM plugin: {}", e))?;
+        let instance = pre
+            .start(&mut store)
+            .map_err(|e| anyhow!("WASM plugin start failed: {}", e))?;
+        let func = instance
+            .get_typed_func::<(i32, i32), i32>(&store, export_name)
+            .map_err(|e| anyhow!("Missing or mistyped WASM export '{}': {}", export_name, e))?;
+        func.call(&mut store, (a, b))
+            .map_err(|e| anyhow!("WASM plugin execution trapped: {}", e))
+    }
 }
 
 // ============================================================================
@@ -546,6 +711,47 @@ mod tests {
             .expect("dispatch action");
 
         assert!(res.is_some());
-        assert!(res.unwrap().contains("Applied sample draft watermark across 1 pages"));
+        assert!(res
+            .unwrap()
+            .contains("Applied sample draft watermark across 1 pages"));
+    }
+
+    #[test]
+    fn test_load_dynamic_plugin_manifest_rejects_missing_library() {
+        let missing = std::path::Path::new("nonexistent_ravpdf_plugin_test.dll");
+        let res = unsafe { load_dynamic_plugin_manifest(missing) };
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_wasm_plugin_runtime_executes_and_enforces_fuel() {
+        // Minimal valid WASM binary exporting:
+        //   (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add)
+        //   (func (export "spin") (result i32) (loop br 0) i32.const 0)
+        const WASM_MOD: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + version
+            // type section: 2 types: (i32, i32) -> i32, () -> i32
+            0x01, 0x0b, 0x02, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x60, 0x00, 0x01, 0x7f,
+            // function section: func 0 -> type 0, func 1 -> type 1
+            0x03, 0x03, 0x02, 0x00, 0x01, // export section: "add" -> 0, "spin" -> 1
+            0x07, 0x0e, 0x02, 0x03, b'a', b'd', b'd', 0x00, 0x00, 0x04, b's', b'p', b'i', b'n',
+            0x00, 0x01, // code section
+            0x0a, 0x13, 0x02, // func 0 ("add"): local.get 0; local.get 1; i32.add; end
+            0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b,
+            // func 1 ("spin"): loop void; br 0; end; i32.const 0; end
+            0x09, 0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x41, 0x00, 0x0b,
+        ];
+
+        let rt = WasmPluginRuntime::from_bytes(
+            WASM_MOD,
+            WasmExecutionLimits {
+                max_fuel: 1_000,
+                max_memory_bytes: 1024 * 1024,
+            },
+        )
+        .expect("compile wasm module");
+        assert_eq!(rt.call_i32_i32_to_i32("add", 19, 23).expect("add"), 42);
+        // Infinite loop must trap cleanly due to fuel metering
+        assert!(rt.call_i32("spin").is_err());
     }
 }

@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/rust-1.80%2B-orange.svg?style=flat-square&logo=rust" alt="Rust" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg?style=flat-square" alt="License" /></a>
+  <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg?style=flat-square" alt="License" /></a>
   <a href="docs/SRS.md"><img src="https://img.shields.io/badge/standards-ISO%2032000--1%20%7C%20ISO%2032000--2-emerald.svg?style=flat-square" alt="Standards" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/tests-passing-brightgreen.svg?style=flat-square" alt="Tests" />
@@ -117,13 +117,13 @@ The project is organized into modular Cargo workspace crates:
 Every subsystem in RavPDF directly maps to specifications detailed in the [Software Requirements Specification (`docs/SRS.md`)](docs/SRS.md):
 
 - **Viewing & Navigation (FR-01)**: Multi-tab workspace, continuous scrolling, Fit-Width/Fit-Page, outline/bookmark hierarchy, named destinations, and thumbnail grids.
-- **Creation & Conversion (FR-02, FR-03)**: Compile PDFs from plain text, Markdown, images, and RTF; export to images (PNG, JPEG, WebP), plain text, HTML, CSV, and PostScript.
+- **Creation & Conversion (FR-02, FR-03)**: Compile PDFs from plain text, Markdown, images, RTF, and Office formats; export to images (PNG, JPEG), plain text, HTML, RTF, CSV, Office formats, and PostScript.
 - **Content & Page Editing (FR-04, FR-05, FR-06, FR-07)**: In-place text replacement, alignment guides, font fallback suggestions, image cropping/scaling/opacity/Z-ordering, page rotation, insertion, deletion, reordering, and document split/merge workflows.
 - **Annotations & Drawing (FR-08, FR-09, FR-10)**: Highlights, strikeout, free-text typewriter, callouts with elbow leader lines, vector geometry, freehand ink with stroke eraser, and dynamic date/time stamps.
 - **Interactive Forms (FR-11, FR-12)**: Full AcroForms support, heuristic auto-detection of fields from flat scans, automatic tab order computation, FDF/XFDF/JSON data exchange, form flattening, and sandboxed JavaScript calculations.
 - **Security & Digital Signatures (FR-13, FR-14, FR-15)**: Password encryption (AES-256), permission bitmasks, PAdES/CAdES digital signatures with LTV timestamping, and irreversible redaction that purges underlying text/vector data.
 - **Document Integrity & Comparison (FR-16, FR-17, FR-18)**: Side-by-side visual difference highlighting, OCR recognition injection, headers/footers with dynamic tokens (`&[Page]`, `&[Date]`), watermarking, and legal Bates numbering.
-- **Print Production & Standards (FR-21, FR-22, FR-23, FR-24)**: Preflight validation, ICC profile management, ink coverage & plate separations (CMYK + spot inks), trapping presets, printer crop/bleed marks, transparency flattening, and compliance validation for PDF/A (1a/1b/2b/3b), PDF/X, PDF/UA, and PDF/E.
+- **Print Production & Standards (FR-21, FR-22, FR-23, FR-24)**: Preflight validation, ICC profile management, ink coverage & plate separations (CMYK + spot inks), trapping presets, printer trim/bleed marks, transparency flattening, and compliance validation for PDF/A (1b/2b/3b), PDF/X (1a/3/4), PDF/UA, and PDF/E-1.
 - **Optimization & Linearization (FR-25)**: Content stream compression, duplicate resource stripping, unreferenced object removal, and Fast Web View (linearization) hint table generation.
 - **Automation & Extensibility (FR-30, FR-36, FR-37)**: Action Wizard multi-stage batch automation, sandboxed plugin architecture, and complete CLI command coverage.
 
@@ -173,7 +173,7 @@ cargo run --release --bin ravpdf-gui
 ### Key GUI Shortcuts & Capabilities
 - **File Management**: Open documents, save incremental updates, export flattened copies.
 - **Navigation**: `Page Up` / `Page Down`, `Home` / `End`, direct "Go to Page" navigation (`Ctrl+G`), and interactive Bookmarks panel.
-- **Zoom & Viewing**: Continuous scroll, `Ctrl + MouseWheel` zoom, Fit to Page (`Ctrl+0`), Fit to Width (`Ctrl+1`), and Actual Size 100% (`Ctrl+2`).
+- **Zoom & Viewing**: Continuous scroll, `Ctrl + MouseWheel` zoom, Fit to Page (`Ctrl+0`), Fit to Width (`Ctrl+1`), and Actual Size 100% (`Ctrl+9`).
 - **Search**: Interactive document search (`Ctrl+F`) with match count and jump-to-result navigation.
 - **Annotation Tools**: Highlights, sticky notes, rectangles, ellipses, ink pens, typewriter, and stamps.
 - **Page Management**: Reorder, rotate, crop, duplicate, or delete pages visually.
@@ -203,38 +203,41 @@ ravpdf --json info input.pdf
 # Merge multiple documents into one
 ravpdf merge doc1.pdf doc2.pdf doc3.pdf --output merged.pdf
 
-# Split a document into individual single pages
-ravpdf split input.pdf --pages --output-dir ./pages/
+# Split specific page ranges into an output directory
+ravpdf split input.pdf --pages 1-5 -o ./parts/
 
-# Split a document by file size (e.g. 5 MB chunks)
-ravpdf split input.pdf --size-mb 5 --output-dir ./chunks/
+# Split a document into individual single pages
+ravpdf split input.pdf --single-pages -o ./pages/
+
+# Split a document by maximum serialized size in bytes (e.g. 5 MiB chunks)
+ravpdf split input.pdf --max-size 5242880 -o ./chunks/
 
 # Split document hierarchically based on top-level bookmarks
-ravpdf split input.pdf --bookmarks --output-dir ./chapters/
+ravpdf split input.pdf --by-bookmarks -o ./chapters/
 ```
 
 ### Security and Digital Signatures
 ```bash
-# Encrypt a PDF with AES-256 and restrict printing/modifications
+# Encrypt a PDF with AES-256 and restrict permissions
 ravpdf encrypt input.pdf --output secure.pdf \
-  --user-password "read123" \
+  --password "read123" \
   --owner-password "admin123" \
   --algorithm aes256 \
-  --no-print --no-modify
+  --permissions copy,accessibility
 
 # Decrypt a protected document
 ravpdf decrypt secure.pdf --output plain.pdf --password "admin123"
 
-# Digitally sign a document using a PKCS#12 Digital ID certificate
+# Digitally sign a document using a generated self-signed PKCS#7/CMS identity
 ravpdf sign document.pdf --output signed.pdf \
-  --cert id.p12 --password "certpass" \
-  --reason "Approval" --location "Headquarters"
+  --signer "Jane Doe" --org "Acme Corp" --email "jane@acme.com" \
+  --reason "Approval" --location "Headquarters" --visible
 ```
 
 ### Forms, Annotations, and Watermarks
 ```bash
 # Auto-detect form fields on scanned pages and save new form
-ravpdf form autodetect scanned.pdf --output form_ready.pdf
+ravpdf form auto-detect scanned.pdf --output form_ready.pdf
 
 # Export form data to JSON or XFDF
 ravpdf form export filled.pdf --format json --output data.json
@@ -243,42 +246,42 @@ ravpdf form export filled.pdf --format json --output data.json
 ravpdf form import blank_form.pdf --data data.json --output populated.pdf
 
 # Permanently flatten all interactive form fields into page content
-ravpdf form flatten populated.pdf --output flat.pdf
+ravpdf flatten populated.pdf --output flat.pdf
 
 # Apply diagonal watermark across all pages
 ravpdf watermark input.pdf --output watermarked.pdf \
-  --text "CONFIDENTIAL" --opacity 0.3 --rotation 45
+  --text "CONFIDENTIAL" --opacity 0.3 --angle 45
 
-# Apply legal Bates numbering
+# Apply legal Bates numbering (pass multiple inputs with an output directory for continuous numbering)
 ravpdf bates input.pdf --output numbered.pdf \
-  --prefix "CASE-2026-" --digits 6 --start 1 --position bottom-right
+  --prefix "CASE-2026-" --digits 6 --start 1
 ```
 
 ### Prepress, Standards, and Conversion
 ```bash
 # Validate compliance against PDF/A-1b or PDF/X-1a
-ravpdf standards validate document.pdf --standard pdf-a-1b
+ravpdf standards validate document.pdf --format pdfa-1b
 
 # Convert document to archival PDF/A-2b standard
-ravpdf standards convert input.pdf --standard pdf-a-2b --output archival.pdf
+ravpdf standards convert input.pdf --format pdfa-2b --output archival.pdf
 
-# Run preflight inspection profile
-ravpdf preflight input.pdf --profile "Magazine-Print"
+# Run preflight inspection profile (pdfa1b, print, quality)
+ravpdf preflight input.pdf --profile print
 
-# Generate color separations and print marks
-ravpdf prepress marks input.pdf --output prepress.pdf --crop --bleed --slug
+# Add prepress printer marks (trim, bleed, registration, color bars, info)
+ravpdf prepress marks input.pdf --output prepress.pdf --trim --bleed --slug-margin 36
 ```
 
 ### OCR and Optimization
 ```bash
 # Perform optical character recognition and generate searchable PDF
-ravpdf ocr scanned.pdf --output searchable.pdf --mode searchable-image
+ravpdf ocr scanned.pdf --output searchable.pdf --mode searchable-image --lang eng
 
-# Optimize PDF size by stripping unneeded metadata and recompressing streams
-ravpdf optimize input.pdf --output optimized.pdf --compress-streams --remove-unreferenced
+# Optimize PDF size (stream compression and unreferenced object pruning)
+ravpdf optimize input.pdf --output optimized.pdf
 
-# Linearize PDF for Fast Web View (byte-range streaming)
-ravpdf linearize input.pdf --output web_ready.pdf
+# Optimize and linearize PDF for Fast Web View (byte-range streaming)
+ravpdf optimize input.pdf --output web_ready.pdf --linearize
 ```
 
 ---
@@ -289,7 +292,7 @@ RavPDF is engineered strictly according to international document processing spe
 
 - **ISO 32000-1:2008**: Document management — Portable document format (PDF 1.7)
 - **ISO 32000-2:2020**: Document management — Portable document format (PDF 2.0)
-- **ISO 19005 (PDF/A-1, PDF/A-2, PDF/A-3, PDF/A-4)**: Electronic document file format for long-term preservation
+- **ISO 19005 (PDF/A-1b, PDF/A-2b, PDF/A-3b)**: Electronic document file format for long-term preservation
 - **ISO 15930 (PDF/X-1a, PDF/X-3, PDF/X-4)**: Graphic technology — Prepress digital data exchange
 - **ISO 14289 (PDF/UA-1)**: Universal accessibility in electronic document formats
 - **ISO 24517 (PDF/E-1)**: Engineering document format using PDF

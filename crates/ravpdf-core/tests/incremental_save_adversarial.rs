@@ -313,10 +313,11 @@ fn test_cyclic_prev_does_not_lock_up() {
         "Cyclic /Prev took too long ({:?}), likely locked up in infinite loop",
         elapsed
     );
-    // The parser successfully breaks the cycle and returns
+    // The parser breaks the cycle and explicitly reports the circular /Prev error
     assert!(
-        res.is_ok(),
-        "Parser gracefully recovers without cyclic lockup"
+        matches!(res, Err(ravpdf_core::error::PdfError::InvalidXRef(ref msg)) if msg.contains("Circular")),
+        "Expected circular /Prev InvalidXRef error, got: {:?}",
+        res
     );
 }
 

@@ -88,7 +88,8 @@ pub fn get_attachments(doc: &PdfDocument) -> Result<Vec<FileAttachment>> {
                         if let Some(ef_map) = doc.resolve(ef_map_obj).and_then(Object::as_dict) {
                             if let Some(stream_id) = ef_map.get_ref("F") {
                                 if let Some(Object::Stream(stream)) = doc.get_object(stream_id) {
-                                    let data = stream.decode().unwrap_or_else(|_| stream.raw_data.clone());
+                                    let data =
+                                        stream.decode().unwrap_or_else(|_| stream.raw_data.clone());
                                     let size = data.len();
 
                                     attachments.push(FileAttachment {
@@ -147,7 +148,8 @@ pub fn add_attachment(
     ef_entry.insert("F", stream_id);
     filespec.insert("EF", Object::Dictionary(ef_entry));
 
-    doc.objects.insert(filespec_id, Object::Dictionary(filespec));
+    doc.objects
+        .insert(filespec_id, Object::Dictionary(filespec));
 
     // 3. Ensure Catalog has /Names -> /EmbeddedFiles -> /Names array
     let catalog = doc
@@ -195,7 +197,11 @@ pub fn remove_attachment(doc: &mut PdfDocument, filename: &str) -> Result<bool> 
     doc.objects.remove(&stream_id);
 
     // Remove from name tree
-    if let Some(catalog) = doc.objects.get_mut(&doc.root_id).and_then(Object::as_dict_mut) {
+    if let Some(catalog) = doc
+        .objects
+        .get_mut(&doc.root_id)
+        .and_then(Object::as_dict_mut)
+    {
         if let Some(names_dict) = catalog.get_dict_mut("Names") {
             if let Some(ef_tree) = names_dict.get_dict_mut("EmbeddedFiles") {
                 if let Some(names_arr) = ef_tree.get_array_mut("Names") {
@@ -235,13 +241,21 @@ mod tests {
 
         // Add 1st attachment
         let report_csv = b"Year,Revenue,Expenses\n2025,1200000,850000\n2026,1650000,980000";
-        add_attachment(&mut doc, "annual_report.csv", Some("Financial data"), report_csv)
-            .expect("add attachment");
+        add_attachment(
+            &mut doc,
+            "annual_report.csv",
+            Some("Financial data"),
+            report_csv,
+        )
+        .expect("add attachment");
 
         let after_first = get_attachments(&doc).expect("get after first");
         assert_eq!(after_first.len(), 1);
         assert_eq!(after_first[0].filename, "annual_report.csv");
-        assert_eq!(after_first[0].description.as_deref(), Some("Financial data"));
+        assert_eq!(
+            after_first[0].description.as_deref(),
+            Some("Financial data")
+        );
         assert_eq!(after_first[0].data, report_csv);
 
         // Add 2nd attachment
@@ -260,7 +274,8 @@ mod tests {
         assert_eq!(reloaded_atts[1].data, readme);
 
         // Remove 1st attachment
-        let removed = remove_attachment(&mut reloaded, "annual_report.csv").expect("remove attachment");
+        let removed =
+            remove_attachment(&mut reloaded, "annual_report.csv").expect("remove attachment");
         assert!(removed);
 
         let final_atts = get_attachments(&reloaded).expect("get final");

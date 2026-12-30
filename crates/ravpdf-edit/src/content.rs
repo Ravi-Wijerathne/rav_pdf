@@ -99,57 +99,81 @@ pub struct FontSubstitute {
 /// Conforms to ISO 32000-1 Clause 9.6.2.2. Traceability: FR-04.12.
 pub fn suggest_font_substitute(requested_font: &str) -> FontSubstitute {
     let lower = requested_font.to_lowercase();
+    let is_exact_std14 = matches!(
+        lower.as_str(),
+        "helvetica"
+            | "helvetica-bold"
+            | "helvetica-oblique"
+            | "helvetica-boldoblique"
+            | "times-roman"
+            | "times-bold"
+            | "times-italic"
+            | "times-bolditalic"
+            | "courier"
+            | "courier-bold"
+            | "courier-oblique"
+            | "courier-boldoblique"
+            | "symbol"
+            | "zapfdingbats"
+    );
     if lower.contains("helvetica") || lower == "arial" {
-        let is_exact = lower.contains("helvetica");
-        let sub = if lower.contains("bold") && (lower.contains("italic") || lower.contains("oblique")) {
-            "Helvetica-BoldOblique"
-        } else if lower.contains("bold") {
-            "Helvetica-Bold"
-        } else if lower.contains("italic") || lower.contains("oblique") {
-            "Helvetica-Oblique"
-        } else {
-            "Helvetica"
-        };
+        let sub =
+            if lower.contains("bold") && (lower.contains("italic") || lower.contains("oblique")) {
+                "Helvetica-BoldOblique"
+            } else if lower.contains("bold") {
+                "Helvetica-Bold"
+            } else if lower.contains("italic") || lower.contains("oblique") {
+                "Helvetica-Oblique"
+            } else {
+                "Helvetica"
+            };
+        let is_exact = is_exact_std14;
         FontSubstitute {
             requested_font: requested_font.to_string(),
             substitute_font: sub,
             is_exact_match: is_exact,
             note: if is_exact {
                 "Standard PDF Helvetica font match"
-            } else {
+            } else if lower == "arial" {
                 "Substituted Arial with standard PDF Helvetica (ISO 32000-1 Clause 9.6.2.2)"
+            } else {
+                "Substituted font variant with standard PDF Helvetica (ISO 32000-1 Clause 9.6.2.2)"
             },
         }
     } else if lower.contains("times") {
-        let is_exact = lower.contains("times-roman");
-        let sub = if lower.contains("bold") && (lower.contains("italic") || lower.contains("oblique")) {
-            "Times-BoldItalic"
-        } else if lower.contains("bold") {
-            "Times-Bold"
-        } else if lower.contains("italic") || lower.contains("oblique") {
-            "Times-Italic"
-        } else {
-            "Times-Roman"
-        };
+        let sub =
+            if lower.contains("bold") && (lower.contains("italic") || lower.contains("oblique")) {
+                "Times-BoldItalic"
+            } else if lower.contains("bold") {
+                "Times-Bold"
+            } else if lower.contains("italic") || lower.contains("oblique") {
+                "Times-Italic"
+            } else {
+                "Times-Roman"
+            };
+        let is_exact = is_exact_std14;
         FontSubstitute {
             requested_font: requested_font.to_string(),
             substitute_font: sub,
             is_exact_match: is_exact,
             note: if is_exact {
-                "Standard PDF Times-Roman font match"
+                "Standard PDF Times font match"
             } else {
-                "Substituted Times New Roman with standard PDF Times-Roman"
+                "Substituted Times font variant with standard PDF Times family"
             },
         }
     } else if lower.contains("courier") || lower.contains("mono") || lower.contains("consolas") {
-        let is_exact = lower.contains("courier");
-        let sub = if lower.contains("bold") {
-            "Courier-Bold"
-        } else if lower.contains("italic") || lower.contains("oblique") {
-            "Courier-Oblique"
-        } else {
-            "Courier"
-        };
+        let sub =
+            if lower.contains("bold") && (lower.contains("italic") || lower.contains("oblique")) {
+                "Courier-BoldOblique"
+            } else if lower.contains("bold") {
+                "Courier-Bold"
+            } else if lower.contains("italic") || lower.contains("oblique") {
+                "Courier-Oblique"
+            } else {
+                "Courier"
+            };
+        let is_exact = is_exact_std14;
         FontSubstitute {
             requested_font: requested_font.to_string(),
             substitute_font: sub,
@@ -157,17 +181,26 @@ pub fn suggest_font_substitute(requested_font: &str) -> FontSubstitute {
             note: if is_exact {
                 "Standard PDF Courier font match"
             } else {
-                "Substituted monospace font with standard PDF Courier"
+                "Substituted monospace font with standard PDF Courier family"
             },
         }
-    } else if lower.contains("calibri") || lower.contains("segoe") || lower.contains("tahoma") || lower.contains("roboto") || lower.contains("inter") {
+    } else if lower.contains("calibri")
+        || lower.contains("segoe")
+        || lower.contains("tahoma")
+        || lower.contains("roboto")
+        || lower.contains("inter")
+    {
         FontSubstitute {
             requested_font: requested_font.to_string(),
             substitute_font: "Helvetica",
             is_exact_match: false,
             note: "Sans-serif font visually substituted with standard PDF Helvetica",
         }
-    } else if lower.contains("georgia") || lower.contains("garamond") || lower.contains("palatino") || lower.contains("cambria") {
+    } else if lower.contains("georgia")
+        || lower.contains("garamond")
+        || lower.contains("palatino")
+        || lower.contains("cambria")
+    {
         FontSubstitute {
             requested_font: requested_font.to_string(),
             substitute_font: "Times-Roman",
@@ -175,18 +208,28 @@ pub fn suggest_font_substitute(requested_font: &str) -> FontSubstitute {
             note: "Serif font visually substituted with standard PDF Times-Roman",
         }
     } else if lower.contains("symbol") {
+        let is_exact = is_exact_std14;
         FontSubstitute {
             requested_font: requested_font.to_string(),
             substitute_font: "Symbol",
-            is_exact_match: true,
-            note: "Standard PDF Symbol font",
+            is_exact_match: is_exact,
+            note: if is_exact {
+                "Standard PDF Symbol font"
+            } else {
+                "Substituted symbol font with standard PDF Symbol"
+            },
         }
     } else if lower.contains("zapf") || lower.contains("dingbat") {
+        let is_exact = is_exact_std14;
         FontSubstitute {
             requested_font: requested_font.to_string(),
             substitute_font: "ZapfDingbats",
-            is_exact_match: true,
-            note: "Standard PDF ZapfDingbats font",
+            is_exact_match: is_exact,
+            note: if is_exact {
+                "Standard PDF ZapfDingbats font"
+            } else {
+                "Substituted dingbat font with standard PDF ZapfDingbats"
+            },
         }
     } else {
         FontSubstitute {
@@ -340,24 +383,32 @@ pub fn extract_page_text_spans(doc: &PdfDocument, page_index: usize) -> Result<V
                     }
                     "rg" => {
                         if operands.len() >= 3 {
-                            let r = token_as_f64(&operands[operands.len() - 3]).unwrap_or(0.0) as f32;
-                            let g = token_as_f64(&operands[operands.len() - 2]).unwrap_or(0.0) as f32;
-                            let b = token_as_f64(&operands[operands.len() - 1]).unwrap_or(0.0) as f32;
+                            let r =
+                                token_as_f64(&operands[operands.len() - 3]).unwrap_or(0.0) as f32;
+                            let g =
+                                token_as_f64(&operands[operands.len() - 2]).unwrap_or(0.0) as f32;
+                            let b =
+                                token_as_f64(&operands[operands.len() - 1]).unwrap_or(0.0) as f32;
                             cur_color = (r, g, b);
                         }
                     }
                     "g" => {
                         if !operands.is_empty() {
-                            let gray = token_as_f64(&operands[operands.len() - 1]).unwrap_or(0.0) as f32;
+                            let gray =
+                                token_as_f64(&operands[operands.len() - 1]).unwrap_or(0.0) as f32;
                             cur_color = (gray, gray, gray);
                         }
                     }
                     "k" => {
                         if operands.len() >= 4 {
-                            let c = token_as_f64(&operands[operands.len() - 4]).unwrap_or(0.0) as f32;
-                            let m = token_as_f64(&operands[operands.len() - 3]).unwrap_or(0.0) as f32;
-                            let y = token_as_f64(&operands[operands.len() - 2]).unwrap_or(0.0) as f32;
-                            let k = token_as_f64(&operands[operands.len() - 1]).unwrap_or(0.0) as f32;
+                            let c =
+                                token_as_f64(&operands[operands.len() - 4]).unwrap_or(0.0) as f32;
+                            let m =
+                                token_as_f64(&operands[operands.len() - 3]).unwrap_or(0.0) as f32;
+                            let y =
+                                token_as_f64(&operands[operands.len() - 2]).unwrap_or(0.0) as f32;
+                            let k =
+                                token_as_f64(&operands[operands.len() - 1]).unwrap_or(0.0) as f32;
                             let r = (1.0 - c) * (1.0 - k);
                             let g = (1.0 - m) * (1.0 - k);
                             let b = (1.0 - y) * (1.0 - k);
@@ -366,17 +417,20 @@ pub fn extract_page_text_spans(doc: &PdfDocument, page_index: usize) -> Result<V
                     }
                     "Tc" => {
                         if !operands.is_empty() {
-                            cur_char_spacing = token_as_f64(&operands[operands.len() - 1]).unwrap_or(0.0);
+                            cur_char_spacing =
+                                token_as_f64(&operands[operands.len() - 1]).unwrap_or(0.0);
                         }
                     }
                     "Tw" => {
                         if !operands.is_empty() {
-                            cur_word_spacing = token_as_f64(&operands[operands.len() - 1]).unwrap_or(0.0);
+                            cur_word_spacing =
+                                token_as_f64(&operands[operands.len() - 1]).unwrap_or(0.0);
                         }
                     }
                     "TL" => {
                         if !operands.is_empty() {
-                            cur_leading = token_as_f64(&operands[operands.len() - 1]).unwrap_or(14.0);
+                            cur_leading =
+                                token_as_f64(&operands[operands.len() - 1]).unwrap_or(14.0);
                         }
                     }
                     "Td" => {
@@ -419,7 +473,9 @@ pub fn extract_page_text_spans(doc: &PdfDocument, page_index: usize) -> Result<V
                         let font_key = cur_font.strip_prefix('/').unwrap_or(&cur_font);
                         let font_info = fonts.get(font_key);
                         if !operands.is_empty() {
-                            if let Some(text) = token_as_decoded_text(&operands[operands.len() - 1], font_info) {
+                            if let Some(text) =
+                                token_as_decoded_text(&operands[operands.len() - 1], font_info)
+                            {
                                 if !text.is_empty() {
                                     spans.push(TextSpan {
                                         text: text.clone(),
@@ -431,7 +487,8 @@ pub fn extract_page_text_spans(doc: &PdfDocument, page_index: usize) -> Result<V
                                         char_spacing: cur_char_spacing,
                                         word_spacing: cur_word_spacing,
                                     });
-                                    tm_x += text.len() as f64 * cur_font_size * 0.52 + cur_char_spacing * text.len() as f64;
+                                    tm_x += text.len() as f64 * cur_font_size * 0.52
+                                        + cur_char_spacing * text.len() as f64;
                                 }
                             }
                         }
@@ -443,7 +500,9 @@ pub fn extract_page_text_spans(doc: &PdfDocument, page_index: usize) -> Result<V
                         tm_x = lm_x;
                         tm_y = lm_y;
                         if !operands.is_empty() {
-                            if let Some(text) = token_as_decoded_text(&operands[operands.len() - 1], font_info) {
+                            if let Some(text) =
+                                token_as_decoded_text(&operands[operands.len() - 1], font_info)
+                            {
                                 if !text.is_empty() {
                                     spans.push(TextSpan {
                                         text: text.clone(),
@@ -464,12 +523,16 @@ pub fn extract_page_text_spans(doc: &PdfDocument, page_index: usize) -> Result<V
                         let font_key = cur_font.strip_prefix('/').unwrap_or(&cur_font);
                         let font_info = fonts.get(font_key);
                         if operands.len() >= 3 {
-                            cur_word_spacing = token_as_f64(&operands[operands.len() - 3]).unwrap_or(0.0);
-                            cur_char_spacing = token_as_f64(&operands[operands.len() - 2]).unwrap_or(0.0);
+                            cur_word_spacing =
+                                token_as_f64(&operands[operands.len() - 3]).unwrap_or(0.0);
+                            cur_char_spacing =
+                                token_as_f64(&operands[operands.len() - 2]).unwrap_or(0.0);
                             lm_y -= cur_leading;
                             tm_x = lm_x;
                             tm_y = lm_y;
-                            if let Some(text) = token_as_decoded_text(&operands[operands.len() - 1], font_info) {
+                            if let Some(text) =
+                                token_as_decoded_text(&operands[operands.len() - 1], font_info)
+                            {
                                 if !text.is_empty() {
                                     spans.push(TextSpan {
                                         text: text.clone(),
@@ -548,7 +611,6 @@ pub fn replace_text_span_in_page(
     let contents_ids = page.contents_ids;
     let mut total_replacements = 0;
 
-    let escaped_new = escape_pdf_string(new_text);
     let mut font_resource_to_add: Option<String> = None;
 
     for content_id in contents_ids {
@@ -557,7 +619,7 @@ pub fn replace_text_span_in_page(
             let (new_bytes, count, used_font) = replace_text_in_stream_bytes(
                 &decoded,
                 target_text,
-                &escaped_new,
+                new_text,
                 new_font_name,
                 new_font_size,
                 new_color,
@@ -591,7 +653,7 @@ pub fn replace_text_span_in_page(
 fn replace_text_in_stream_bytes(
     data: &[u8],
     target_text: &str,
-    escaped_new: &str,
+    new_text: &str,
     new_font_name: Option<&str>,
     new_font_size: Option<f64>,
     new_color: Option<(f32, f32, f32)>,
@@ -600,6 +662,7 @@ fn replace_text_in_stream_bytes(
     let mut count = 0;
     let mut i = 0;
     let mut used_font_name: Option<String> = None;
+    let mut array_start_positions: Vec<usize> = Vec::new();
 
     while i < data.len() {
         let b = data[i];
@@ -615,6 +678,14 @@ fn replace_text_in_stream_bytes(
                     break;
                 }
             }
+        } else if b == b'[' {
+            array_start_positions.push(out.len());
+            out.push(b);
+            i += 1;
+        } else if b == b']' {
+            array_start_positions.pop();
+            out.push(b);
+            i += 1;
         } else if b == b'(' {
             let start = i;
             i += 1;
@@ -644,21 +715,34 @@ fn replace_text_in_stream_bytes(
             let decoded_str = decode_pdf_string(raw_inner);
             if decoded_str.contains(target_text) {
                 count += 1;
-                let replaced_str = decoded_str.replace(target_text, escaped_new);
+                let replaced_str = decoded_str.replace(target_text, new_text);
 
+                let mut prefix_cmds = String::new();
                 if let Some(font_name) = new_font_name {
                     let sz = new_font_size.unwrap_or(12.0);
-                    let font_cmd = format!("\n/{} {:.2} Tf\n", font_name, sz);
-                    out.extend_from_slice(font_cmd.as_bytes());
+                    prefix_cmds.push_str(&format!("\n/{} {:.2} Tf\n", font_name, sz));
                     used_font_name = Some(font_name.to_string());
                 } else if let Some(sz) = new_font_size {
-                    let font_cmd = format!("\n/F1 {:.2} Tf\n", sz);
-                    out.extend_from_slice(font_cmd.as_bytes());
+                    prefix_cmds.push_str(&format!("\n/F1 {:.2} Tf\n", sz));
+                    used_font_name = Some("F1".to_string());
                 }
 
                 if let Some((r, g, b)) = new_color {
-                    let color_cmd = format!("{:.3} {:.3} {:.3} rg\n", r, g, b);
-                    out.extend_from_slice(color_cmd.as_bytes());
+                    prefix_cmds.push_str(&format!("{:.3} {:.3} {:.3} rg\n", r, g, b));
+                }
+
+                if !prefix_cmds.is_empty() {
+                    if let Some(&arr_pos) = array_start_positions.first() {
+                        // Emit Tf/rg BEFORE the enclosing TJ array so array syntax stays valid
+                        let cmd_bytes = prefix_cmds.as_bytes();
+                        out.splice(arr_pos..arr_pos, cmd_bytes.iter().copied());
+                        let delta = cmd_bytes.len();
+                        for pos in &mut array_start_positions {
+                            *pos += delta;
+                        }
+                    } else {
+                        out.extend_from_slice(prefix_cmds.as_bytes());
+                    }
                 }
 
                 let escaped_final = escape_pdf_string(&replaced_str);
@@ -730,18 +814,31 @@ pub fn insert_formatted_text_block(
 
     let mut content = String::from("\nq\n");
     let font_key = match options.font_family.as_str() {
+        "Helvetica" => "F1",
         "Helvetica-Bold" => "F_HB",
         "Helvetica-Oblique" => "F_HO",
+        "Helvetica-BoldOblique" => "F_HBO",
         "Times-Roman" => "F_TR",
         "Times-Bold" => "F_TB",
+        "Times-Italic" => "F_TI",
+        "Times-BoldItalic" => "F_TBI",
         "Courier" => "F_CR",
         "Courier-Bold" => "F_CB",
+        "Courier-Oblique" => "F_CO",
+        "Courier-BoldOblique" => "F_CBO",
+        "Symbol" => "F_SYM",
+        "ZapfDingbats" => "F_ZD",
         _ => "F1",
     };
 
     content.push_str(&format!(
         "BT\n/{} {:.2} Tf\n{:.3} {:.3} {:.3} rg\n{:.2} Tc\n",
-        font_key, options.font_size, options.color.0, options.color.1, options.color.2, options.char_spacing
+        font_key,
+        options.font_size,
+        options.color.0,
+        options.color.1,
+        options.color.2,
+        options.char_spacing
     ));
 
     let top_y = options.rect[1] + options.rect[3] - options.font_size;
@@ -776,7 +873,10 @@ pub fn insert_formatted_text_block(
                     let spaces = line_text.chars().filter(|c| *c == ' ').count();
                     if spaces > 0 && block_w > natural_w {
                         let extra_per_space = (block_w - natural_w) / spaces as f64;
-                        (options.rect[0], extra_per_space.min(options.font_size * 0.8))
+                        (
+                            options.rect[0],
+                            extra_per_space.min(options.font_size * 0.8),
+                        )
                     } else {
                         (options.rect[0], 0.0)
                     }
@@ -811,11 +911,23 @@ pub fn insert_formatted_text_block(
         for &(lx, ly, lw) in &line_decorations {
             if options.underline {
                 let uy = ly - 2.0;
-                content.push_str(&format!("{:.2} {:.2} m {:.2} {:.2} l S\n", lx, uy, lx + lw, uy));
+                content.push_str(&format!(
+                    "{:.2} {:.2} m {:.2} {:.2} l S\n",
+                    lx,
+                    uy,
+                    lx + lw,
+                    uy
+                ));
             }
             if options.strikethrough {
                 let sy = ly + options.font_size * 0.32;
-                content.push_str(&format!("{:.2} {:.2} m {:.2} {:.2} l S\n", lx, sy, lx + lw, sy));
+                content.push_str(&format!(
+                    "{:.2} {:.2} m {:.2} {:.2} l S\n",
+                    lx,
+                    sy,
+                    lx + lw,
+                    sy
+                ));
             }
         }
     }
@@ -841,7 +953,10 @@ pub fn insert_formatted_text_block(
         }
         Some(Object::Reference(orig_id)) => {
             let orig = *orig_id;
-            page_dict.insert("Contents", vec![Object::Reference(orig), Object::Reference(stream_id)]);
+            page_dict.insert(
+                "Contents",
+                vec![Object::Reference(orig), Object::Reference(stream_id)],
+            );
         }
         _ => {
             page_dict.insert("Contents", stream_id);
@@ -894,7 +1009,10 @@ pub fn append_text_block(
         }
         Some(Object::Reference(orig_id)) => {
             let orig = *orig_id;
-            page_dict.insert("Contents", vec![Object::Reference(orig), Object::Reference(stream_id)]);
+            page_dict.insert(
+                "Contents",
+                vec![Object::Reference(orig), Object::Reference(stream_id)],
+            );
         }
         _ => {
             page_dict.insert("Contents", stream_id);
@@ -946,7 +1064,8 @@ pub fn insert_raw_image(
     let cmd_stream_id = doc.next_object_id();
     let mut cmd_stream = PdfStream::with_plain_data(PdfDictionary::new(), paint_cmd.into_bytes());
     let _ = cmd_stream.compress_flate();
-    doc.objects.insert(cmd_stream_id, Object::Stream(cmd_stream));
+    doc.objects
+        .insert(cmd_stream_id, Object::Stream(cmd_stream));
 
     let page_obj = doc
         .objects
@@ -962,7 +1081,10 @@ pub fn insert_raw_image(
         }
         Some(Object::Reference(orig_id)) => {
             let orig = *orig_id;
-            page_dict.insert("Contents", vec![Object::Reference(orig), Object::Reference(cmd_stream_id)]);
+            page_dict.insert(
+                "Contents",
+                vec![Object::Reference(orig), Object::Reference(cmd_stream_id)],
+            );
         }
         _ => {
             page_dict.insert("Contents", cmd_stream_id);
@@ -1045,12 +1167,17 @@ pub fn ensure_font_registered(page_dict: &mut PdfDictionary, font_key: &str) {
             let base_font = match font_key {
                 "F_HB" | "Helvetica-Bold" => "Helvetica-Bold",
                 "F_HO" | "Helvetica-Oblique" => "Helvetica-Oblique",
+                "F_HBO" | "Helvetica-BoldOblique" => "Helvetica-BoldOblique",
                 "F_TR" | "Times-Roman" => "Times-Roman",
                 "F_TB" | "Times-Bold" => "Times-Bold",
+                "F_TI" | "Times-Italic" => "Times-Italic",
+                "F_TBI" | "Times-BoldItalic" => "Times-BoldItalic",
                 "F_CR" | "Courier" => "Courier",
                 "F_CB" | "Courier-Bold" => "Courier-Bold",
-                "Symbol" => "Symbol",
-                "ZapfDingbats" => "ZapfDingbats",
+                "F_CO" | "Courier-Oblique" => "Courier-Oblique",
+                "F_CBO" | "Courier-BoldOblique" => "Courier-BoldOblique",
+                "F_SYM" | "Symbol" => "Symbol",
+                "F_ZD" | "ZapfDingbats" => "ZapfDingbats",
                 _ => "Helvetica",
             };
 
@@ -1086,18 +1213,8 @@ mod tests {
         .expect("append text");
 
         let raw_pixels = vec![255u8; 10 * 10 * 3];
-        insert_raw_image(
-            &mut doc,
-            0,
-            raw_pixels,
-            10,
-            10,
-            100.0,
-            500.0,
-            100.0,
-            100.0,
-        )
-        .expect("insert raw image");
+        insert_raw_image(&mut doc, 0, raw_pixels, 10, 10, 100.0, 500.0, 100.0, 100.0)
+            .expect("insert raw image");
 
         let content = doc.get_page_content(0).expect("get content");
         assert!(!content.is_empty());
@@ -1163,7 +1280,8 @@ mod tests {
         };
 
         let sample_para = "RavPDF delivers high-performance PDF manipulation conforming strictly to ISO 32000-1 and ISO 32000-2 specifications with memory safety.";
-        insert_formatted_text_block(&mut doc, 0, sample_para, &options).expect("insert formatted block");
+        insert_formatted_text_block(&mut doc, 0, sample_para, &options)
+            .expect("insert formatted block");
 
         let content = doc.get_page_content(0).expect("get content");
         let content_str = String::from_utf8_lossy(&content);
@@ -1186,5 +1304,114 @@ mod tests {
         let courier_sub = suggest_font_substitute("Courier");
         assert_eq!(courier_sub.substitute_font, "Courier");
         assert!(courier_sub.is_exact_match);
+    }
+
+    #[test]
+    fn test_replace_text_in_tj_array_and_no_double_escape() {
+        let mut doc = PdfDocument::new();
+        doc.add_page_with_content(
+            612.0,
+            792.0,
+            b"BT /F1 12 Tf 72 720 Td [(Hello ) -20 (World)] TJ ET".to_vec(),
+        );
+
+        let count = replace_text_span_in_page(
+            &mut doc,
+            0,
+            "World",
+            "A(B)",
+            Some("Helvetica-Bold"),
+            Some(14.0),
+            None,
+        )
+        .expect("replace in TJ");
+        assert_eq!(count, 1);
+
+        let updated = String::from_utf8_lossy(&doc.get_page_content(0).unwrap()).into_owned();
+        let arr_pos = updated.find('[').expect("array open");
+        let tf_pos = updated.find("/Helvetica-Bold 14.00 Tf").expect("font cmd");
+        assert!(
+            tf_pos < arr_pos,
+            "Tf operator must be emitted before TJ array: {}",
+            updated
+        );
+        assert!(
+            updated.contains("(A\\(B\\))"),
+            "parens must be escaped exactly once: {}",
+            updated
+        );
+        assert!(
+            !updated.contains("\\\\("),
+            "must not double-escape: {}",
+            updated
+        );
+    }
+
+    #[test]
+    fn test_all_14_standard_fonts_registered_and_substitute_accuracy() {
+        let std14 = [
+            "Helvetica",
+            "Helvetica-Bold",
+            "Helvetica-Oblique",
+            "Helvetica-BoldOblique",
+            "Times-Roman",
+            "Times-Bold",
+            "Times-Italic",
+            "Times-BoldItalic",
+            "Courier",
+            "Courier-Bold",
+            "Courier-Oblique",
+            "Courier-BoldOblique",
+            "Symbol",
+            "ZapfDingbats",
+        ];
+
+        let mut doc = PdfDocument::new();
+        doc.add_blank_page(612.0, 792.0);
+        for font in std14 {
+            let sub = suggest_font_substitute(font);
+            assert_eq!(sub.substitute_font, font);
+            assert!(sub.is_exact_match, "{} must be an exact match", font);
+
+            let opts = FormattedTextBlockOptions {
+                font_family: font.to_string(),
+                ..Default::default()
+            };
+            insert_formatted_text_block(&mut doc, 0, font, &opts).expect("insert formatted block");
+        }
+
+        let page_id = doc.page_ids()[0];
+        let font_dict = doc
+            .objects
+            .get(&page_id)
+            .and_then(Object::as_dict)
+            .and_then(|d| d.get_dict("Resources"))
+            .and_then(|r| r.get_dict("Font"))
+            .expect("page font dict");
+
+        let registered_base_fonts: std::collections::HashSet<&str> = font_dict
+            .map
+            .values()
+            .filter_map(|v| v.as_dict().and_then(|fd| fd.get_name("BaseFont")))
+            .collect();
+        for font in std14 {
+            assert!(
+                registered_base_fonts.contains(font),
+                "BaseFont {} must be registered",
+                font
+            );
+        }
+
+        let h_foo = suggest_font_substitute("Helvetica-Foo");
+        assert!(!h_foo.is_exact_match);
+        assert_eq!(h_foo.substitute_font, "Helvetica");
+
+        let times_bold = suggest_font_substitute("Times-Bold");
+        assert!(times_bold.is_exact_match);
+        assert_eq!(times_bold.substitute_font, "Times-Bold");
+
+        let courier_bi = suggest_font_substitute("Courier Bold Italic");
+        assert_eq!(courier_bi.substitute_font, "Courier-BoldOblique");
+        assert!(!courier_bi.is_exact_match);
     }
 }

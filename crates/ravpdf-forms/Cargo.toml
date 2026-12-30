@@ -13,3 +13,5 @@ serde_json.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
+qrcode.workspace = true
+barcodes.workspace = true

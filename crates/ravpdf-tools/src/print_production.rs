@@ -80,6 +80,23 @@ pub fn apply_plate_separations(
     .filter(|&&b| b)
     .count();
 
+    // Commercial paper white stock tint (matches color_management::apply_soft_proof, FR-23.2.4)
+    let paper_tint_r = if config.simulate_paper_white {
+        0.985f32
+    } else {
+        1.0f32
+    };
+    let paper_tint_g = if config.simulate_paper_white {
+        0.980f32
+    } else {
+        1.0f32
+    };
+    let paper_tint_b = if config.simulate_paper_white {
+        0.965f32
+    } else {
+        1.0f32
+    };
+
     let mut sum_c = 0.0f64;
     let mut sum_m = 0.0f64;
     let mut sum_y = 0.0f64;
@@ -151,10 +168,10 @@ pub fn apply_plate_separations(
         let eff_y = if config.show_yellow { y } else { 0.0 };
         let eff_k = if config.show_black { k } else { 0.0 };
 
-        // Convert back to DeviceRGB display coordinates
-        let out_r = ((1.0 - eff_c) * (1.0 - eff_k)).clamp(0.0, 1.0);
-        let out_g = ((1.0 - eff_m) * (1.0 - eff_k)).clamp(0.0, 1.0);
-        let out_b = ((1.0 - eff_y) * (1.0 - eff_k)).clamp(0.0, 1.0);
+        // Convert back to DeviceRGB display coordinates with optional paper white substrate tint
+        let out_r = (((1.0 - eff_c) * (1.0 - eff_k)) * paper_tint_r).clamp(0.0, 1.0);
+        let out_g = (((1.0 - eff_m) * (1.0 - eff_k)) * paper_tint_g).clamp(0.0, 1.0);
+        let out_b = (((1.0 - eff_y) * (1.0 - eff_k)) * paper_tint_b).clamp(0.0, 1.0);
 
         out[idx] = (out_r * 255.0) as u8;
         out[idx + 1] = (out_g * 255.0) as u8;
@@ -267,7 +284,10 @@ pub fn inspect_page_objects(
                         _ => None,
                     };
                     if let Some(gs) = d {
-                        if gs.get("ca").is_some() || gs.get("CA").is_some() || gs.get("BM").is_some() {
+                        if gs.get("ca").is_some()
+                            || gs.get("CA").is_some()
+                            || gs.get("BM").is_some()
+                        {
                             transparency_present = true;
                         }
                         if gs.get("OP").is_some() || gs.get("op").is_some() {
@@ -329,22 +349,98 @@ fn draw_bullseye(cx: f64, cy: f64, r1: f64, r2: f64) -> String {
     let k1 = 0.55228475 * r1;
     // Outer circle
     s.push_str(&format!("{:.2} {:.2} m\n", cx, cy + r1));
-    s.push_str(&format!("{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n", cx + k1, cy + r1, cx + r1, cy + k1, cx + r1, cy));
-    s.push_str(&format!("{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n", cx + r1, cy - k1, cx + k1, cy - r1, cx, cy - r1));
-    s.push_str(&format!("{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n", cx - k1, cy - r1, cx - r1, cy - k1, cx - r1, cy));
-    s.push_str(&format!("{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n", cx - r1, cy + k1, cx - k1, cy + r1, cx, cy + r1));
+    s.push_str(&format!(
+        "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n",
+        cx + k1,
+        cy + r1,
+        cx + r1,
+        cy + k1,
+        cx + r1,
+        cy
+    ));
+    s.push_str(&format!(
+        "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n",
+        cx + r1,
+        cy - k1,
+        cx + k1,
+        cy - r1,
+        cx,
+        cy - r1
+    ));
+    s.push_str(&format!(
+        "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n",
+        cx - k1,
+        cy - r1,
+        cx - r1,
+        cy - k1,
+        cx - r1,
+        cy
+    ));
+    s.push_str(&format!(
+        "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n",
+        cx - r1,
+        cy + k1,
+        cx - k1,
+        cy + r1,
+        cx,
+        cy + r1
+    ));
     s.push_str("S\n");
     // Inner circle
     let k2 = 0.55228475 * r2;
     s.push_str(&format!("{:.2} {:.2} m\n", cx, cy + r2));
-    s.push_str(&format!("{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n", cx + k2, cy + r2, cx + r2, cy + k2, cx + r2, cy));
-    s.push_str(&format!("{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n", cx + r2, cy - k2, cx + k2, cy - r2, cx, cy - r2));
-    s.push_str(&format!("{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n", cx - k2, cy - r2, cx - r2, cy - k2, cx - r2, cy));
-    s.push_str(&format!("{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n", cx - k2, cy + k2, cx - k2, cy + r2, cx, cy + r2));
+    s.push_str(&format!(
+        "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n",
+        cx + k2,
+        cy + r2,
+        cx + r2,
+        cy + k2,
+        cx + r2,
+        cy
+    ));
+    s.push_str(&format!(
+        "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n",
+        cx + r2,
+        cy - k2,
+        cx + k2,
+        cy - r2,
+        cx,
+        cy - r2
+    ));
+    s.push_str(&format!(
+        "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n",
+        cx - k2,
+        cy - r2,
+        cx - r2,
+        cy - k2,
+        cx - r2,
+        cy
+    ));
+    s.push_str(&format!(
+        "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c\n",
+        cx - r2,
+        cy + k2,
+        cx - k2,
+        cy + r2,
+        cx,
+        cy + r2
+    ));
     s.push_str("S\n");
     // Crosshairs
-    s.push_str(&format!("{:.2} {:.2} m {:.2} {:.2} l S\n", cx - r1 - 4.0, cy, cx + r1 + 4.0, cy));
-    s.push_str(&format!("{:.2} {:.2} m {:.2} {:.2} l S\n", cx, cy - r1 - 4.0, cx, cy + r1 + 4.0));
+    s.push_str(&format!(
+        "{:.2} {:.2} m {:.2} {:.2} l S\n",
+        cx - r1 - 4.0,
+        cy,
+        cx + r1 + 4.0,
+        cy
+    ));
+    s.push_str(&format!(
+        "{:.2} {:.2} m {:.2} {:.2} l S\n",
+        cx,
+        cy - r1 - 4.0,
+        cx,
+        cy + r1 + 4.0
+    ));
     s
 }
 
@@ -352,22 +448,40 @@ fn draw_color_bars(x: f64, y: f64) -> String {
     let mut s = String::new();
     let patches = [
         // Cyan tints
-        (1.0, 0.0, 0.0, 0.0), (0.75, 0.0, 0.0, 0.0), (0.5, 0.0, 0.0, 0.0), (0.25, 0.0, 0.0, 0.0),
+        (1.0, 0.0, 0.0, 0.0),
+        (0.75, 0.0, 0.0, 0.0),
+        (0.5, 0.0, 0.0, 0.0),
+        (0.25, 0.0, 0.0, 0.0),
         // Magenta tints
-        (0.0, 1.0, 0.0, 0.0), (0.0, 0.75, 0.0, 0.0), (0.0, 0.5, 0.0, 0.0), (0.0, 0.25, 0.0, 0.0),
+        (0.0, 1.0, 0.0, 0.0),
+        (0.0, 0.75, 0.0, 0.0),
+        (0.0, 0.5, 0.0, 0.0),
+        (0.0, 0.25, 0.0, 0.0),
         // Yellow tints
-        (0.0, 0.0, 1.0, 0.0), (0.0, 0.0, 0.75, 0.0), (0.0, 0.0, 0.5, 0.0), (0.0, 0.0, 0.25, 0.0),
+        (0.0, 0.0, 1.0, 0.0),
+        (0.0, 0.0, 0.75, 0.0),
+        (0.0, 0.0, 0.5, 0.0),
+        (0.0, 0.0, 0.25, 0.0),
         // Black tints
-        (0.0, 0.0, 0.0, 1.0), (0.0, 0.0, 0.0, 0.75), (0.0, 0.0, 0.0, 0.5), (0.0, 0.0, 0.0, 0.25),
+        (0.0, 0.0, 0.0, 1.0),
+        (0.0, 0.0, 0.0, 0.75),
+        (0.0, 0.0, 0.0, 0.5),
+        (0.0, 0.0, 0.0, 0.25),
         // Process mixes
-        (1.0, 1.0, 0.0, 0.0), (1.0, 0.0, 1.0, 0.0), (0.0, 1.0, 1.0, 0.0), (1.0, 1.0, 1.0, 1.0),
+        (1.0, 1.0, 0.0, 0.0),
+        (1.0, 0.0, 1.0, 0.0),
+        (0.0, 1.0, 1.0, 0.0),
+        (1.0, 1.0, 1.0, 1.0),
     ];
     let patch_w = 6.0;
     let patch_h = 6.0;
     for (i, &(c, m, y_c, k)) in patches.iter().enumerate() {
         let px = x + (i as f64) * (patch_w + 1.0);
         s.push_str(&format!("{:.3} {:.3} {:.3} {:.3} k\n", c, m, y_c, k));
-        s.push_str(&format!("{:.2} {:.2} {:.2} {:.2} re f\n", px, y, patch_w, patch_h));
+        s.push_str(&format!(
+            "{:.2} {:.2} {:.2} {:.2} re f\n",
+            px, y, patch_w, patch_h
+        ));
     }
     s
 }
@@ -375,25 +489,70 @@ fn draw_color_bars(x: f64, y: f64) -> String {
 fn draw_corner_ticks(x1: f64, y1: f64, x2: f64, y2: f64, offset: f64, length: f64) -> String {
     let mut s = String::new();
     // Bottom-Left
-    s.push_str(&format!("{:.2} {:.2} m {:.2} {:.2} l S\n", x1 - offset - length, y1, x1 - offset, y1));
-    s.push_str(&format!("{:.2} {:.2} m {:.2} {:.2} l S\n", x1, y1 - offset - length, x1, y1 - offset));
+    s.push_str(&format!(
+        "{:.2} {:.2} m {:.2} {:.2} l S\n",
+        x1 - offset - length,
+        y1,
+        x1 - offset,
+        y1
+    ));
+    s.push_str(&format!(
+        "{:.2} {:.2} m {:.2} {:.2} l S\n",
+        x1,
+        y1 - offset - length,
+        x1,
+        y1 - offset
+    ));
     // Bottom-Right
-    s.push_str(&format!("{:.2} {:.2} m {:.2} {:.2} l S\n", x2 + offset, y1, x2 + offset + length, y1));
-    s.push_str(&format!("{:.2} {:.2} m {:.2} {:.2} l S\n", x2, y1 - offset - length, x2, y1 - offset));
+    s.push_str(&format!(
+        "{:.2} {:.2} m {:.2} {:.2} l S\n",
+        x2 + offset,
+        y1,
+        x2 + offset + length,
+        y1
+    ));
+    s.push_str(&format!(
+        "{:.2} {:.2} m {:.2} {:.2} l S\n",
+        x2,
+        y1 - offset - length,
+        x2,
+        y1 - offset
+    ));
     // Top-Left
-    s.push_str(&format!("{:.2} {:.2} m {:.2} {:.2} l S\n", x1 - offset - length, y2, x1 - offset, y2));
-    s.push_str(&format!("{:.2} {:.2} m {:.2} {:.2} l S\n", x1, y2 + offset, x1, y2 + offset + length));
+    s.push_str(&format!(
+        "{:.2} {:.2} m {:.2} {:.2} l S\n",
+        x1 - offset - length,
+        y2,
+        x1 - offset,
+        y2
+    ));
+    s.push_str(&format!(
+        "{:.2} {:.2} m {:.2} {:.2} l S\n",
+        x1,
+        y2 + offset,
+        x1,
+        y2 + offset + length
+    ));
     // Top-Right
-    s.push_str(&format!("{:.2} {:.2} m {:.2} {:.2} l S\n", x2 + offset, y2, x2 + offset + length, y2));
-    s.push_str(&format!("{:.2} {:.2} m {:.2} {:.2} l S\n", x2, y2 + offset, x2, y2 + offset + length));
+    s.push_str(&format!(
+        "{:.2} {:.2} m {:.2} {:.2} l S\n",
+        x2 + offset,
+        y2,
+        x2 + offset + length,
+        y2
+    ));
+    s.push_str(&format!(
+        "{:.2} {:.2} m {:.2} {:.2} l S\n",
+        x2,
+        y2 + offset,
+        x2,
+        y2 + offset + length
+    ));
     s
 }
 
 /// Adds prepress printer marks (trim, bleed, registration bullseyes, color bars, page info) to document pages (FR-23.3.4).
-pub fn add_printer_marks(
-    doc: &mut PdfDocument,
-    config: &PrinterMarksConfig,
-) -> Result<usize> {
+pub fn add_printer_marks(doc: &mut PdfDocument, config: &PrinterMarksConfig) -> Result<usize> {
     let total_pages = doc.page_count();
     let target_indices: Vec<usize> = if let Some(ref list) = config.target_pages {
         list.iter().copied().filter(|&i| i < total_pages).collect()
@@ -444,7 +603,14 @@ pub fn add_printer_marks(
 
         // Bleed Marks
         if config.bleed_marks {
-            stream_content.push_str(&draw_corner_ticks(x1 - bleed, y1 - bleed, x2 + bleed, y2 + bleed, 2.0, 10.0));
+            stream_content.push_str(&draw_corner_ticks(
+                x1 - bleed,
+                y1 - bleed,
+                x2 + bleed,
+                y2 + bleed,
+                2.0,
+                10.0,
+            ));
         }
 
         // Registration bullseye targets (top, bottom, left, right centers)
@@ -468,8 +634,16 @@ pub fn add_printer_marks(
         if config.page_information {
             let info_x = x1;
             let info_y = y1 - slug + 8.0;
-            let text = format!("RavPDF Prepress Marks | {} | Page {} of {}", doc_title, idx + 1, total_pages);
-            let escaped = text.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)");
+            let text = format!(
+                "RavPDF Prepress Marks | {} | Page {} of {}",
+                doc_title,
+                idx + 1,
+                total_pages
+            );
+            let escaped = text
+                .replace('\\', "\\\\")
+                .replace('(', "\\(")
+                .replace(')', "\\)");
             stream_content.push_str(&format!(
                 "BT\n/F1 6.5 Tf\n0.0 0.0 0.0 1.0 k\n{:.2} {:.2} Td\n({}) Tj\nET\n",
                 info_x, info_y, escaped
@@ -488,17 +662,35 @@ pub fn add_printer_marks(
         if let Some(page_obj) = doc.objects.get_mut(&page_id) {
             if let Some(page_dict) = page_obj.as_dict_mut() {
                 // TrimBox = original page boundaries
-                page_dict.insert("TrimBox", vec![
-                    Object::Real(x1), Object::Real(y1), Object::Real(x2), Object::Real(y2)
-                ]);
+                page_dict.insert(
+                    "TrimBox",
+                    vec![
+                        Object::Real(x1),
+                        Object::Real(y1),
+                        Object::Real(x2),
+                        Object::Real(y2),
+                    ],
+                );
                 // BleedBox = original expanded by bleed_offset
-                page_dict.insert("BleedBox", vec![
-                    Object::Real(x1 - bleed), Object::Real(y1 - bleed), Object::Real(x2 + bleed), Object::Real(y2 + bleed)
-                ]);
+                page_dict.insert(
+                    "BleedBox",
+                    vec![
+                        Object::Real(x1 - bleed),
+                        Object::Real(y1 - bleed),
+                        Object::Real(x2 + bleed),
+                        Object::Real(y2 + bleed),
+                    ],
+                );
                 // MediaBox = original expanded by slug_margin
-                page_dict.insert("MediaBox", vec![
-                    Object::Real(x1 - slug), Object::Real(y1 - slug), Object::Real(x2 + slug), Object::Real(y2 + slug)
-                ]);
+                page_dict.insert(
+                    "MediaBox",
+                    vec![
+                        Object::Real(x1 - slug),
+                        Object::Real(y1 - slug),
+                        Object::Real(x2 + slug),
+                        Object::Real(y2 + slug),
+                    ],
+                );
 
                 // Append stream_id to Contents
                 match page_dict.get_mut("Contents") {
@@ -507,7 +699,10 @@ pub fn add_printer_marks(
                     }
                     Some(Object::Reference(old_id)) => {
                         let old_ref = *old_id;
-                        page_dict.insert("Contents", vec![Object::Reference(old_ref), Object::Reference(stream_id)]);
+                        page_dict.insert(
+                            "Contents",
+                            vec![Object::Reference(old_ref), Object::Reference(stream_id)],
+                        );
                     }
                     _ => {
                         page_dict.insert("Contents", vec![Object::Reference(stream_id)]);
@@ -569,10 +764,26 @@ pub struct DocumentInkInfo {
 /// Lists all process and spot ink plates present in the document (FR-23.3.2).
 pub fn get_document_inks(doc: &PdfDocument) -> Vec<DocumentInkInfo> {
     let mut inks = vec![
-        DocumentInkInfo { name: "Process Cyan".into(), is_spot: false, process_cmyk: (1.0, 0.0, 0.0, 0.0) },
-        DocumentInkInfo { name: "Process Magenta".into(), is_spot: false, process_cmyk: (0.0, 1.0, 0.0, 0.0) },
-        DocumentInkInfo { name: "Process Yellow".into(), is_spot: false, process_cmyk: (0.0, 0.0, 1.0, 0.0) },
-        DocumentInkInfo { name: "Process Black".into(), is_spot: false, process_cmyk: (0.0, 0.0, 0.0, 1.0) },
+        DocumentInkInfo {
+            name: "Process Cyan".into(),
+            is_spot: false,
+            process_cmyk: (1.0, 0.0, 0.0, 0.0),
+        },
+        DocumentInkInfo {
+            name: "Process Magenta".into(),
+            is_spot: false,
+            process_cmyk: (0.0, 1.0, 0.0, 0.0),
+        },
+        DocumentInkInfo {
+            name: "Process Yellow".into(),
+            is_spot: false,
+            process_cmyk: (0.0, 0.0, 1.0, 0.0),
+        },
+        DocumentInkInfo {
+            name: "Process Black".into(),
+            is_spot: false,
+            process_cmyk: (0.0, 0.0, 0.0, 1.0),
+        },
     ];
 
     let mut spotted = std::collections::HashSet::new();
@@ -580,18 +791,43 @@ pub fn get_document_inks(doc: &PdfDocument) -> Vec<DocumentInkInfo> {
     for obj in doc.objects.values() {
         if let Some(dict) = obj.as_dict() {
             let cs_dict_opt = dict.get_dict("ColorSpace").or_else(|| {
-                dict.get_dict("Resources").and_then(|r| r.get_dict("ColorSpace"))
+                dict.get_dict("Resources")
+                    .and_then(|r| r.get_dict("ColorSpace"))
             });
             if let Some(cs_dict) = cs_dict_opt {
                 for (name, cs_val) in &cs_dict.map {
                     if let Some(arr) = cs_val.as_array() {
                         if arr.first().and_then(Object::as_name) == Some("Separation") {
-                            let spot_name = arr.get(1).and_then(Object::as_name).unwrap_or(name.as_str());
-                            if spot_name != "All" && spot_name != "None" && spotted.insert(spot_name.to_string()) {
+                            let spot_name = arr
+                                .get(1)
+                                .and_then(Object::as_name)
+                                .unwrap_or(name.as_str());
+                            if spot_name != "All"
+                                && spot_name != "None"
+                                && spotted.insert(spot_name.to_string())
+                            {
+                                let process_cmyk = arr
+                                    .get(3)
+                                    .and_then(|obj| doc.resolve(obj))
+                                    .and_then(Object::as_dict)
+                                    .and_then(|d| d.get_array("C1"))
+                                    .and_then(|c1| {
+                                        if c1.len() == 4 {
+                                            Some((
+                                                c1[0].as_f64()? as f32,
+                                                c1[1].as_f64()? as f32,
+                                                c1[2].as_f64()? as f32,
+                                                c1[3].as_f64()? as f32,
+                                            ))
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or((0.0, 0.8, 0.6, 0.0));
                                 inks.push(DocumentInkInfo {
                                     name: spot_name.to_string(),
                                     is_spot: true,
-                                    process_cmyk: (0.0, 0.8, 0.6, 0.0), // vibrant spot estimate
+                                    process_cmyk,
                                 });
                             }
                         }
@@ -626,13 +862,76 @@ pub fn apply_ink_manager(doc: &mut PdfDocument, config: &InkManagerConfig) -> Re
             if let Some(cs_dict) = cs_dict_opt {
                 let keys: Vec<PdfName> = cs_dict.map.keys().cloned().collect();
                 for key in keys {
-                    let maybe_arr = cs_dict.map.get(&key).and_then(Object::as_array).map(|a| a.to_vec());
+                    let maybe_arr = cs_dict
+                        .map
+                        .get(&key)
+                        .and_then(Object::as_array)
+                        .map(|a| a.to_vec());
                     if let Some(arr) = maybe_arr {
                         if arr.first().and_then(Object::as_name) == Some("Separation") {
-                            let spot_name = arr.get(1).and_then(Object::as_name).unwrap_or(key.as_str()).to_string();
-                            if config.convert_all_spots_to_process || spot_map.contains_key(&spot_name) {
-                                // Convert Separation color space to DeviceCMYK
-                                cs_dict.map.insert(key, Object::Name(PdfName::new("DeviceCMYK")));
+                            let spot_name = arr
+                                .get(1)
+                                .and_then(Object::as_name)
+                                .unwrap_or(key.as_str())
+                                .to_string();
+                            if let Some(&(c, m, y, k)) = spot_map.get(&spot_name) {
+                                // ISO 32000-1 Clause 8.6.6.4 + 7.10.2: Type 2 tintTransform mapping tint [0,1] -> DeviceCMYK
+                                let c = c.clamp(0.0, 1.0) as f64;
+                                let m = m.clamp(0.0, 1.0) as f64;
+                                let y = y.clamp(0.0, 1.0) as f64;
+                                let k = k.clamp(0.0, 1.0) as f64;
+                                let mut tint_fn = PdfDictionary::new();
+                                tint_fn.insert("FunctionType", Object::Integer(2));
+                                tint_fn
+                                    .insert("Domain", vec![Object::Real(0.0), Object::Real(1.0)]);
+                                tint_fn.insert(
+                                    "Range",
+                                    vec![
+                                        Object::Real(0.0),
+                                        Object::Real(1.0),
+                                        Object::Real(0.0),
+                                        Object::Real(1.0),
+                                        Object::Real(0.0),
+                                        Object::Real(1.0),
+                                        Object::Real(0.0),
+                                        Object::Real(1.0),
+                                    ],
+                                );
+                                tint_fn.insert(
+                                    "C0",
+                                    vec![
+                                        Object::Real(0.0),
+                                        Object::Real(0.0),
+                                        Object::Real(0.0),
+                                        Object::Real(0.0),
+                                    ],
+                                );
+                                tint_fn.insert(
+                                    "C1",
+                                    vec![
+                                        Object::Real(c),
+                                        Object::Real(m),
+                                        Object::Real(y),
+                                        Object::Real(k),
+                                    ],
+                                );
+                                tint_fn.insert("N", Object::Real(1.0));
+
+                                cs_dict.map.insert(
+                                    key,
+                                    Object::Array(vec![
+                                        Object::Name(PdfName::new("Separation")),
+                                        Object::Name(PdfName::new(spot_name)),
+                                        Object::Name(PdfName::new("DeviceCMYK")),
+                                        Object::Dictionary(tint_fn),
+                                    ]),
+                                );
+                                modified += 1;
+                            } else if config.convert_all_spots_to_process {
+                                // Convert unmapped Separation color space to DeviceCMYK
+                                cs_dict
+                                    .map
+                                    .insert(key, Object::Name(PdfName::new("DeviceCMYK")));
                                 modified += 1;
                             }
                         }
@@ -773,7 +1072,9 @@ pub fn get_trap_presets(doc: &PdfDocument) -> Vec<TrapPreset> {
                                     trap_width: d.get_f64("TrapWidth").unwrap_or(0.25),
                                     black_width: d.get_f64("BlackWidth").unwrap_or(0.50),
                                     black_color_limit: d.get_f64("BlackColorLimit").unwrap_or(1.0),
-                                    trap_color_reduction: d.get_f64("TrapColorReduction").unwrap_or(0.5),
+                                    trap_color_reduction: d
+                                        .get_f64("TrapColorReduction")
+                                        .unwrap_or(0.5),
                                 });
                             }
                         }
@@ -810,10 +1111,18 @@ pub fn set_trap_presets(doc: &mut PdfDocument, presets: &[TrapPreset]) -> Result
     let mut compound = PdfDictionary::new();
     compound.insert("Private", Object::Dictionary(trap_dict));
 
-    let cat_obj = doc.objects.get_mut(&cat_id).ok_or_else(|| anyhow::anyhow!("Missing catalog"))?;
-    let cat_dict = cat_obj.as_dict_mut().ok_or_else(|| anyhow::anyhow!("Catalog not dict"))?;
+    let cat_obj = doc
+        .objects
+        .get_mut(&cat_id)
+        .ok_or_else(|| anyhow::anyhow!("Missing catalog"))?;
+    let cat_dict = cat_obj
+        .as_dict_mut()
+        .ok_or_else(|| anyhow::anyhow!("Catalog not dict"))?;
 
-    let piece = cat_dict.map.entry(PdfName::new("PieceInfo")).or_insert_with(|| Object::Dictionary(PdfDictionary::new()));
+    let piece = cat_dict
+        .map
+        .entry(PdfName::new("PieceInfo"))
+        .or_insert_with(|| Object::Dictionary(PdfDictionary::new()));
     if let Object::Dictionary(piece_dict) = piece {
         piece_dict.insert("ADBE_CompoundType", Object::Dictionary(compound));
     }
@@ -829,10 +1138,10 @@ mod tests {
     fn test_plate_separations_and_tac_detection() {
         // Create 2x2 test image with different ink densities:
         let pixels = vec![
-            0, 0, 0, 255,       // Rich black
+            0, 0, 0, 255, // Rich black
             255, 255, 255, 255, // Pure white
-            0, 255, 255, 255,   // Pure cyan
-            255, 0, 0, 255,     // Pure red (M=1, Y=1 -> TAC=200%)
+            0, 255, 255, 255, // Pure cyan
+            255, 0, 0, 255, // Pure red (M=1, Y=1 -> TAC=200%)
         ];
 
         let mut config = PlateSeparationConfig {
@@ -864,7 +1173,10 @@ mod tests {
 
         // Check page boxes
         let page = doc.get_page(0).expect("page 0");
-        let p_dict = doc.get_object(page.id).and_then(Object::as_dict).expect("page dict");
+        let p_dict = doc
+            .get_object(page.id)
+            .and_then(Object::as_dict)
+            .expect("page dict");
         assert!(p_dict.get_array("TrimBox").is_some());
         assert!(p_dict.get_array("BleedBox").is_some());
         assert_eq!(page.media_box, [-36.0, -36.0, 648.0, 828.0]);
@@ -880,11 +1192,14 @@ mod tests {
         // Add a mock spot color in page resources
         if let Some(p_dict) = doc.objects.get_mut(&pid).and_then(Object::as_dict_mut) {
             let mut cs_dict = PdfDictionary::new();
-            cs_dict.insert("SpotRed", vec![
-                Object::Name(PdfName::new("Separation")),
-                Object::Name(PdfName::new("PANTONE 185 C")),
-                Object::Name(PdfName::new("DeviceCMYK")),
-            ]);
+            cs_dict.insert(
+                "SpotRed",
+                vec![
+                    Object::Name(PdfName::new("Separation")),
+                    Object::Name(PdfName::new("PANTONE 185 C")),
+                    Object::Name(PdfName::new("DeviceCMYK")),
+                ],
+            );
             let mut res = PdfDictionary::new();
             res.insert("ColorSpace", Object::Dictionary(cs_dict));
             p_dict.insert("Resources", Object::Dictionary(res));
@@ -908,26 +1223,74 @@ mod tests {
         let converted = apply_ink_manager(&mut doc, &ink_cfg).expect("apply ink manager");
         assert_eq!(converted, 1);
 
+        // Verify mapped CMYK values are persisted in the Separation tint transform
+        let mapped_inks = get_document_inks(&doc);
+        let spot_after = mapped_inks
+            .iter()
+            .find(|i| i.name == "PANTONE 185 C")
+            .expect("mapped spot");
+        assert!((spot_after.process_cmyk.0 - 0.0).abs() < 1e-4);
+        assert!((spot_after.process_cmyk.1 - 0.93).abs() < 1e-4);
+        assert!((spot_after.process_cmyk.2 - 0.79).abs() < 1e-4);
+        assert!((spot_after.process_cmyk.3 - 0.0).abs() < 1e-4);
+
         // Test Transparency flattening
         let flat_cfg = TransparencyFlattenConfig::default();
         let flat_rep = flatten_document_transparency(&mut doc, &flat_cfg).expect("flatten");
         assert_eq!(flat_rep.groups_removed, 1);
-        let p_after = doc.get_object(pid).and_then(Object::as_dict).expect("page dict");
+        let p_after = doc
+            .get_object(pid)
+            .and_then(Object::as_dict)
+            .expect("page dict");
         assert!(p_after.get_dict("Group").is_none());
+    }
+
+    #[test]
+    fn test_draw_bullseye_symmetry_and_paper_white() {
+        let bullseye = draw_bullseye(100.0, 200.0, 10.0, 4.0);
+        let k2 = 0.55228475 * 4.0;
+        let expected_q4 = format!(
+            "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c",
+            100.0 - 4.0,
+            200.0 + k2,
+            100.0 - k2,
+            200.0 + 4.0,
+            100.0,
+            200.0 + 4.0
+        );
+        assert!(
+            bullseye.contains(&expected_q4),
+            "Inner circle Q4 bezier was: {}",
+            bullseye
+        );
+
+        let white = vec![255u8, 255, 255, 255];
+        let tinted_cfg = PlateSeparationConfig {
+            simulate_paper_white: true,
+            ..Default::default()
+        };
+        let (tinted, _) = apply_plate_separations(&white, 1, 1, &tinted_cfg);
+        assert!(tinted[0] < 255 && tinted[1] < 255 && tinted[2] < 255);
+        assert!(tinted[0] >= tinted[1] && tinted[1] >= tinted[2]);
+
+        let raw_cfg = PlateSeparationConfig {
+            simulate_paper_white: false,
+            ..Default::default()
+        };
+        let (raw, _) = apply_plate_separations(&white, 1, 1, &raw_cfg);
+        assert_eq!(raw, vec![255, 255, 255, 255]);
     }
 
     #[test]
     fn test_trap_presets_lifecycle() {
         let mut doc = PdfDocument::new();
-        let presets = vec![
-            TrapPreset {
-                name: "Sheetfed Commercial".into(),
-                trap_width: 0.30,
-                black_width: 0.60,
-                black_color_limit: 1.0,
-                trap_color_reduction: 0.4,
-            },
-        ];
+        let presets = vec![TrapPreset {
+            name: "Sheetfed Commercial".into(),
+            trap_width: 0.30,
+            black_width: 0.60,
+            black_color_limit: 1.0,
+            trap_color_reduction: 0.4,
+        }];
 
         set_trap_presets(&mut doc, &presets).expect("set trap presets");
         let retrieved = get_trap_presets(&doc);

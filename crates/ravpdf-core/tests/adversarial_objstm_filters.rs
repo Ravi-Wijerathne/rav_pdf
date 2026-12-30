@@ -4,8 +4,8 @@
 
 use ravpdf_core::filter::{
     decode_ascii85, decode_ascii_hex, decode_dct, decode_dct_with_dimensions, decode_lzw,
-    decode_run_length, decode_stream, encode_ascii85, encode_ascii_hex, encode_dct,
-    encode_lzw, encode_run_length,
+    decode_run_length, decode_stream, encode_ascii85, encode_ascii_hex, encode_dct, encode_lzw,
+    encode_run_length,
 };
 use ravpdf_core::object::{Object, PdfDictionary, PdfName, PdfStream};
 use ravpdf_core::parser::Parser;
@@ -77,10 +77,7 @@ fn test_objstm_missing_or_invalid_first() {
     let catch_neg = catch_unwind(AssertUnwindSafe(|| {
         Parser::parse_object_stream(&stream_neg_first)
     }));
-    assert!(
-        catch_neg.is_ok(),
-        "Negative /First must NOT panic"
-    );
+    assert!(catch_neg.is_ok(), "Negative /First must NOT panic");
     assert!(
         catch_neg.unwrap().is_err(),
         "Negative /First must return Err"
@@ -183,9 +180,7 @@ fn test_objstm_forbidden_nested_stream() {
 
     let stream_content = b"10 0 << /Length 5 >> stream\n12345\nendstream";
     let stream = PdfStream::with_plain_data(dict, stream_content.to_vec());
-    let res = catch_unwind(AssertUnwindSafe(|| {
-        Parser::parse_object_stream(&stream)
-    }));
+    let res = catch_unwind(AssertUnwindSafe(|| Parser::parse_object_stream(&stream)));
     assert!(res.is_ok(), "Nested stream parsing must not panic");
     assert!(
         res.unwrap().is_err(),
@@ -219,22 +214,15 @@ fn test_objstm_corrupted_nested_syntax() {
 fn test_stream_negative_length_panic() {
     let raw = b"1 0 obj\n<< /Length -5 >>\nstream\nhello\nendstream\nendobj\n";
     let parser = Parser::new(raw);
-    let res = catch_unwind(AssertUnwindSafe(|| {
-        parser.parse_indirect_object_at(0)
-    }));
-    assert!(
-        res.is_ok(),
-        "Parser must not panic on negative /Length"
-    );
+    let res = catch_unwind(AssertUnwindSafe(|| parser.parse_indirect_object_at(0)));
+    assert!(res.is_ok(), "Parser must not panic on negative /Length");
 }
 
 #[test]
 fn test_xref_stream_negative_w_panic() {
     let raw = b"1 0 obj\n<< /Type /XRef /Size 2 /W [-1 1 0] >>\nstream\n\x01\x10endstream\nendobj\nstartxref\n0\n%%EOF";
     let parser = Parser::new(raw);
-    let res = catch_unwind(AssertUnwindSafe(|| {
-        parser.parse_xref_and_trailer(0)
-    }));
+    let res = catch_unwind(AssertUnwindSafe(|| parser.parse_xref_and_trailer(0)));
     assert!(
         res.is_ok(),
         "parse_xref_and_trailer must not panic on negative /W values"
@@ -245,9 +233,7 @@ fn test_xref_stream_negative_w_panic() {
 fn test_xref_stream_index_overflow_panic() {
     let raw = b"1 0 obj\n<< /Type /XRef /Size 10 /W [1 1 0] /Index [4294967295 5] >>\nstream\n\x01\x00\x01\x00endstream\nendobj\nstartxref\n0\n%%EOF";
     let parser = Parser::new(raw);
-    let res = catch_unwind(AssertUnwindSafe(|| {
-        parser.parse_xref_and_trailer(0)
-    }));
+    let res = catch_unwind(AssertUnwindSafe(|| parser.parse_xref_and_trailer(0)));
     assert!(
         res.is_ok(),
         "parse_xref_and_trailer must not panic on overflowing /Index start + count"
@@ -305,7 +291,10 @@ fn test_lzw_invalid_initial_kwkwk_code() {
     // Code 258 in 9 bits: 0b100000010 -> 0x81, 0x00
     let code_258 = vec![0x81, 0x00];
     let res = decode_lzw(&code_258, true);
-    assert!(res.is_err(), "Initial code 258 without prev_entry must be rejected");
+    assert!(
+        res.is_err(),
+        "Initial code 258 without prev_entry must be rejected"
+    );
 }
 
 #[test]
@@ -389,19 +378,31 @@ fn test_lzw_kwkwk_stress_patterns() {
 #[test]
 fn test_dct_corrupted_and_truncated_headers() {
     // Zero length
-    assert!(decode_dct(&[]).is_err(), "Zero-length input to DCTDecode must return Err");
+    assert!(
+        decode_dct(&[]).is_err(),
+        "Zero-length input to DCTDecode must return Err"
+    );
 
     // Random non-JPEG garbage bytes
     let garbage = b"NotAJpegStreamContentAtAll";
-    assert!(decode_dct(garbage).is_err(), "Non-JPEG data must return Err");
+    assert!(
+        decode_dct(garbage).is_err(),
+        "Non-JPEG data must return Err"
+    );
 
     // Truncated JPEG: Only SOI marker 0xFF 0xD8
     let soi_only = [0xFF, 0xD8];
-    assert!(decode_dct(&soi_only).is_err(), "Truncated SOI only must return Err");
+    assert!(
+        decode_dct(&soi_only).is_err(),
+        "Truncated SOI only must return Err"
+    );
 
     // SOI followed by incomplete marker
     let partial_marker = [0xFF, 0xD8, 0xFF, 0xE0, 0x00];
-    assert!(decode_dct(&partial_marker).is_err(), "Incomplete marker must return Err");
+    assert!(
+        decode_dct(&partial_marker).is_err(),
+        "Incomplete marker must return Err"
+    );
 }
 
 #[test]
@@ -413,12 +414,16 @@ fn test_dct_grayscale_vs_rgb() {
     {
         let mut cursor = std::io::Cursor::new(&mut gray_jpeg);
         let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, 80);
-        enc.encode(gray_img.as_raw(), 8, 8, image::ExtendedColorType::L8).unwrap();
+        enc.encode(gray_img.as_raw(), 8, 8, image::ExtendedColorType::L8)
+            .unwrap();
     }
 
     // Decode grayscale JPEG using decode_dct
     let decoded_rgb = decode_dct(&gray_jpeg);
-    assert!(decoded_rgb.is_ok(), "decode_dct must decompress grayscale JPEG without panic");
+    assert!(
+        decoded_rgb.is_ok(),
+        "decode_dct must decompress grayscale JPEG without panic"
+    );
     // decode_dct converts all decoded images to RGB8
     assert_eq!(
         decoded_rgb.unwrap().len(),
@@ -438,12 +443,13 @@ fn test_dct_encode_edge_cases() {
     // Buffer size mismatch: 10x10 RGB requires 300 bytes, provided 100 bytes
     let bad_buf = vec![0u8; 100];
     let res = encode_dct(&bad_buf, 10, 10, 80);
-    assert!(res.is_err(), "Buffer length mismatch in encode_dct must return Err");
+    assert!(
+        res.is_err(),
+        "Buffer length mismatch in encode_dct must return Err"
+    );
 
     // Zero dimension width or height
-    let res_zero_w = catch_unwind(AssertUnwindSafe(|| {
-        encode_dct(&[], 0, 10, 80)
-    }));
+    let res_zero_w = catch_unwind(AssertUnwindSafe(|| encode_dct(&[], 0, 10, 80)));
     assert!(res_zero_w.is_ok(), "encode_dct with width 0 must not panic");
     // JPEG standard does not allow 0 width/height, must either return Err or handle cleanly
     let res_zero = res_zero_w.unwrap();
@@ -474,13 +480,22 @@ fn test_ascii85_adversarial_cases() {
     assert_eq!(res_z_ws, vec![0u8; 12]);
 
     // 'z' in the middle of a 5-char group: forbidden by ISO 32000-1 Section 7.4.3
-    assert!(decode_ascii85(b"!z!!!~>").is_err(), "'z' inside group must be rejected");
-    assert!(decode_ascii85(b"!!z!!~>").is_err(), "'z' inside group must be rejected");
+    assert!(
+        decode_ascii85(b"!z!!!~>").is_err(),
+        "'z' inside group must be rejected"
+    );
+    assert!(
+        decode_ascii85(b"!!z!!~>").is_err(),
+        "'z' inside group must be rejected"
+    );
 
     // 5-character tuple overflow: values greater than 2^32 - 1
     // 'uuuuu' represents 85^5 - 1 which exceeds u32::MAX
     let res_overflow = decode_ascii85(b"uuuuu~>");
-    assert!(res_overflow.is_err(), "Tuple overflow in ASCII85 must return Err");
+    assert!(
+        res_overflow.is_err(),
+        "Tuple overflow in ASCII85 must return Err"
+    );
 
     // Characters outside '!'..='u'
     assert!(decode_ascii85(b"v~>").is_err());
@@ -592,5 +607,11 @@ fn test_filter_dispatch_aliases_and_errors() {
 
     // Unsupported filter name returns FilterError
     assert!(decode_stream("UnsupportedFilterXYZ", data).is_err());
-    assert!(decode_stream("/Crypt", data).is_err());
+    // ISO 32000-1 Clause 7.4.10: /Crypt defaults to /Identity passthrough; named filters error
+    assert_eq!(decode_stream("/Crypt", data).unwrap(), data);
+    let mut non_identity = ravpdf_core::object::PdfDictionary::new();
+    non_identity.insert("Name", ravpdf_core::object::PdfName::new("StdCF"));
+    assert!(
+        ravpdf_core::filter::decode_stream_with_dict("/Crypt", data, Some(&non_identity)).is_err()
+    );
 }

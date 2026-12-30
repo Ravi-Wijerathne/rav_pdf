@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- WiX Toolset v4 installer manifest for RAV PDF (NFR-05.9, NFR-06.5) -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="RAV PDF"
+           Manufacturer="RavPDF Development Team"
+           Version="0.1.0"
+           UpgradeCode="7D7A2F1C-8A4B-4F32-9C1B-2E5A9E44D001"
+           Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of RAV PDF is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="RAV PDF">
+        <Component Id="MainBinaries" Guid="E41B9D62-3D2C-4E11-8B65-A8C14F9D0002">
+          <File Id="RavPdfGuiExe" Source="$(var.DistDir)\ravpdf-gui.exe" KeyPath="yes" />
+          <File Id="RavPdfCliExe" Source="$(var.DistDir)\ravpdf.exe" />
+
+          <!-- File associations: .pdf, .fdf, .xfdf (NFR-05.9) -->
+          <ProgId Id="RavPDF.Document" Description="PDF Document" Icon="RavPdfGuiExe">
+            <Extension Id="pdf" ContentType="application/pdf">
+              <Verb Id="open" Command="Open with RAV PDF" TargetFile="RavPdfGuiExe" Argument="&quot;%1&quot;" />
+            </Extension>
+          </ProgId>
+          <ProgId Id="RavPDF.FDF" Description="PDF Forms Data Format">
+            <Extension Id="fdf" ContentType="application/vnd.fdf">
+              <Verb Id="open" Command="Open with RAV PDF" TargetFile="RavPdfGuiExe" Argument="&quot;%1&quot;" />
+            </Extension>
+          </ProgId>
+          <ProgId Id="RavPDF.XFDF" Description="XML Forms Data Format">
+            <Extension Id="xfdf" ContentType="application/vnd.adobe.xfdf">
+              <Verb Id="open" Command="Open with RAV PDF" TargetFile="RavPdfGuiExe" Argument="&quot;%1&quot;" />
+            </Extension>
+          </ProgId>
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="RAV PDF" Level="1">
+      <ComponentRef Id="MainBinaries" />
+    </Feature>
+  </Package>
+</Wix>

@@ -20,3 +20,7 @@ serde.workspace = true
 chrono.workspace = true
 rsa.workspace = true
 rand.workspace = true
+zeroize.workspace = true
+p12-keystore.workspace = true
+rc4.workspace = true
+ureq.workspace = true

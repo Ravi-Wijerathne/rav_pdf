@@ -13,10 +13,10 @@ pub enum Token {
     StringLiteral(Vec<u8>),
     HexString(Vec<u8>),
     Name(String),
-    ArrayOpen,     // [
-    ArrayClose,    // ]
-    DictOpen,      // <<
-    DictClose,     // >>
+    ArrayOpen,  // [
+    ArrayClose, // ]
+    DictOpen,   // <<
+    DictClose,  // >>
     Eof,
 }
 
@@ -253,9 +253,9 @@ impl<'a> Lexer<'a> {
         Err(PdfError::ParseError("Unterminated hex string".into()))
     }
 
-    /// Reads a PDF Name `/Name`
+    /// Reads a PDF Name `/Name`, decoding `#XX` hex escapes as UTF-8 bytes (lossy on invalid sequences).
     fn read_name(&mut self) -> Result<Token> {
-        let mut name = String::new();
+        let mut bytes = Vec::new();
 
         while self.pos < self.data.len() {
             let b = self.data[self.pos];
@@ -265,22 +265,27 @@ impl<'a> Lexer<'a> {
             self.pos += 1;
 
             if b == b'#' {
-                // Hex-encoded character `#XX`
+                // Hex-encoded byte `#XX` (ISO 32000-1 Section 7.3.5)
                 if self.pos + 2 <= self.data.len() {
                     let hex_slice = &self.data[self.pos..self.pos + 2];
                     if let Ok(hex_str) = std::str::from_utf8(hex_slice) {
                         if let Ok(byte_val) = u8::from_str_radix(hex_str, 16) {
-                            name.push(byte_val as char);
+                            bytes.push(byte_val);
                             self.pos += 2;
                             continue;
                         }
                     }
                 }
-                name.push('#');
+                bytes.push(b'#');
             } else {
-                name.push(b as char);
+                bytes.push(b);
             }
         }
+
+        let name = match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        };
 
         Ok(Token::Name(name))
     }
@@ -307,9 +312,15 @@ impl<'a> Lexer<'a> {
             return Ok(Token::Integer(val));
         }
 
-        // Attempt real parse
+        // Attempt real parse (reject non-finite inf/NaN per ISO 32000-1 Section 7.3.3)
         if let Ok(val) = s.parse::<f64>() {
-            return Ok(Token::Real(val));
+            if val.is_finite() {
+                return Ok(Token::Real(val));
+            }
+            return Err(PdfError::ParseError(format!(
+                "Non-finite real number token: {}",
+                s
+            )));
         }
 
         // Keyword
@@ -375,5 +386,29 @@ mod tests {
             }
             other => panic!("Expected HexString, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_lexer_rejects_non_finite_reals() {
+        for raw in [
+            b"inf".as_slice(),
+            b"-inf".as_slice(),
+            b"infinity".as_slice(),
+            b"NaN".as_slice(),
+        ] {
+            let mut lexer = Lexer::new(raw);
+            assert!(matches!(lexer.next_token(), Err(PdfError::ParseError(_))));
+        }
+    }
+
+    #[test]
+    fn test_lexer_name_utf8_hex_escapes() {
+        let mut lexer = Lexer::new(b"/caf#C3#A9 /bad#FFbyte /A#20B");
+        assert_eq!(lexer.next_token().unwrap(), Token::Name("café".into()));
+        assert_eq!(
+            lexer.next_token().unwrap(),
+            Token::Name("bad\u{FFFD}byte".into())
+        );
+        assert_eq!(lexer.next_token().unwrap(), Token::Name("A B".into()));
     }
 }

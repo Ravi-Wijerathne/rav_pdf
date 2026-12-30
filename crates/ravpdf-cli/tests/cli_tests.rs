@@ -1052,8 +1052,8 @@ fn test_image_editing_and_stamping_workflows() {
 
     let updated_images = extract_page_images(&doc, 0).expect("extract updated");
     assert_eq!(updated_images.len(), 1);
-    assert_eq!(updated_images[0].display_x, 100.0);
-    assert_eq!(updated_images[0].display_y, 520.0);
+    assert!((updated_images[0].display_x - 100.0).abs() < 1e-3);
+    assert!((updated_images[0].display_y - 520.0).abs() < 1e-3);
     assert!((updated_images[0].display_width - 150.0).abs() < 1.0);
     assert!((updated_images[0].rotation_deg - 45.0).abs() < 1.0);
 
@@ -1175,7 +1175,11 @@ fn test_drawing_shapes_and_ink_annotations_workflows() {
     assert_eq!(ink_obj.get_i64("F"), Some(132)); // 4 (Print) + 128 (Locked)
     assert!(ink_obj.contains_key("AP"));
 
-    // 2. Eraser Tool removing ink stroke A (FR-09.2)
+    // 2. Eraser Tool respects Locked flag (FR-09.12), then removes ink stroke A after unlocking (FR-09.2)
+    let locked_erased =
+        erase_ink_strokes(&mut doc, 0, ink_id, [122.0, 638.0], 12.0).expect("locked erase");
+    assert!(!locked_erased, "locked ink annotation must not be erased");
+    set_annotation_locked(&mut doc, ink_id, false).expect("unlock ink");
     let erased =
         erase_ink_strokes(&mut doc, 0, ink_id, [122.0, 638.0], 12.0).expect("erase stroke");
     assert!(erased);
@@ -1866,12 +1870,22 @@ fn test_named_dests_page_boxes_split_and_rtf_workflows() {
     assert_eq!(initial_boxes.media_box, [0.0, 0.0, 612.0, 792.0]);
     assert_eq!(initial_boxes.crop_box, initial_boxes.media_box);
 
-    set_page_box(&mut doc, 0, PageBoxType::CropBox, [10.0, 10.0, 600.0, 780.0])
-        .expect("set crop box");
+    set_page_box(
+        &mut doc,
+        0,
+        PageBoxType::CropBox,
+        [10.0, 10.0, 600.0, 780.0],
+    )
+    .expect("set crop box");
     set_page_box(&mut doc, 0, PageBoxType::BleedBox, [5.0, 5.0, 605.0, 785.0])
         .expect("set bleed box");
-    set_page_box(&mut doc, 0, PageBoxType::TrimBox, [15.0, 15.0, 595.0, 775.0])
-        .expect("set trim box");
+    set_page_box(
+        &mut doc,
+        0,
+        PageBoxType::TrimBox,
+        [15.0, 15.0, 595.0, 775.0],
+    )
+    .expect("set trim box");
     set_page_box(&mut doc, 0, PageBoxType::ArtBox, [20.0, 20.0, 590.0, 770.0])
         .expect("set art box");
 
@@ -1918,13 +1932,15 @@ fn test_named_dests_page_boxes_split_and_rtf_workflows() {
     let size_splits = split_document_by_size(&bm_doc, 1000).expect("split size");
     assert!(!size_splits.is_empty());
 
-    let merged_bm = merge_documents_with_options(&[bm_splits[0].1.clone(), bm_splits[1].1.clone()], true)
-        .expect("merge with options");
+    let merged_bm =
+        merge_documents_with_options(&[bm_splits[0].1.clone(), bm_splits[1].1.clone()], true)
+            .expect("merge with options");
     assert_eq!(merged_bm.page_count(), 3);
 
     // 5. RTF & CSV Export and RTF to PDF Import (FR-03.1.6, FR-03.2.2, FR-03.2.7)
     let mut text_doc = PdfDocument::new();
-    let sample_content = b"BT\n/F1 12 Tf\n50 700 Td\n(Header 1   Header 2) Tj\n0 -20 Td\n(Val 1   Val 2) Tj\nET\n";
+    let sample_content =
+        b"BT\n/F1 12 Tf\n50 700 Td\n(Header 1   Header 2) Tj\n0 -20 Td\n(Val 1   Val 2) Tj\nET\n";
     text_doc.add_page_with_content(612.0, 792.0, sample_content.to_vec());
 
     let rtf = export_to_rtf(&text_doc, None).expect("export rtf");

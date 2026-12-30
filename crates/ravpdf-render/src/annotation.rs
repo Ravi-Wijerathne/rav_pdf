@@ -9,6 +9,7 @@
 use crate::interpreter::ContentInterpreter;
 use ravpdf_core::document::PdfDocument;
 use ravpdf_core::object::{Object, PdfDictionary};
+use std::collections::HashSet;
 use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 
 /// Renders all annotations attached to `page_index` onto the target `pixmap`.
@@ -18,6 +19,19 @@ pub fn render_page_annotations(
     page_index: usize,
     crop_box: [f64; 4],
     zoom: f32,
+) {
+    let empty_ocgs = HashSet::new();
+    render_page_annotations_with_ocgs(pixmap, doc, page_index, crop_box, zoom, &empty_ocgs);
+}
+
+/// Renders all visible annotations attached to `page_index`, honoring Optional Content Groups.
+pub fn render_page_annotations_with_ocgs(
+    pixmap: &mut Pixmap,
+    doc: &PdfDocument,
+    page_index: usize,
+    crop_box: [f64; 4],
+    zoom: f32,
+    hidden_ocgs: &HashSet<String>,
 ) {
     let page_ids = doc.page_ids();
     let page_id = match page_ids.get(page_index) {
@@ -30,7 +44,11 @@ pub fn render_page_annotations(
         None => return,
     };
 
-    let annots_array = match page_dict.get_array("Annots") {
+    let annots_array = match page_dict
+        .get("Annots")
+        .and_then(|obj| doc.resolve(obj))
+        .and_then(Object::as_array)
+    {
         Some(arr) => arr,
         None => return,
     };
@@ -45,9 +63,42 @@ pub fn render_page_annotations(
         };
 
         if let Some(dict) = annot_dict {
-            render_single_annotation(pixmap, doc, dict, crop_box, page_h, zoom);
+            render_single_annotation(pixmap, doc, dict, crop_box, page_h, zoom, hidden_ocgs);
         }
     }
+}
+
+fn is_annotation_hidden(
+    doc: &PdfDocument,
+    dict: &PdfDictionary,
+    hidden_ocgs: &HashSet<String>,
+) -> bool {
+    // ISO 32000-1 Table 165: Bit 2 (Hidden = 2), Bit 6 (NoView = 32)
+    let flags = dict.get_i64("F").unwrap_or(0);
+    if (flags & (2 | 32)) != 0 {
+        return true;
+    }
+
+    if let Some(oc_obj) = dict.get("OC").and_then(|obj| doc.resolve(obj)) {
+        match oc_obj {
+            Object::Name(n) => {
+                let name = n.as_str().strip_prefix('/').unwrap_or(n.as_str());
+                if hidden_ocgs.contains(name) {
+                    return true;
+                }
+            }
+            Object::Dictionary(oc_dict) => {
+                if let Some(name) = oc_dict.get_str("Name") {
+                    if hidden_ocgs.contains(name.as_str()) {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    false
 }
 
 fn render_single_annotation(
@@ -57,22 +108,59 @@ fn render_single_annotation(
     crop_box: [f64; 4],
     _page_h: f32,
     zoom: f32,
+    hidden_ocgs: &HashSet<String>,
 ) {
-    // 1. If an appearance stream exists (/AP << /N stream >>), render it first
-    if let Some(ap_dict) = dict.get_dict("AP") {
-        if let Some(n_obj) = ap_dict.get("N") {
+    if is_annotation_hidden(doc, dict, hidden_ocgs) {
+        return;
+    }
+
+    let annot_rect = dict
+        .get("Rect")
+        .and_then(|obj| doc.resolve(obj))
+        .and_then(Object::as_array)
+        .filter(|arr| arr.len() >= 4)
+        .map(|arr| {
+            [
+                arr[0].as_f64().unwrap_or(0.0),
+                arr[1].as_f64().unwrap_or(0.0),
+                arr[2].as_f64().unwrap_or(0.0),
+                arr[3].as_f64().unwrap_or(0.0),
+            ]
+        });
+
+    // 1. If an appearance stream exists (/AP << /N stream_or_state_dict >>), render it first
+    if let Some(ap_dict) = dict
+        .get("AP")
+        .and_then(|obj| doc.resolve(obj))
+        .and_then(Object::as_dict)
+    {
+        if let Some(n_obj) = ap_dict.get("N").and_then(|obj| doc.resolve(obj)) {
             let stream = match n_obj {
                 Object::Stream(s) => Some(s),
-                Object::Reference(id) => doc.objects.get(id).and_then(Object::as_stream),
+                Object::Dictionary(states) => dict
+                    .get_name("AS")
+                    .and_then(|state_name| {
+                        let key = state_name.strip_prefix('/').unwrap_or(state_name);
+                        states.get(key)
+                    })
+                    .and_then(|obj| doc.resolve(obj))
+                    .and_then(Object::as_stream),
                 _ => None,
             };
 
             if let Some(s) = stream {
-                if let Ok(bytes) = s.decode() {
-                    let mut interpreter = ContentInterpreter::new(pixmap, crop_box, zoom);
-                    let _ = interpreter.interpret(&bytes, s.dict.get_dict("Resources"));
-                    return;
+                let ap_resources = s
+                    .dict
+                    .get("Resources")
+                    .and_then(|obj| doc.resolve(obj))
+                    .and_then(Object::as_dict);
+                let mut interpreter = ContentInterpreter::with_doc(pixmap, doc, crop_box, zoom);
+                interpreter.hidden_ocgs = hidden_ocgs.clone();
+                if let Err(err) = interpreter.render_appearance_stream(s, annot_rect, ap_resources)
+                {
+                    tracing::warn!(error = %err, "Failed to render annotation appearance stream");
                 }
+                return;
             }
         }
     }
@@ -83,15 +171,14 @@ fn render_single_annotation(
         None => return,
     };
 
-    let rect_arr = match dict.get_array("Rect") {
-        Some(arr) if arr.len() >= 4 => arr,
+    if subtype == "Link" {
+        return;
+    }
+
+    let [x1, y1, x2, y2] = match annot_rect {
+        Some(r) if r.iter().all(|v| v.is_finite()) => r,
         _ => return,
     };
-
-    let x1 = rect_arr[0].as_f64().unwrap_or(0.0);
-    let y1 = rect_arr[1].as_f64().unwrap_or(0.0);
-    let x2 = rect_arr[2].as_f64().unwrap_or(0.0);
-    let y2 = rect_arr[3].as_f64().unwrap_or(0.0);
 
     let rx = ((x1.min(x2) - crop_box[0]) as f32 * zoom).round();
     let ry = ((crop_box[3] - y1.max(y2)) as f32 * zoom).round();
@@ -164,7 +251,11 @@ fn render_single_annotation(
             pb.move_to(cur_x, base_y);
             while cur_x < rx + rw {
                 let next_x = (cur_x + step).min(rx + rw);
-                let next_y = if up { base_y - 2.0 * zoom } else { base_y + 2.0 * zoom };
+                let next_y = if up {
+                    base_y - 2.0 * zoom
+                } else {
+                    base_y + 2.0 * zoom
+                };
                 pb.line_to(next_x, next_y);
                 cur_x = next_x;
                 up = !up;

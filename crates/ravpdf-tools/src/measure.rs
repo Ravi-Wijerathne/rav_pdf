@@ -39,8 +39,8 @@ impl LinearUnit {
             LinearUnit::Millimeters => 7.2 / 2.54,
             LinearUnit::Picas => 12.0,
             LinearUnit::Meters => 7200.0 / 2.54,
-            LinearUnit::Feet => 72.0 * 12.0,       // 864.0 pt
-            LinearUnit::Yards => 72.0 * 36.0,      // 2592.0 pt
+            LinearUnit::Feet => 72.0 * 12.0,  // 864.0 pt
+            LinearUnit::Yards => 72.0 * 36.0, // 2592.0 pt
         }
     }
 
@@ -139,11 +139,24 @@ impl Default for ScaleRatio {
 }
 
 impl ScaleRatio {
-    pub fn new(drawing_value: f64, drawing_unit: LinearUnit, world_value: f64, world_unit: LinearUnit) -> Self {
+    pub fn new(
+        drawing_value: f64,
+        drawing_unit: LinearUnit,
+        world_value: f64,
+        world_unit: LinearUnit,
+    ) -> Self {
         Self {
-            drawing_value: if drawing_value.abs() < 1e-6 { 1.0 } else { drawing_value },
+            drawing_value: if drawing_value.abs() < 1e-6 {
+                1.0
+            } else {
+                drawing_value
+            },
             drawing_unit,
-            world_value: if world_value.abs() < 1e-6 { 1.0 } else { world_value },
+            world_value: if world_value.abs() < 1e-6 {
+                1.0
+            } else {
+                world_value
+            },
             world_unit,
         }
     }
@@ -169,7 +182,11 @@ impl ScaleRatio {
     }
 
     /// Calibrates scale from a measured distance in PDF points to a known real-world dimension (FR-26.5).
-    pub fn calibrate_from_points(measured_points: f64, real_value: f64, real_unit: LinearUnit) -> Self {
+    pub fn calibrate_from_points(
+        measured_points: f64,
+        real_value: f64,
+        real_unit: LinearUnit,
+    ) -> Self {
         let drawing_inches = measured_points / 72.0;
         Self {
             drawing_value: drawing_inches,
@@ -453,10 +470,7 @@ fn line_segment_intersection(
     let v = ((p3[0] - p1[0]) * (p2[1] - p1[1]) - (p3[1] - p1[1]) * (p2[0] - p1[0])) / d;
 
     if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
-        Some([
-            p1[0] + u * (p2[0] - p1[0]),
-            p1[1] + u * (p2[1] - p1[1]),
-        ])
+        Some([p1[0] + u * (p2[0] - p1[0]), p1[1] + u * (p2[1] - p1[1])])
     } else {
         None
     }
@@ -475,7 +489,10 @@ pub struct GeoCoordinate {
 
 impl GeoCoordinate {
     pub fn new(latitude: f64, longitude: f64) -> Self {
-        Self { latitude, longitude }
+        Self {
+            latitude,
+            longitude,
+        }
     }
 
     /// Formats as Decimal Degrees (e.g. `37.774900° N, 122.419400° W`).
@@ -515,9 +532,9 @@ fn to_dms(deg_float: f64) -> (u32, u32, f64) {
 /// Geospatial Viewport conforming to ISO 32000-1 Clause 12.11 and FR-26.7.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GeospatialViewport {
-    pub bbox: [f64; 4], // [llx, lly, urx, ury] in PDF user space
-    pub gcs_name: String, // e.g. "EPSG:4326" or "WGS 84"
-    pub local_points: Vec<[f64; 2]>, // [x0, y0], [x1, y1], [x2, y2], [x3, y3]
+    pub bbox: [f64; 4],                    // [llx, lly, urx, ury] in PDF user space
+    pub gcs_name: String,                  // e.g. "EPSG:4326" or "WGS 84"
+    pub local_points: Vec<[f64; 2]>,       // [x0, y0], [x1, y1], [x2, y2], [x3, y3]
     pub ground_points: Vec<GeoCoordinate>, // corresponding (lat, lon)
 }
 
@@ -709,7 +726,8 @@ pub fn get_page_geospatial_viewports(
                         if let Some(lpts) = measure_dict.get_array("LPTS") {
                             let mut i = 0;
                             while i + 1 < lpts.len() {
-                                if let (Some(x), Some(y)) = (lpts[i].as_f64(), lpts[i + 1].as_f64()) {
+                                if let (Some(x), Some(y)) = (lpts[i].as_f64(), lpts[i + 1].as_f64())
+                                {
                                     local_points.push([x, y]);
                                 }
                                 i += 2;
@@ -939,17 +957,17 @@ mod tests {
     fn test_perimeter_and_area_shoelace() {
         let scale = ScaleRatio::default();
         // A 100 pt x 50 pt rectangle in user space
-        let rect_pts = [
-            [10.0, 10.0],
-            [110.0, 10.0],
-            [110.0, 60.0],
-            [10.0, 60.0],
-        ];
+        let rect_pts = [[10.0, 10.0], [110.0, 10.0], [110.0, 60.0], [10.0, 60.0]];
 
         let perim = calculate_perimeter(&rect_pts, &scale, LinearUnit::Points);
         assert_eq!(perim.total_points_distance, 250.0); // 100 + 50 + 100 = 250 without closing
 
-        let area_res = calculate_area(&rect_pts, &scale, AreaUnit::SquarePoints, LinearUnit::Points);
+        let area_res = calculate_area(
+            &rect_pts,
+            &scale,
+            AreaUnit::SquarePoints,
+            LinearUnit::Points,
+        );
         assert_eq!(area_res.points_area, 5000.0); // 100 * 50 = 5000 sq pt
         assert_eq!(area_res.perimeter_result.total_points_distance, 300.0); // closed perimeter
         assert_eq!(area_res.formatted, "5000.00 sq pt");
@@ -997,7 +1015,9 @@ mod tests {
 
         // Cursor conversion at center
         let center_pt = [300.0, 400.0];
-        let geo = viewports[0].pdf_point_to_geographic(center_pt).expect("geo coord");
+        let geo = viewports[0]
+            .pdf_point_to_geographic(center_pt)
+            .expect("geo coord");
         assert!((geo.latitude - 37.75).abs() < 0.01);
         assert!((geo.longitude - (-122.425)).abs() < 0.01);
 
@@ -1013,8 +1033,14 @@ mod tests {
         assert!((dist_m - 13500.0).abs() < 1500.0);
 
         // Measurement line annotation
-        let dist_res = calculate_distance([50.0, 100.0], [200.0, 100.0], &ScaleRatio::default(), LinearUnit::Inches);
-        let annot_id = add_measurement_line_annotation(&mut doc, 0, &dist_res, (0.0, 0.7, 0.9)).expect("add annot");
+        let dist_res = calculate_distance(
+            [50.0, 100.0],
+            [200.0, 100.0],
+            &ScaleRatio::default(),
+            LinearUnit::Inches,
+        );
+        let annot_id = add_measurement_line_annotation(&mut doc, 0, &dist_res, (0.0, 0.7, 0.9))
+            .expect("add annot");
         assert!(doc.objects.contains_key(&annot_id));
     }
 }

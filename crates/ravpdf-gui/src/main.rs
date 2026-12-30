@@ -17,6 +17,8 @@
 //! - EI-01.1 - EI-01.9 (Main menu bar, toolbar, canvas, side panels, status bar)
 //! - NFR-05.1 (Usability, modern UI conventions)
 
+mod i18n;
+mod prefs;
 mod tab;
 
 use eframe::egui::{
@@ -64,32 +66,39 @@ use ravpdf_render::{pixmap_to_png, render_page, RenderOptions};
 use ravpdf_tools::perform_ocr_document;
 use ravpdf_tools::{
     add_3d_annotation, add_attachment, add_measurement_line_annotation, add_printer_marks,
-    add_rich_media_annotation, apply_batch_redactions, apply_bates_numbering,
-    apply_headers_and_footers, apply_ink_manager, apply_text_watermark, audit_accessibility,
-    audit_space_usage, batch_scan_to_pdf, calculate_area, calculate_distance, compare_documents,
-    convert_document_colors, convert_to_standard, create_pdf_from_rtf, create_portfolio,
-    embed_output_intent, execute_all_field_calculations, execute_batch, execute_preflight_fixup,
-    execute_script, export_comments_to_csv, export_page_to_image, export_to_csv_table,
-    export_to_html, export_to_plain_text, export_to_rtf, extract_all_text, find_and_replace,
+    add_rich_media_annotation, apply_batch_redactions, apply_bates_numbering_with_options,
+    apply_headers_and_footers, apply_ink_manager, apply_text_watermark_with_options,
+    audit_accessibility, audit_space_usage, batch_scan_to_pdf, build_folder_index, calculate_area,
+    calculate_distance, compare_documents, convert_document_colors, convert_to_pdfa_and_pdfua,
+    convert_to_standard, create_pdf_from_rtf, create_portfolio, embed_output_intent,
+    execute_all_field_calculations, execute_batch, execute_preflight_fixup, execute_script,
+    export_comments_to_csv, export_page_to_image, export_to_csv_table, export_to_html,
+    export_to_plain_text, export_to_rtf, extract_all_text, filter_comments, find_and_replace,
     find_and_replace_page, fix_document_language, fix_document_title, fix_ensure_tagged_pdf,
     fix_tab_order_to_structure, flatten_document_transparency, generate_postscript,
     generate_print_preview_layout, get_attachments, get_document_comments, get_document_inks,
     get_page_geospatial_viewports, get_portfolio, get_trap_presets, inspect_page_objects,
-    is_linearized, is_portfolio, linearize_document, merge_reviewer_annotations, optimize_document,
-    redact_pattern, remediate_all_automatic, remove_attachment, run_preflight, sanitize_document,
-    search_document, set_document_info, set_trap_presets, validate_standard_compliance,
-    AccessibilityReport, AccessibilityStatus, AreaUnit, BatchAction, BatchJob, BatchResult,
-    BookletBinding, ComparisonReport, ExportImageFormat, FileAttachment, HeaderFooterConfig,
-    InkManagerConfig, JsExecutionContext, LinearUnit, MediaContent, NUpCount, NUpOrder,
-    ObjectInspectionReport, OcrConfig, OcrDocumentResult, OcrOutputMode, OptimizationStats,
-    PlateSeparationConfig, PluginPermission, PluginRegistry, PortfolioItem, PortfolioLayout,
-    PreflightFixup, PreflightProfile, PreflightReport, PreflightSeverity, PrintJobConfig,
-    PrintLayoutMode, PrinterMarksConfig, RedactionAppearance, RenderingIntent, ReviewComment,
-    RichMediaActivation, RichMediaConfig, RichMediaDeactivation, SampleWatermarkPlugin,
-    SanitizeOptions, SanitizeReport, ScaleRatio, ScannerJobConfig, SearchMatch, SeparationAnalysis,
-    SnapOptions, SoftProofConfig, SpaceAudit, StandardConversionConfig, StandardFormat,
-    StandardIccProfile, StandardValidationReport, ThreeDConfig, ThreeDFormat, ThreeDLighting,
-    ThreeDRenderMode, ThreeDView, TransparencyFlattenConfig, TrapPreset,
+    is_linearized, is_portfolio, linearize_document, merge_reviewer_annotations,
+    optimize_document_to_bytes, optimize_document_with_options, redact_pattern,
+    remediate_all_automatic, remove_attachment, remove_watermarks, reply_to_comment, run_preflight,
+    sanitize_document, search_document_all_sources, search_document_with_options, search_folder,
+    search_proximity, set_comment_status, set_document_info, set_trap_presets, sort_comments,
+    validate_pdfa_and_pdfua, validate_standard_compliance, AccessibilityReport,
+    AccessibilityStatus, AreaUnit, BatchAction, BatchJob, BatchResult, BatesOptions, BatesPosition,
+    BookletBinding, CleanUpOptions, CommentFilter, CommentSortKey, ComparisonReport,
+    DiscardObjectsOptions, DiscardUserDataOptions, DownsampleMethod, ExportImageFormat,
+    FileAttachment, FullTextIndex, HeaderFooterConfig, ImageOptimizationOptions, InkManagerConfig,
+    JsExecutionContext, LinearUnit, MediaContent, NUpCount, NUpOrder, ObjectInspectionReport,
+    OcrConfig, OcrDocumentResult, OcrOutputMode, OptimizationOptions, OptimizationStats,
+    PageSelection, PlateSeparationConfig, PluginPermission, PluginRegistry, PortfolioItem,
+    PortfolioLayout, PreflightFixup, PreflightProfile, PreflightReport, PreflightSeverity,
+    PrintJobConfig, PrintLayoutMode, PrinterMarksConfig, RedactionAppearance, RenderingIntent,
+    ReviewComment, ReviewStatus, RichMediaActivation, RichMediaConfig, RichMediaDeactivation,
+    SampleWatermarkPlugin, SanitizeOptions, SanitizeReport, ScaleRatio, ScannerJobConfig,
+    SearchMatch, SeparationAnalysis, SnapOptions, SoftProofConfig, SpaceAudit,
+    StandardConversionConfig, StandardFormat, StandardIccProfile, StandardValidationReport,
+    TextWatermarkOptions, ThreeDConfig, ThreeDFormat, ThreeDLighting, ThreeDRenderMode, ThreeDView,
+    TransparencyFlattenConfig, TrapPreset, WatermarkLayer, WatermarkPosition,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -174,149 +183,36 @@ pub enum GuiLanguage {
     Spanish,
     Japanese,
     Chinese,
+    Arabic,
 }
 
 impl GuiLanguage {
-    pub fn tr<'a>(&self, key: &'a str) -> &'a str {
+    /// Returns the BCP-47 locale identifier backing this language's Fluent bundle (NFR-09.2).
+    pub fn locale_tag(&self) -> &'static str {
         match self {
-            GuiLanguage::English => match key {
-                "layers" => "Layers",
-                "thumbnails" => "Pages (Thumbnails)",
-                "bookmarks" => "Bookmarks & Outline",
-                "destinations" => "Named Destinations",
-                "annotations" => "Comments & Markup",
-                "attachments" => "Embedded Attachments",
-                "signatures" => "Digital Signatures",
-                "forms" => "Form Fields",
-                "properties" => "Properties",
-                "search" => "Search",
-                "accessibility" => "Accessibility",
-                "file" => "File",
-                "edit" => "Edit",
-                "view" => "View",
-                "tools" => "Tools",
-                "help" => "Help",
-                "recovery_title" => "Restore Unsaved Documents",
-                "recovery_prompt" => "RavPDF detected unsaved document drafts from an unexpected previous session termination. Would you like to restore them?",
-                "restore" => "Restore Drafts",
-                "discard" => "Discard",
-                _ => key,
-            },
-            GuiLanguage::German => match key {
-                "layers" => "Ebenen",
-                "thumbnails" => "Seiten (Miniaturen)",
-                "bookmarks" => "Lesezeichen",
-                "destinations" => "Ziele",
-                "annotations" => "Kommentare",
-                "attachments" => "Anhänge",
-                "signatures" => "Signaturen",
-                "forms" => "Formularfelder",
-                "properties" => "Eigenschaften",
-                "search" => "Suche",
-                "accessibility" => "Barrierefreiheit",
-                "file" => "Datei",
-                "edit" => "Bearbeiten",
-                "view" => "Ansicht",
-                "tools" => "Werkzeuge",
-                "help" => "Hilfe",
-                "recovery_title" => "Nicht gespeicherte Dokumente wiederherstellen",
-                "recovery_prompt" => "Es wurden ungespeicherte Dokumententwürfe aus einer vorherigen Sitzung gefunden. Möchten Sie diese wiederherstellen?",
-                "restore" => "Entwürfe wiederherstellen",
-                "discard" => "Verwerfen",
-                _ => key,
-            },
-            GuiLanguage::French => match key {
-                "layers" => "Calques",
-                "thumbnails" => "Pages (Vignettes)",
-                "bookmarks" => "Signets",
-                "destinations" => "Destinations",
-                "annotations" => "Commentaires",
-                "attachments" => "Pièces jointes",
-                "signatures" => "Signatures numériques",
-                "forms" => "Formulaires",
-                "properties" => "Propriétés",
-                "search" => "Recherche",
-                "accessibility" => "Accessibilité",
-                "file" => "Fichier",
-                "edit" => "Édition",
-                "view" => "Affichage",
-                "tools" => "Outils",
-                "help" => "Aide",
-                "recovery_title" => "Restaurer les documents non enregistrés",
-                "recovery_prompt" => "Des brouillons non enregistrés d'une session précédente ont été trouvés. Voulez-vous les restaurer ?",
-                "restore" => "Restaurer",
-                "discard" => "Ignorer",
-                _ => key,
-            },
-            GuiLanguage::Spanish => match key {
-                "layers" => "Capas",
-                "thumbnails" => "Páginas (Miniaturas)",
-                "bookmarks" => "Marcadores",
-                "destinations" => "Destinos",
-                "annotations" => "Comentarios",
-                "attachments" => "Adjuntos",
-                "signatures" => "Firmas digitales",
-                "forms" => "Formularios",
-                "properties" => "Propiedades",
-                "search" => "Búsqueda",
-                "accessibility" => "Accesibilidad",
-                "file" => "Archivo",
-                "edit" => "Edición",
-                "view" => "Ver",
-                "tools" => "Herramientas",
-                "help" => "Ayuda",
-                "recovery_title" => "Restaurar documentos no guardados",
-                "recovery_prompt" => "Se encontraron borradores de documentos no guardados de una sesión anterior. ¿Desea restaurarlos?",
-                "restore" => "Restaurar",
-                "discard" => "Descartar",
-                _ => key,
-            },
-            GuiLanguage::Japanese => match key {
-                "layers" => "レイヤー",
-                "thumbnails" => "ページ (サムネイル)",
-                "bookmarks" => "しおり",
-                "destinations" => "移動先",
-                "annotations" => "注釈",
-                "attachments" => "添付ファイル",
-                "signatures" => "デジタル署名",
-                "forms" => "フォームフィールド",
-                "properties" => "プロパティ",
-                "search" => "検索",
-                "accessibility" => "アクセシビリティ",
-                "file" => "ファイル",
-                "edit" => "編集",
-                "view" => "表示",
-                "tools" => "ツール",
-                "help" => "ヘルプ",
-                "recovery_title" => "未保存のドキュメントを復元",
-                "recovery_prompt" => "前回のセッションで未保存のドラフトが見つかりました。復元しますか？",
-                "restore" => "復元する",
-                "discard" => "破棄する",
-                _ => key,
-            },
-            GuiLanguage::Chinese => match key {
-                "layers" => "图层",
-                "thumbnails" => "页面 (缩略图)",
-                "bookmarks" => "书签",
-                "destinations" => "命名位置",
-                "annotations" => "注释与标记",
-                "attachments" => "附件",
-                "signatures" => "数字签名",
-                "forms" => "表单域",
-                "properties" => "属性",
-                "search" => "搜索",
-                "accessibility" => "无障碍辅助",
-                "file" => "文件",
-                "edit" => "编辑",
-                "view" => "视图",
-                "tools" => "工具",
-                "help" => "帮助",
-                "recovery_title" => "恢复未保存的文档",
-                "recovery_prompt" => "检测到上一次非正常退出的未保存文档草稿。是否恢复？",
-                "restore" => "恢复草稿",
-                "discard" => "放弃",
-                _ => key,
-            },
+            GuiLanguage::English => "en-US",
+            GuiLanguage::German => "de",
+            GuiLanguage::French => "fr",
+            GuiLanguage::Spanish => "es",
+            GuiLanguage::Japanese => "ja",
+            GuiLanguage::Chinese => "zh-CN",
+            GuiLanguage::Arabic => "ar",
+        }
+    }
+
+    /// Returns whether this language uses right-to-left base direction (NFR-09.3).
+    pub fn is_rtl(&self) -> bool {
+        i18n::is_rtl_locale(self.locale_tag())
+    }
+
+    /// Looks up a localized UI string from the Project Fluent `.ftl` bundles (NFR-09.2, NFR-09.5).
+    /// Applies UAX #9 visual bidi reordering for RTL locales (NFR-09.3).
+    pub fn tr(&self, key: &str) -> String {
+        let s = i18n::translate(self.locale_tag(), key);
+        if self.is_rtl() {
+            i18n::reorder_bidi_visual(&s)
+        } else {
+            s
         }
     }
 }
@@ -441,16 +337,26 @@ struct RavPdfApp {
     search_query: String,
     search_results: Vec<SearchMatch>,
     current_search_idx: usize,
+    show_advanced_search_dialog: bool,
+    adv_search_mode_idx: usize,
+    adv_search_proximity_term: String,
+    adv_search_max_distance: usize,
+    adv_search_folder_recursive: bool,
+    adv_search_results: Vec<(String, Option<usize>, String)>,
 
     // Dialog modals (FR-18)
     show_watermark_dialog: bool,
     watermark_text: String,
     watermark_opacity: f32,
+    watermark_layer_idx: usize,
+    watermark_pages_idx: usize,
+    watermark_vis_idx: usize,
 
     show_bates_dialog: bool,
     bates_prefix: String,
     bates_start: u32,
     bates_digits: usize,
+    bates_position_idx: usize,
 
     show_header_footer_dialog: bool,
     hf_config: HeaderFooterConfig,
@@ -487,6 +393,14 @@ struct RavPdfApp {
     // Optimization & Space Audit state (FR-25)
     show_optimize_dialog: bool,
     optimization_stats: Option<OptimizationStats>,
+    opt_use_objstm: bool,
+    opt_consolidate_dups: bool,
+    opt_discard_tags: bool,
+    opt_discard_comments: bool,
+    opt_discard_form_data: bool,
+    opt_discard_thumbnails: bool,
+    opt_downsample_enabled: bool,
+    opt_target_dpi: f64,
     show_space_audit_dialog: bool,
     space_audit: Option<SpaceAudit>,
 
@@ -561,6 +475,8 @@ struct RavPdfApp {
     sig_is_certify: bool,
     sig_cert_perm_idx: usize,
     sig_embed_ltv: bool,
+    sig_p12_path: String,
+    sig_p12_password: String,
 
     // Page Labels state (FR-06.9)
     show_page_labels_dialog: bool,
@@ -623,9 +539,14 @@ struct RavPdfApp {
     export_pages_all: bool,
     export_pages_range: String,
 
-    // Collaboration & Comments state (FR-31)
+    // Collaboration & Comments state (FR-08.3, FR-31)
     show_comments_summary_dialog: bool,
     comments_list: Vec<ReviewComment>,
+    comments_filter_author: String,
+    comments_filter_status: String,
+    comments_sort_idx: usize,
+    comments_reply_target: Option<ravpdf_core::object::ObjectId>,
+    comments_reply_text: String,
     show_merge_comments_dialog: bool,
 
     // Measurement & Geospatial state (FR-26)
@@ -715,6 +636,7 @@ struct RavPdfApp {
     standards_remove_js: bool,
     standards_remove_enc: bool,
     standards_convert_cmyk: bool,
+    standards_with_pdfua: bool,
     standards_validation_report: Option<StandardValidationReport>,
 
     // In-Place Text Editor dialog state (FR-04.1 - FR-04.5, FR-04.12)
@@ -906,10 +828,15 @@ struct RavPdfApp {
 
     // Localization (NFR-09.2)
     current_language: GuiLanguage,
+    // Platform-appropriate persistent preferences (NFR-06.4)
+    app_prefs: prefs::AppPreferences,
 }
 
 impl Default for RavPdfApp {
     fn default() -> Self {
+        let loaded_prefs = prefs::config_file_path()
+            .map(|p| prefs::AppPreferences::load_from_path(&p))
+            .unwrap_or_default();
         let temp_dir = std::env::temp_dir();
         let mut rec_files = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&temp_dir) {
@@ -935,7 +862,7 @@ impl Default for RavPdfApp {
             toolbar_category: ToolbarCategory::View,
             status_message: "Ready • No document open".into(),
 
-            dark_theme: true,
+            dark_theme: loaded_prefs.theme_dark,
             two_page_cover_page: false,
             marquee_zoom_start: None,
 
@@ -944,11 +871,18 @@ impl Default for RavPdfApp {
             show_recovery_modal: show_recovery,
             recovery_files: rec_files,
             current_language: GuiLanguage::default(),
+            app_prefs: loaded_prefs,
 
             search_bar_open: false,
             search_query: String::new(),
             search_results: Vec::new(),
             current_search_idx: 0,
+            show_advanced_search_dialog: false,
+            adv_search_mode_idx: 0,
+            adv_search_proximity_term: String::new(),
+            adv_search_max_distance: 5,
+            adv_search_folder_recursive: false,
+            adv_search_results: Vec::new(),
 
             search_replace_mode: false,
             search_replace_text: String::new(),
@@ -978,6 +912,8 @@ impl Default for RavPdfApp {
             sig_is_certify: false,
             sig_cert_perm_idx: 0,
             sig_embed_ltv: false,
+            sig_p12_path: String::new(),
+            sig_p12_password: String::new(),
 
             show_page_labels_dialog: false,
             page_labels_start_page: 1,
@@ -1024,11 +960,15 @@ impl Default for RavPdfApp {
             show_watermark_dialog: false,
             watermark_text: "CONFIDENTIAL".into(),
             watermark_opacity: 0.3,
+            watermark_layer_idx: 0,
+            watermark_pages_idx: 0,
+            watermark_vis_idx: 0,
 
             show_bates_dialog: false,
             bates_prefix: "DOC".into(),
             bates_start: 1,
             bates_digits: 6,
+            bates_position_idx: 0,
 
             show_header_footer_dialog: false,
             hf_config: HeaderFooterConfig::default(),
@@ -1059,6 +999,14 @@ impl Default for RavPdfApp {
 
             show_optimize_dialog: false,
             optimization_stats: None,
+            opt_use_objstm: false,
+            opt_consolidate_dups: false,
+            opt_discard_tags: false,
+            opt_discard_comments: false,
+            opt_discard_form_data: false,
+            opt_discard_thumbnails: false,
+            opt_downsample_enabled: false,
+            opt_target_dpi: 150.0,
             show_space_audit_dialog: false,
             space_audit: None,
 
@@ -1108,6 +1056,11 @@ impl Default for RavPdfApp {
 
             show_comments_summary_dialog: false,
             comments_list: Vec::new(),
+            comments_filter_author: String::new(),
+            comments_filter_status: String::new(),
+            comments_sort_idx: 0,
+            comments_reply_target: None,
+            comments_reply_text: String::new(),
             show_merge_comments_dialog: false,
 
             show_measure_scale_dialog: false,
@@ -1183,6 +1136,7 @@ impl Default for RavPdfApp {
             standards_remove_js: true,
             standards_remove_enc: true,
             standards_convert_cmyk: false,
+            standards_with_pdfua: false,
             standards_validation_report: None,
 
             show_text_editor_dialog: false,
@@ -1438,9 +1392,17 @@ impl RavPdfApp {
                 self.next_tab_id += 1;
 
                 let mut tab = DocumentTab::new(id, file_name, doc, Some(path.clone()));
+                let initial_zoom = self.app_prefs.default_zoom.clamp(0.25, 8.0);
+                tab.zoom = initial_zoom;
+                tab.target_zoom = initial_zoom;
                 tab.raw_file_bytes = raw_bytes;
                 self.tabs.push(tab);
                 self.active_tab_idx = Some(self.tabs.len() - 1);
+
+                // Track recent files in persistent preferences (NFR-05.8, NFR-06.4)
+                self.app_prefs.recent_files.retain(|p| p != &path);
+                self.app_prefs.recent_files.insert(0, path.clone());
+                self.app_prefs.recent_files.truncate(10);
 
                 self.status_message = format!("Opened: {}", path.display());
             }
@@ -1672,6 +1634,116 @@ impl RavPdfApp {
                 },
                 Err(e) => {
                     self.status_message = format!("Failed to read RTF file: {}", e);
+                }
+            }
+        }
+    }
+
+    /// Creates a new PDF from an SVG vector image via `resvg` (FR-03.1.4).
+    fn create_pdf_from_svg_dialog(&mut self) {
+        if let Some(file) = rfd::FileDialog::new()
+            .add_filter("SVG Vector Image", &["svg"])
+            .pick_file()
+        {
+            match std::fs::read(&file) {
+                Ok(bytes) => match ravpdf_tools::create_pdf_from_svg(&bytes, 150.0) {
+                    Ok(doc) => {
+                        let id = self.next_tab_id;
+                        self.next_tab_id += 1;
+                        let title = file
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|n| format!("{}.pdf", n))
+                            .unwrap_or_else(|| "SVG Document.pdf".into());
+                        let mut tab = DocumentTab::new(id, title, doc, None);
+                        tab.is_modified = true;
+                        self.tabs.push(tab);
+                        self.active_tab_idx = Some(self.tabs.len() - 1);
+                        self.status_message =
+                            format!("Created PDF from SVG file '{}'", file.display());
+                    }
+                    Err(e) => {
+                        self.status_message = format!("Failed to import SVG: {}", e);
+                    }
+                },
+                Err(e) => {
+                    self.status_message = format!("Failed to read SVG file: {}", e);
+                }
+            }
+        }
+    }
+
+    /// Creates a new PDF from an HTML document with preserved link annotations (FR-03.1.5).
+    fn create_pdf_from_html_dialog(&mut self) {
+        if let Some(file) = rfd::FileDialog::new()
+            .add_filter("HTML Document", &["html", "htm"])
+            .pick_file()
+        {
+            match std::fs::read_to_string(&file) {
+                Ok(html) => {
+                    match ravpdf_tools::create_pdf_from_html(&html, &TextPdfOptions::default()) {
+                        Ok(doc) => {
+                            let id = self.next_tab_id;
+                            self.next_tab_id += 1;
+                            let title = file
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .map(|n| format!("{}.pdf", n))
+                                .unwrap_or_else(|| "HTML Document.pdf".into());
+                            let mut tab = DocumentTab::new(id, title, doc, None);
+                            tab.is_modified = true;
+                            self.tabs.push(tab);
+                            self.active_tab_idx = Some(self.tabs.len() - 1);
+                            self.status_message =
+                                format!("Created PDF from HTML file '{}'", file.display());
+                        }
+                        Err(e) => {
+                            self.status_message = format!("Failed to import HTML: {}", e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.status_message = format!("Failed to read HTML file: {}", e);
+                }
+            }
+        }
+    }
+
+    /// Exports the active document as an RFC 5322 `.eml` review draft with PDF attachment (FR-31).
+    fn export_review_email_eml_dialog(&mut self) {
+        let Some(tab) = self.active_tab() else {
+            self.status_message = "No active document to attach".into();
+            return;
+        };
+        let filename = tab.title.clone();
+        let Ok(pdf_bytes) = ravpdf_core::writer::PdfWriter::write_document(
+            &tab.doc.objects,
+            tab.doc.root_id,
+            tab.doc.info_id,
+        ) else {
+            self.status_message = "Failed to serialize active PDF for email attachment".into();
+            return;
+        };
+        if let Some(dest) = rfd::FileDialog::new()
+            .add_filter("Email Message", &["eml"])
+            .set_file_name("review_draft.eml")
+            .save_file()
+        {
+            match ravpdf_tools::build_review_email_message(
+                "author@example.org",
+                "reviewer@example.org",
+                &format!("Review Request: {}", filename),
+                "Please review the attached PDF document.",
+                Some((&filename, pdf_bytes)),
+            ) {
+                Ok(msg) => {
+                    if std::fs::write(&dest, msg.formatted()).is_ok() {
+                        self.status_message =
+                            format!("Exported review email draft to '{}'", dest.display());
+                    }
+                }
+                Err(e) => {
+                    self.status_message = format!("Failed to build review email: {}", e);
                 }
             }
         }
@@ -1930,24 +2002,27 @@ impl RavPdfApp {
         self.search_results.clear();
         self.current_search_idx = 0;
 
-        if let Some(tab) = self.active_tab() {
+        let search_matches = if let Some(tab) = self.active_tab() {
             if !self.search_query.trim().is_empty() {
-                if let Ok(matches) = search_document(
+                search_document_with_options(
                     &tab.doc,
                     &self.search_query,
                     self.search_is_regex,
                     self.search_case_sensitive,
-                ) {
-                    self.search_results = matches;
-                    if let Some(first) = self.search_results.first() {
-                        let page_idx = first.page_index;
-                        if let Some(t) = self.active_tab_mut() {
-                            t.current_page = page_idx;
-                            t.page_input_buffer = (page_idx + 1).to_string();
-                            t.invalidate_page_texture();
-                        }
-                    }
-                }
+                    self.search_whole_word,
+                )
+                .ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(matches) = search_matches {
+            self.search_results = matches;
+            if let Some(first) = self.search_results.first() {
+                let page_idx = first.page_index;
+                self.record_page_navigation(page_idx);
             }
         }
     }
@@ -1990,10 +2065,19 @@ impl RavPdfApp {
         }
     }
 
-    /// Handles keyboard shortcuts (FR-01.2.1, FR-34.1).
+    /// Handles keyboard shortcuts (FR-01.2.1, FR-01.3.1, FR-01.3.2, FR-34.1).
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
         let has_doc = self.active_tab().is_some();
         let total_pages = self.active_tab().map(|t| t.doc.page_count()).unwrap_or(0);
+        let current_page = self.active_tab().map(|t| t.current_page).unwrap_or(0);
+        let wants_kb = ctx.wants_keyboard_input();
+        let screen = ctx.screen_rect();
+        let nav_step = if self.page_view_mode == PageViewMode::TwoPageFacing {
+            2
+        } else {
+            1
+        };
+        let mut nav_target: Option<usize> = None;
 
         ctx.input(|i| {
             // Open / New / Save
@@ -2006,8 +2090,10 @@ impl RavPdfApp {
             if i.modifiers.ctrl && i.key_pressed(Key::S) && has_doc {
                 let needs_save_dialog = if let Some(tab) = self.active_tab_mut() {
                     if tab.file_path.is_some() {
-                        let _ = tab.save();
-                        self.status_message = format!("Saved: {}", tab.title);
+                        match tab.save() {
+                            Ok(()) => self.status_message = format!("Saved: {}", tab.title),
+                            Err(e) => self.status_message = format!("Save failed: {}", e),
+                        }
                         false
                     } else {
                         true
@@ -2052,7 +2138,7 @@ impl RavPdfApp {
                 self.show_js_console_dialog = true;
             }
 
-            // Zoom shortcuts
+            // Zoom shortcuts (FR-01.3.1: 1%–6400%, FR-01.3.2: fit/actual size)
             if i.modifiers.ctrl
                 && (i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals))
                 && has_doc
@@ -2064,7 +2150,30 @@ impl RavPdfApp {
             }
             if i.modifiers.ctrl && i.key_pressed(Key::Minus) && has_doc {
                 if let Some(tab) = self.active_tab_mut() {
-                    tab.target_zoom = (tab.target_zoom / 1.25).max(0.1);
+                    tab.target_zoom = (tab.target_zoom / 1.25).max(0.01);
+                    ctx.request_repaint();
+                }
+            }
+            if i.modifiers.ctrl && i.key_pressed(Key::Num0) && has_doc {
+                let avail_w = screen.width() - (if self.sidebar_open { 260.0 } else { 60.0 });
+                let avail_h = screen.height() - 140.0;
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.fit_to_page(avail_w, avail_h);
+                    ctx.request_repaint();
+                }
+            }
+            if i.modifiers.ctrl && i.key_pressed(Key::Num1) && has_doc {
+                let avail_w = screen.width() - (if self.sidebar_open { 240.0 } else { 40.0 });
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.fit_to_width(avail_w);
+                    ctx.request_repaint();
+                }
+            }
+            if i.modifiers.ctrl && i.key_pressed(Key::Num9) && has_doc {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.zoom = 1.0;
+                    tab.target_zoom = 1.0;
+                    tab.invalidate_render();
                     ctx.request_repaint();
                 }
             }
@@ -2097,41 +2206,34 @@ impl RavPdfApp {
             }
 
             // Navigation shortcuts (FR-01.2.1)
-            if has_doc && total_pages > 0 {
-                let nav_step = if self.page_view_mode == PageViewMode::TwoPageFacing {
-                    2
-                } else {
-                    1
-                };
-                if let Some(tab) = self.active_tab_mut() {
-                    if (i.key_pressed(Key::PageDown) || i.key_pressed(Key::ArrowRight))
-                        && tab.current_page + 1 < total_pages
-                    {
-                        tab.current_page =
-                            (tab.current_page + nav_step).min(total_pages.saturating_sub(1));
-                        tab.page_input_buffer = (tab.current_page + 1).to_string();
-                        tab.invalidate_page_texture();
-                    }
-                    if (i.key_pressed(Key::PageUp) || i.key_pressed(Key::ArrowLeft))
-                        && tab.current_page > 0
-                    {
-                        tab.current_page = tab.current_page.saturating_sub(nav_step);
-                        tab.page_input_buffer = (tab.current_page + 1).to_string();
-                        tab.invalidate_page_texture();
-                    }
-                    if i.key_pressed(Key::Home) {
-                        tab.current_page = 0;
-                        tab.page_input_buffer = "1".into();
-                        tab.invalidate_page_texture();
-                    }
-                    if i.key_pressed(Key::End) {
-                        tab.current_page = total_pages.saturating_sub(1);
-                        tab.page_input_buffer = (tab.current_page + 1).to_string();
-                        tab.invalidate_page_texture();
-                    }
+            if has_doc
+                && total_pages > 0
+                && !wants_kb
+                && !i.modifiers.alt
+                && !i.modifiers.ctrl
+                && !i.modifiers.command
+            {
+                if (i.key_pressed(Key::PageDown) || i.key_pressed(Key::ArrowRight))
+                    && current_page + 1 < total_pages
+                {
+                    nav_target = Some((current_page + nav_step).min(total_pages.saturating_sub(1)));
+                }
+                if (i.key_pressed(Key::PageUp) || i.key_pressed(Key::ArrowLeft)) && current_page > 0
+                {
+                    nav_target = Some(current_page.saturating_sub(nav_step));
+                }
+                if i.key_pressed(Key::Home) {
+                    nav_target = Some(0);
+                }
+                if i.key_pressed(Key::End) {
+                    nav_target = Some(total_pages.saturating_sub(1));
                 }
             }
         });
+
+        if let Some(target) = nav_target {
+            self.record_page_navigation(target);
+        }
     }
 
     /// Renders the multi-tab strip (FR-01.4).
@@ -2144,6 +2246,8 @@ impl RavPdfApp {
         let mut tab_to_select: Option<usize> = None;
         let mut create_new = false;
 
+        let visuals = ctx.style().visuals.clone();
+
         egui::TopBottomPanel::top("tab_bar")
             .min_height(30.0)
             .show(ctx, |ui| {
@@ -2153,8 +2257,9 @@ impl RavPdfApp {
                     for (idx, tab) in self.tabs.iter().enumerate() {
                         let is_active = self.active_tab_idx == Some(idx);
                         let mod_mark = if tab.is_modified { "● " } else { "" };
-                        let display_title = if tab.title.len() > 26 {
-                            format!("{}…", &tab.title[..24])
+                        let display_title = if tab.title.chars().count() > 26 {
+                            let truncated: String = tab.title.chars().take(24).collect();
+                            format!("{}…", truncated)
                         } else {
                             tab.title.clone()
                         };
@@ -2167,9 +2272,9 @@ impl RavPdfApp {
                             )
                         } else {
                             (
-                                Color32::from_rgb(34, 34, 39),
-                                Color32::from_rgb(55, 55, 63),
-                                Color32::from_rgb(180, 180, 188),
+                                visuals.widgets.inactive.bg_fill,
+                                visuals.widgets.inactive.bg_stroke.color,
+                                visuals.widgets.inactive.fg_stroke.color,
                             )
                         };
 
@@ -2193,12 +2298,16 @@ impl RavPdfApp {
                                     ))
                                     .color(text_color)
                                     .size(12.0);
-                                    let resp = ui.add(egui::Label::new(label).sense(egui::Sense::click()));
+                                    let resp =
+                                        ui.add(egui::Label::new(label).sense(egui::Sense::click()));
                                     if resp.clicked() {
                                         tab_to_select = Some(idx);
                                     }
                                     if ui
-                                        .button(egui::RichText::new(egui_phosphor::regular::X).size(11.0))
+                                        .button(
+                                            egui::RichText::new(egui_phosphor::regular::X)
+                                                .size(11.0),
+                                        )
                                         .on_hover_text("Close tab (Ctrl+W)")
                                         .clicked()
                                     {
@@ -2254,11 +2363,20 @@ impl RavPdfApp {
                         self.create_pdf_from_rtf_dialog();
                         ui.close_menu();
                     }
-                    if ui
-                        .button("New PDF from Markdown...")
-                        .clicked()
-                    {
+                    if ui.button("New PDF from SVG...").clicked() {
+                        self.create_pdf_from_svg_dialog();
+                        ui.close_menu();
+                    }
+                    if ui.button("New PDF from HTML...").clicked() {
+                        self.create_pdf_from_html_dialog();
+                        ui.close_menu();
+                    }
+                    if ui.button("New PDF from Markdown...").clicked() {
                         self.show_markdown_dialog = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("Export Review Email (.eml)...").clicked() {
+                        self.export_review_email_eml_dialog();
                         ui.close_menu();
                     }
                     ui.separator();
@@ -2277,8 +2395,10 @@ impl RavPdfApp {
                     {
                         let needs_save_dialog = if let Some(tab) = self.active_tab_mut() {
                             if tab.file_path.is_some() {
-                                let _ = tab.save();
-                                self.status_message = format!("Saved: {}", tab.title);
+                                match tab.save() {
+                                    Ok(()) => self.status_message = format!("Saved: {}", tab.title),
+                                    Err(e) => self.status_message = format!("Save failed: {}", e),
+                                }
                                 false
                             } else {
                                 true
@@ -2298,10 +2418,7 @@ impl RavPdfApp {
                     ui.separator();
                     ui.menu_button("Export", |ui| {
                         if ui
-                            .add_enabled(
-                                has_doc,
-                                Button::new("Export Document / Pages..."),
-                            )
+                            .add_enabled(has_doc, Button::new("Export Document / Pages..."))
                             .clicked()
                         {
                             self.show_export_dialog = true;
@@ -2363,10 +2480,7 @@ impl RavPdfApp {
                         ui.close_menu();
                     }
                     if ui
-                        .add_enabled(
-                            has_doc,
-                            Button::new("Linearize for Fast Web View..."),
-                        )
+                        .add_enabled(has_doc, Button::new("Linearize for Fast Web View..."))
                         .clicked()
                     {
                         self.show_linearize_dialog = true;
@@ -2418,10 +2532,7 @@ impl RavPdfApp {
                         ui.close_menu();
                     }
                     if ui
-                        .add_enabled(
-                            has_doc,
-                            Button::new("Select All Text on Page (Ctrl+A)"),
-                        )
+                        .add_enabled(has_doc, Button::new("Select All Text on Page (Ctrl+A)"))
                         .clicked()
                     {
                         if let Some(tab) = self.active_tab() {
@@ -2475,10 +2586,7 @@ impl RavPdfApp {
                         ui.close_menu();
                     }
                     if ui
-                        .add_enabled(
-                            has_doc,
-                            Button::new("In-Place Text Editor..."),
-                        )
+                        .add_enabled(has_doc, Button::new("In-Place Text Editor..."))
                         .clicked()
                     {
                         self.open_text_editor_dialog();
@@ -2494,7 +2602,10 @@ impl RavPdfApp {
                     if ui
                         .add_enabled(
                             has_doc,
-                            Button::new(format!("{} Edit & Transform Images...", egui_phosphor::regular::IMAGE)),
+                            Button::new(format!(
+                                "{} Edit & Transform Images...",
+                                egui_phosphor::regular::IMAGE
+                            )),
                         )
                         .clicked()
                     {
@@ -2504,7 +2615,10 @@ impl RavPdfApp {
                     if ui
                         .add_enabled(
                             has_doc,
-                            Button::new(format!("{} Rubber Stamps & Sign Here...", egui_phosphor::regular::STAMP)),
+                            Button::new(format!(
+                                "{} Rubber Stamps & Sign Here...",
+                                egui_phosphor::regular::STAMP
+                            )),
                         )
                         .clicked()
                     {
@@ -2514,7 +2628,10 @@ impl RavPdfApp {
                     if ui
                         .add_enabled(
                             has_doc,
-                            Button::new(format!("{} Drawing & Shape Tools...", egui_phosphor::regular::PENCIL_SIMPLE)),
+                            Button::new(format!(
+                                "{} Drawing & Shape Tools...",
+                                egui_phosphor::regular::PENCIL_SIMPLE
+                            )),
                         )
                         .clicked()
                     {
@@ -2656,7 +2773,7 @@ impl RavPdfApp {
                         ui.close_menu();
                     }
                     if ui
-                        .add_enabled(has_doc, Button::new("Fit to Width (Ctrl+9)"))
+                        .add_enabled(has_doc, Button::new("Fit to Width (Ctrl+1)"))
                         .clicked()
                     {
                         let screen = ctx.screen_rect();
@@ -2668,11 +2785,12 @@ impl RavPdfApp {
                         ui.close_menu();
                     }
                     if ui
-                        .add_enabled(has_doc, Button::new("Actual Size (100%)"))
+                        .add_enabled(has_doc, Button::new("Actual Size (100%) (Ctrl+9)"))
                         .clicked()
                     {
                         if let Some(tab) = self.active_tab_mut() {
                             tab.zoom = 1.0;
+                            tab.target_zoom = 1.0;
                             tab.invalidate_render();
                         }
                         ui.close_menu();
@@ -2701,7 +2819,10 @@ impl RavPdfApp {
                             has_doc,
                             egui::SelectableLabel::new(
                                 is_cont,
-                                format!("{} Continuous Scroll View", egui_phosphor::regular::SCROLL),
+                                format!(
+                                    "{} Continuous Scroll View",
+                                    egui_phosphor::regular::SCROLL
+                                ),
                             ),
                         )
                         .clicked()
@@ -2714,7 +2835,10 @@ impl RavPdfApp {
                             has_doc,
                             egui::SelectableLabel::new(
                                 is_facing,
-                                format!("{} Two-Page Facing View", egui_phosphor::regular::BOOK_OPEN),
+                                format!(
+                                    "{} Two-Page Facing View",
+                                    egui_phosphor::regular::BOOK_OPEN
+                                ),
                             ),
                         )
                         .clicked()
@@ -2727,7 +2851,10 @@ impl RavPdfApp {
                             has_doc,
                             egui::SelectableLabel::new(
                                 is_two_cont,
-                                format!("{} Two-Page Continuous View", egui_phosphor::regular::BOOKS),
+                                format!(
+                                    "{} Two-Page Continuous View",
+                                    egui_phosphor::regular::BOOKS
+                                ),
                             ),
                         )
                         .clicked()
@@ -2740,7 +2867,10 @@ impl RavPdfApp {
                             has_doc,
                             egui::SelectableLabel::new(
                                 is_org,
-                                format!("{} Organize Pages Grid", egui_phosphor::regular::GRID_FOUR),
+                                format!(
+                                    "{} Organize Pages Grid",
+                                    egui_phosphor::regular::GRID_FOUR
+                                ),
                             ),
                         )
                         .clicked()
@@ -2760,9 +2890,15 @@ impl RavPdfApp {
                     }
                     ui.separator();
                     let theme_label = if self.dark_theme {
-                        format!("{} Switch to Clean Light Theme", egui_phosphor::regular::SUN)
+                        format!(
+                            "{} Switch to Clean Light Theme",
+                            egui_phosphor::regular::SUN
+                        )
                     } else {
-                        format!("{} Switch to Modern Dark Theme", egui_phosphor::regular::MOON)
+                        format!(
+                            "{} Switch to Modern Dark Theme",
+                            egui_phosphor::regular::MOON
+                        )
                     };
                     if ui.button(theme_label).clicked() {
                         self.dark_theme = !self.dark_theme;
@@ -2770,42 +2906,91 @@ impl RavPdfApp {
                         ui.close_menu();
                     }
                     ui.separator();
-                    ui.menu_button(format!("{} UI Language (NFR-09.2)", egui_phosphor::regular::GLOBE), |ui| {
-                        if ui.selectable_label(self.current_language == GuiLanguage::English, "English").clicked() {
-                            self.current_language = GuiLanguage::English;
-                            ui.close_menu();
-                        }
-                        if ui.selectable_label(self.current_language == GuiLanguage::German, "Deutsch (German)").clicked() {
-                            self.current_language = GuiLanguage::German;
-                            ui.close_menu();
-                        }
-                        if ui.selectable_label(self.current_language == GuiLanguage::French, "Français (French)").clicked() {
-                            self.current_language = GuiLanguage::French;
-                            ui.close_menu();
-                        }
-                        if ui.selectable_label(self.current_language == GuiLanguage::Spanish, "Español (Spanish)").clicked() {
-                            self.current_language = GuiLanguage::Spanish;
-                            ui.close_menu();
-                        }
-                        if ui.selectable_label(self.current_language == GuiLanguage::Japanese, "日本語 (Japanese)").clicked() {
-                            self.current_language = GuiLanguage::Japanese;
-                            ui.close_menu();
-                        }
-                        if ui.selectable_label(self.current_language == GuiLanguage::Chinese, "中文 (Chinese)").clicked() {
-                            self.current_language = GuiLanguage::Chinese;
-                            ui.close_menu();
-                        }
-                    });
+                    ui.menu_button(
+                        format!("{} UI Language (NFR-09.2)", egui_phosphor::regular::GLOBE),
+                        |ui| {
+                            if ui
+                                .selectable_label(
+                                    self.current_language == GuiLanguage::English,
+                                    "English",
+                                )
+                                .clicked()
+                            {
+                                self.current_language = GuiLanguage::English;
+                                ui.close_menu();
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.current_language == GuiLanguage::German,
+                                    "Deutsch (German)",
+                                )
+                                .clicked()
+                            {
+                                self.current_language = GuiLanguage::German;
+                                ui.close_menu();
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.current_language == GuiLanguage::French,
+                                    "Français (French)",
+                                )
+                                .clicked()
+                            {
+                                self.current_language = GuiLanguage::French;
+                                ui.close_menu();
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.current_language == GuiLanguage::Spanish,
+                                    "Español (Spanish)",
+                                )
+                                .clicked()
+                            {
+                                self.current_language = GuiLanguage::Spanish;
+                                ui.close_menu();
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.current_language == GuiLanguage::Japanese,
+                                    "日本語 (Japanese)",
+                                )
+                                .clicked()
+                            {
+                                self.current_language = GuiLanguage::Japanese;
+                                ui.close_menu();
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.current_language == GuiLanguage::Chinese,
+                                    "中文 (Chinese)",
+                                )
+                                .clicked()
+                            {
+                                self.current_language = GuiLanguage::Chinese;
+                                ui.close_menu();
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.current_language == GuiLanguage::Arabic,
+                                    "العربية (Arabic, RTL)",
+                                )
+                                .clicked()
+                            {
+                                self.current_language = GuiLanguage::Arabic;
+                                ui.close_menu();
+                            }
+                        },
+                    );
                     ui.separator();
                     if ui
                         .add_enabled(has_doc, Button::new("Rotate Clockwise 90°"))
                         .clicked()
                     {
                         if let Some(tab) = self.active_tab_mut() {
-                            let curr = tab.current_page;
-                            let _ = rotate_page(&mut tab.doc, curr, 90);
-                            tab.is_modified = true;
+                            tab.rotation = (tab.rotation + 90).rem_euclid(360);
+                            let rot = tab.rotation;
                             tab.invalidate_render();
+                            self.status_message = format!("View rotation: {}°", rot);
                         }
                         ui.close_menu();
                     }
@@ -2815,7 +3000,10 @@ impl RavPdfApp {
                             has_doc,
                             egui::SelectableLabel::new(
                                 self.is_full_screen,
-                                format!("{} Full Screen Presentation (F11 / Ctrl+L)", egui_phosphor::regular::ARROWS_OUT),
+                                format!(
+                                    "{} Full Screen Presentation (F11 / Ctrl+L)",
+                                    egui_phosphor::regular::ARROWS_OUT
+                                ),
                             ),
                         )
                         .clicked()
@@ -2828,7 +3016,10 @@ impl RavPdfApp {
                             has_doc,
                             egui::SelectableLabel::new(
                                 self.split_view_enabled,
-                                format!("{} Split View Mode (Ctrl+Shift+T)", egui_phosphor::regular::COLUMNS),
+                                format!(
+                                    "{} Split View Mode (Ctrl+Shift+T)",
+                                    egui_phosphor::regular::COLUMNS
+                                ),
                             ),
                         )
                         .clicked()
@@ -2848,7 +3039,10 @@ impl RavPdfApp {
                             has_doc,
                             egui::SelectableLabel::new(
                                 self.active_tool == ActiveTool::Loupe,
-                                format!("{} Magnifying Glass / Loupe", egui_phosphor::regular::MAGNIFYING_GLASS_PLUS),
+                                format!(
+                                    "{} Magnifying Glass / Loupe",
+                                    egui_phosphor::regular::MAGNIFYING_GLASS_PLUS
+                                ),
                             ),
                         )
                         .clicked()
@@ -2862,7 +3056,10 @@ impl RavPdfApp {
                     if ui
                         .add_enabled(
                             can_back,
-                            Button::new(format!("{} Previous View (Alt+Left)", egui_phosphor::regular::ARROW_U_UP_LEFT)),
+                            Button::new(format!(
+                                "{} Previous View (Alt+Left)",
+                                egui_phosphor::regular::ARROW_U_UP_LEFT
+                            )),
                         )
                         .clicked()
                     {
@@ -2872,7 +3069,10 @@ impl RavPdfApp {
                     if ui
                         .add_enabled(
                             can_fwd,
-                            Button::new(format!("{} Next View (Alt+Right)", egui_phosphor::regular::ARROW_U_UP_RIGHT)),
+                            Button::new(format!(
+                                "{} Next View (Alt+Right)",
+                                egui_phosphor::regular::ARROW_U_UP_RIGHT
+                            )),
                         )
                         .clicked()
                     {
@@ -2910,10 +3110,7 @@ impl RavPdfApp {
                         ui.close_menu();
                     }
                     if ui
-                        .add_enabled(
-                            has_doc,
-                            Button::new("Export Annotations to XFDF..."),
-                        )
+                        .add_enabled(has_doc, Button::new("Export Annotations to XFDF..."))
                         .clicked()
                     {
                         if let Some(tab) = self.active_tab() {
@@ -2925,10 +3122,7 @@ impl RavPdfApp {
                         ui.close_menu();
                     }
                     if ui
-                        .add_enabled(
-                            has_doc,
-                            Button::new("Import Annotations from XFDF..."),
-                        )
+                        .add_enabled(has_doc, Button::new("Import Annotations from XFDF..."))
                         .clicked()
                     {
                         self.show_xfdf_dialog = true;
@@ -2961,7 +3155,10 @@ impl RavPdfApp {
                         if ui
                             .add_enabled(
                                 has_doc,
-                                Button::new(format!("{} APPROVED (Green)", egui_phosphor::regular::CHECK)),
+                                Button::new(format!(
+                                    "{} APPROVED (Green)",
+                                    egui_phosphor::regular::CHECK
+                                )),
                             )
                             .clicked()
                         {
@@ -2971,7 +3168,10 @@ impl RavPdfApp {
                         if ui
                             .add_enabled(
                                 has_doc,
-                                Button::new(format!("{} CONFIDENTIAL (Red)", egui_phosphor::regular::LOCK)),
+                                Button::new(format!(
+                                    "{} CONFIDENTIAL (Red)",
+                                    egui_phosphor::regular::LOCK
+                                )),
                             )
                             .clicked()
                         {
@@ -2981,7 +3181,10 @@ impl RavPdfApp {
                         if ui
                             .add_enabled(
                                 has_doc,
-                                Button::new(format!("{} DRAFT (Blue)", egui_phosphor::regular::NOTE_PENCIL)),
+                                Button::new(format!(
+                                    "{} DRAFT (Blue)",
+                                    egui_phosphor::regular::NOTE_PENCIL
+                                )),
                             )
                             .clicked()
                         {
@@ -2991,7 +3194,10 @@ impl RavPdfApp {
                         if ui
                             .add_enabled(
                                 has_doc,
-                                Button::new(format!("{} FINAL (Purple)", egui_phosphor::regular::STAR)),
+                                Button::new(format!(
+                                    "{} FINAL (Purple)",
+                                    egui_phosphor::regular::STAR
+                                )),
                             )
                             .clicked()
                         {
@@ -3001,7 +3207,10 @@ impl RavPdfApp {
                         if ui
                             .add_enabled(
                                 has_doc,
-                                Button::new(format!("{} VOID (Dark Red)", egui_phosphor::regular::X_CIRCLE)),
+                                Button::new(format!(
+                                    "{} VOID (Dark Red)",
+                                    egui_phosphor::regular::X_CIRCLE
+                                )),
                             )
                             .clicked()
                         {
@@ -3041,7 +3250,10 @@ impl RavPdfApp {
                     if ui
                         .add_enabled(
                             has_doc,
-                            Button::new(format!("{} Sanitize Document...", egui_phosphor::regular::SHIELD)),
+                            Button::new(format!(
+                                "{} Sanitize Document...",
+                                egui_phosphor::regular::SHIELD
+                            )),
                         )
                         .clicked()
                     {
@@ -3056,10 +3268,7 @@ impl RavPdfApp {
                         ui.close_menu();
                     }
                     if ui
-                        .add_enabled(
-                            has_doc,
-                            Button::new("Protect & Encrypt Document..."),
-                        )
+                        .add_enabled(has_doc, Button::new("Protect & Encrypt Document..."))
                         .clicked()
                     {
                         self.show_encrypt_dialog = true;
@@ -3085,20 +3294,14 @@ impl RavPdfApp {
                     }
                     ui.separator();
                     if ui
-                        .add_enabled(
-                            has_doc,
-                            Button::new("Preflight & Standards Validation..."),
-                        )
+                        .add_enabled(has_doc, Button::new("Preflight & Standards Validation..."))
                         .clicked()
                     {
                         self.show_preflight_dialog = true;
                         ui.close_menu();
                     }
                     if ui
-                        .add_enabled(
-                            has_doc,
-                            Button::new("Output Preview & Separations..."),
-                        )
+                        .add_enabled(has_doc, Button::new("Output Preview & Separations..."))
                         .clicked()
                     {
                         if let Some(tab) = self.active_tab_mut() {
@@ -3108,20 +3311,14 @@ impl RavPdfApp {
                         ui.close_menu();
                     }
                     if ui
-                        .add_enabled(
-                            has_doc,
-                            Button::new("Color Management & Soft Proofing..."),
-                        )
+                        .add_enabled(has_doc, Button::new("Color Management & Soft Proofing..."))
                         .clicked()
                     {
                         self.show_color_management_dialog = true;
                         ui.close_menu();
                     }
                     if ui
-                        .add_enabled(
-                            has_doc,
-                            Button::new("Prepress Tools & Printer Marks..."),
-                        )
+                        .add_enabled(has_doc, Button::new("Prepress Tools & Printer Marks..."))
                         .clicked()
                     {
                         self.show_prepress_dialog = true;
@@ -3130,9 +3327,7 @@ impl RavPdfApp {
                     if ui
                         .add_enabled(
                             has_doc,
-                            Button::new(
-                                "Standards Compliance Wizard (PDF/A, PDF/X, PDF/E)...",
-                            ),
+                            Button::new("Standards Compliance Wizard (PDF/A, PDF/X, PDF/E)..."),
                         )
                         .clicked()
                     {
@@ -3140,20 +3335,14 @@ impl RavPdfApp {
                         ui.close_menu();
                     }
                     if ui
-                        .add_enabled(
-                            has_doc,
-                            Button::new("Digital Signatures & Certificates..."),
-                        )
+                        .add_enabled(has_doc, Button::new("Digital Signatures & Certificates..."))
                         .clicked()
                     {
                         self.sidebar_tab = SidebarTab::Signatures;
                         self.sidebar_open = true;
                         ui.close_menu();
                     }
-                    if ui
-                        .button("Action Wizard (Batch Processing)...")
-                        .clicked()
-                    {
+                    if ui.button("Action Wizard (Batch Processing)...").clicked() {
                         self.show_batch_dialog = true;
                         ui.close_menu();
                     }
@@ -3203,10 +3392,7 @@ impl RavPdfApp {
                         ui.close_menu();
                     }
                     if ui
-                        .add_enabled(
-                            has_doc,
-                            Button::new("Review & Comments Summary..."),
-                        )
+                        .add_enabled(has_doc, Button::new("Review & Comments Summary..."))
                         .clicked()
                     {
                         if let Some(tab) = self.active_tab() {
@@ -3217,20 +3403,14 @@ impl RavPdfApp {
                         ui.close_menu();
                     }
                     if ui
-                        .add_enabled(
-                            has_doc,
-                            Button::new("Merge Comments from Reviewer..."),
-                        )
+                        .add_enabled(has_doc, Button::new("Merge Comments from Reviewer..."))
                         .clicked()
                     {
                         self.show_merge_comments_dialog = true;
                         ui.close_menu();
                     }
                     if ui
-                        .add_enabled(
-                            has_doc,
-                            Button::new("Measurement Scale & Calibration..."),
-                        )
+                        .add_enabled(has_doc, Button::new("Measurement Scale & Calibration..."))
                         .clicked()
                     {
                         self.show_measure_scale_dialog = true;
@@ -3247,11 +3427,87 @@ impl RavPdfApp {
                         self.show_js_console_dialog = true;
                         ui.close_menu();
                     }
+                    if ui.button("Plugins & Extensions Manager...").clicked() {
+                        self.show_plugins_dialog = true;
+                        ui.close_menu();
+                    }
+                });
+
+                ui.menu_button("Window", |ui| {
+                    let has_multiple_tabs = self.tabs.len() > 1;
                     if ui
-                        .button("Plugins & Extensions Manager...")
+                        .add_enabled(has_doc, Button::new("Close Tab (Ctrl+W)"))
                         .clicked()
                     {
-                        self.show_plugins_dialog = true;
+                        if let Some(idx) = self.active_tab_idx {
+                            self.request_close_tab(idx);
+                        }
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(has_multiple_tabs, Button::new("Next Tab"))
+                        .clicked()
+                    {
+                        if let Some(idx) = self.active_tab_idx {
+                            let next = (idx + 1) % self.tabs.len();
+                            self.active_tab_idx = Some(next);
+                            self.status_message = format!("Active: {}", self.tabs[next].title);
+                        }
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(has_multiple_tabs, Button::new("Previous Tab"))
+                        .clicked()
+                    {
+                        if let Some(idx) = self.active_tab_idx {
+                            let prev = (idx + self.tabs.len() - 1) % self.tabs.len();
+                            self.active_tab_idx = Some(prev);
+                            self.status_message = format!("Active: {}", self.tabs[prev].title);
+                        }
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(
+                            has_doc,
+                            egui::SelectableLabel::new(
+                                self.split_view_enabled,
+                                "Toggle Split View (Ctrl+Shift+T)",
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.split_view_enabled = !self.split_view_enabled;
+                        if self.split_view_enabled {
+                            let total = self.active_tab().map(|t| t.doc.page_count()).unwrap_or(0);
+                            self.split_view_second_page = self
+                                .active_tab()
+                                .map(|t| (t.current_page + 1).min(total.saturating_sub(1)))
+                                .unwrap_or(0);
+                        }
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add(egui::SelectableLabel::new(
+                            self.sidebar_open,
+                            "Toggle Sidebar",
+                        ))
+                        .clicked()
+                    {
+                        self.sidebar_open = !self.sidebar_open;
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(
+                            has_doc,
+                            egui::SelectableLabel::new(
+                                self.is_full_screen,
+                                "Full Screen (F11 / Ctrl+L)",
+                            ),
+                        )
+                        .clicked()
+                    {
+                        self.is_full_screen = !self.is_full_screen;
                         ui.close_menu();
                     }
                 });
@@ -3273,7 +3529,11 @@ impl RavPdfApp {
         let current_page = self.active_tab().map(|t| t.current_page).unwrap_or(0);
         let can_prev = has_doc && current_page > 0;
         let can_next = has_doc && current_page + 1 < total_pages;
-        let nav_step = if self.page_view_mode == PageViewMode::TwoPageFacing { 2 } else { 1 };
+        let nav_step = if self.page_view_mode == PageViewMode::TwoPageFacing {
+            2
+        } else {
+            1
+        };
         let can_back = self.nav_history_idx > 0 && !self.nav_history.is_empty();
         let can_fwd = self.nav_history_idx + 1 < self.nav_history.len();
         let zoom_pct = self.active_tab().map(|t| t.zoom * 100.0).unwrap_or(100.0);
@@ -3295,18 +3555,37 @@ impl RavPdfApp {
                 if ui
                     .add_enabled(
                         has_doc,
-                        Button::new(egui::RichText::new(egui_phosphor::regular::FLOPPY_DISK).size(15.0)),
+                        Button::new(
+                            egui::RichText::new(egui_phosphor::regular::FLOPPY_DISK).size(15.0),
+                        ),
                     )
                     .on_hover_text("Save document (Ctrl+S)")
                     .clicked()
                 {
-                    self.save_file_dialog();
+                    let needs_save_dialog = if let Some(tab) = self.active_tab_mut() {
+                        if tab.file_path.is_some() {
+                            match tab.save() {
+                                Ok(()) => self.status_message = format!("Saved: {}", tab.title),
+                                Err(e) => self.status_message = format!("Save failed: {}", e),
+                            }
+                            false
+                        } else {
+                            true
+                        }
+                    } else {
+                        false
+                    };
+                    if needs_save_dialog {
+                        self.save_file_dialog();
+                    }
                 }
 
                 if ui
                     .add_enabled(
                         has_doc,
-                        Button::new(egui::RichText::new(egui_phosphor::regular::PRINTER).size(15.0)),
+                        Button::new(
+                            egui::RichText::new(egui_phosphor::regular::PRINTER).size(15.0),
+                        ),
                     )
                     .on_hover_text("Print document (Ctrl+P)")
                     .clicked()
@@ -3323,7 +3602,11 @@ impl RavPdfApp {
                 };
                 if ui
                     .button(egui::RichText::new(sidebar_icon).size(15.0))
-                    .on_hover_text(if self.sidebar_open { "Hide sidebar" } else { "Show sidebar" })
+                    .on_hover_text(if self.sidebar_open {
+                        "Hide sidebar"
+                    } else {
+                        "Show sidebar"
+                    })
                     .clicked()
                 {
                     self.sidebar_open = !self.sidebar_open;
@@ -3335,7 +3618,9 @@ impl RavPdfApp {
                 if ui
                     .add_enabled(
                         can_back,
-                        Button::new(egui::RichText::new(egui_phosphor::regular::ARROW_U_UP_LEFT).size(14.0)),
+                        Button::new(
+                            egui::RichText::new(egui_phosphor::regular::ARROW_U_UP_LEFT).size(14.0),
+                        ),
                     )
                     .on_hover_text("Previous View (Alt+Left)")
                     .clicked()
@@ -3345,7 +3630,10 @@ impl RavPdfApp {
                 if ui
                     .add_enabled(
                         can_fwd,
-                        Button::new(egui::RichText::new(egui_phosphor::regular::ARROW_U_UP_RIGHT).size(14.0)),
+                        Button::new(
+                            egui::RichText::new(egui_phosphor::regular::ARROW_U_UP_RIGHT)
+                                .size(14.0),
+                        ),
                     )
                     .on_hover_text("Next View (Alt+Right)")
                     .clicked()
@@ -3360,10 +3648,26 @@ impl RavPdfApp {
                 // Center group: Workspace Category Switcher (Pill Style)
                 let categories = [
                     (ToolbarCategory::View, egui_phosphor::regular::EYE, "View"),
-                    (ToolbarCategory::Annotate, egui_phosphor::regular::CHAT_TEARDROP_TEXT, "Annotate"),
-                    (ToolbarCategory::Edit, egui_phosphor::regular::NOTE_PENCIL, "Edit & Shapes"),
-                    (ToolbarCategory::Forms, egui_phosphor::regular::CHECK_SQUARE, "Forms"),
-                    (ToolbarCategory::Tools, egui_phosphor::regular::WRENCH, "Tools"),
+                    (
+                        ToolbarCategory::Annotate,
+                        egui_phosphor::regular::CHAT_TEARDROP_TEXT,
+                        "Annotate",
+                    ),
+                    (
+                        ToolbarCategory::Edit,
+                        egui_phosphor::regular::NOTE_PENCIL,
+                        "Edit & Shapes",
+                    ),
+                    (
+                        ToolbarCategory::Forms,
+                        egui_phosphor::regular::CHECK_SQUARE,
+                        "Forms",
+                    ),
+                    (
+                        ToolbarCategory::Tools,
+                        egui_phosphor::regular::WRENCH,
+                        "Tools",
+                    ),
                 ];
 
                 for (cat, icon, label) in categories {
@@ -3425,13 +3729,16 @@ impl RavPdfApp {
                     if ui
                         .add_enabled(
                             has_doc,
-                            Button::new(egui::RichText::new(egui_phosphor::regular::ARROWS_OUT).size(13.0)),
+                            Button::new(
+                                egui::RichText::new(egui_phosphor::regular::ARROWS_OUT).size(13.0),
+                            ),
                         )
-                        .on_hover_text("Fit to Width (Ctrl+9)")
+                        .on_hover_text("Fit to Width (Ctrl+1)")
                         .clicked()
                     {
                         let screen = ctx.screen_rect();
-                        let avail_w = screen.width() - (if self.sidebar_open { 240.0 } else { 40.0 });
+                        let avail_w =
+                            screen.width() - (if self.sidebar_open { 240.0 } else { 40.0 });
                         if let Some(tab) = self.active_tab_mut() {
                             tab.fit_to_width(avail_w);
                         }
@@ -3440,13 +3747,16 @@ impl RavPdfApp {
                     if ui
                         .add_enabled(
                             has_doc,
-                            Button::new(egui::RichText::new(egui_phosphor::regular::ARROWS_IN).size(13.0)),
+                            Button::new(
+                                egui::RichText::new(egui_phosphor::regular::ARROWS_IN).size(13.0),
+                            ),
                         )
                         .on_hover_text("Fit to Page (Ctrl+0)")
                         .clicked()
                     {
                         let screen = ctx.screen_rect();
-                        let avail_w = screen.width() - (if self.sidebar_open { 260.0 } else { 60.0 });
+                        let avail_w =
+                            screen.width() - (if self.sidebar_open { 260.0 } else { 60.0 });
                         let avail_h = screen.height() - 140.0;
                         if let Some(tab) = self.active_tab_mut() {
                             tab.fit_to_page(avail_w, avail_h);
@@ -3456,7 +3766,10 @@ impl RavPdfApp {
                     if ui
                         .add_enabled(
                             has_doc,
-                            Button::new(egui::RichText::new(egui_phosphor::regular::MAGNIFYING_GLASS_PLUS).size(13.0)),
+                            Button::new(
+                                egui::RichText::new(egui_phosphor::regular::MAGNIFYING_GLASS_PLUS)
+                                    .size(13.0),
+                            ),
                         )
                         .on_hover_text("Zoom in (Ctrl++)")
                         .clicked()
@@ -3472,13 +3785,16 @@ impl RavPdfApp {
                     if ui
                         .add_enabled(
                             has_doc,
-                            Button::new(egui::RichText::new(egui_phosphor::regular::MAGNIFYING_GLASS_MINUS).size(13.0)),
+                            Button::new(
+                                egui::RichText::new(egui_phosphor::regular::MAGNIFYING_GLASS_MINUS)
+                                    .size(13.0),
+                            ),
                         )
                         .on_hover_text("Zoom out (Ctrl+-)")
                         .clicked()
                     {
                         if let Some(tab) = self.active_tab_mut() {
-                            tab.target_zoom = (tab.target_zoom / 1.2).max(0.1);
+                            tab.target_zoom = (tab.target_zoom / 1.2).max(0.01);
                             ctx.request_repaint();
                         }
                     }
@@ -3489,7 +3805,10 @@ impl RavPdfApp {
                     if ui
                         .add_enabled(
                             has_doc,
-                            Button::new(egui::RichText::new(egui_phosphor::regular::MAGNIFYING_GLASS).size(14.0)),
+                            Button::new(
+                                egui::RichText::new(egui_phosphor::regular::MAGNIFYING_GLASS)
+                                    .size(14.0),
+                            ),
                         )
                         .on_hover_text("Find in document (Ctrl+F)")
                         .clicked()
@@ -3514,7 +3833,10 @@ impl RavPdfApp {
                         if ui
                             .add_enabled(
                                 can_prev,
-                                Button::new(egui::RichText::new(egui_phosphor::regular::CARET_DOUBLE_LEFT).size(14.0)),
+                                Button::new(
+                                    egui::RichText::new(egui_phosphor::regular::CARET_DOUBLE_LEFT)
+                                        .size(14.0),
+                                ),
                             )
                             .on_hover_text("First page (Home)")
                             .clicked()
@@ -3524,7 +3846,10 @@ impl RavPdfApp {
                         if ui
                             .add_enabled(
                                 can_prev,
-                                Button::new(egui::RichText::new(egui_phosphor::regular::CARET_LEFT).size(14.0)),
+                                Button::new(
+                                    egui::RichText::new(egui_phosphor::regular::CARET_LEFT)
+                                        .size(14.0),
+                                ),
                             )
                             .on_hover_text("Previous page (Left Arrow)")
                             .clicked()
@@ -3544,12 +3869,14 @@ impl RavPdfApp {
                                     egui::TextEdit::singleline(&mut tab.page_input_buffer)
                                         .desired_width(32.0),
                                 );
-                                if text_edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                if text_edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+                                {
                                     if let Ok(p) = tab.page_input_buffer.trim().parse::<usize>() {
                                         if p >= 1 && p <= total_pages {
                                             jump_target = Some(p - 1);
                                         } else {
-                                            tab.page_input_buffer = (tab.current_page + 1).to_string();
+                                            tab.page_input_buffer =
+                                                (tab.current_page + 1).to_string();
                                         }
                                     }
                                 }
@@ -3573,7 +3900,10 @@ impl RavPdfApp {
                         if ui
                             .add_enabled(
                                 can_next,
-                                Button::new(egui::RichText::new(egui_phosphor::regular::CARET_RIGHT).size(14.0)),
+                                Button::new(
+                                    egui::RichText::new(egui_phosphor::regular::CARET_RIGHT)
+                                        .size(14.0),
+                                ),
                             )
                             .on_hover_text("Next page (Right Arrow)")
                             .clicked()
@@ -3585,7 +3915,10 @@ impl RavPdfApp {
                         if ui
                             .add_enabled(
                                 can_next,
-                                Button::new(egui::RichText::new(egui_phosphor::regular::CARET_DOUBLE_RIGHT).size(14.0)),
+                                Button::new(
+                                    egui::RichText::new(egui_phosphor::regular::CARET_DOUBLE_RIGHT)
+                                        .size(14.0),
+                                ),
                             )
                             .on_hover_text("Last page (End)")
                             .clicked()
@@ -3673,16 +4006,19 @@ impl RavPdfApp {
                         if ui
                             .add_enabled(
                                 has_doc,
-                                Button::new(format!("{} Rotate", egui_phosphor::regular::ARROW_CLOCKWISE)),
+                                Button::new(format!(
+                                    "{} Rotate",
+                                    egui_phosphor::regular::ARROW_CLOCKWISE
+                                )),
                             )
                             .on_hover_text("Rotate Clockwise 90°")
                             .clicked()
                         {
                             if let Some(tab) = self.active_tab_mut() {
-                                let curr = tab.current_page;
-                                let _ = rotate_page(&mut tab.doc, curr, 90);
-                                tab.is_modified = true;
+                                tab.rotation = (tab.rotation + 90).rem_euclid(360);
+                                let rot = tab.rotation;
                                 tab.invalidate_render();
+                                self.status_message = format!("View rotation: {}°", rot);
                             }
                         }
 
@@ -3710,7 +4046,10 @@ impl RavPdfApp {
                         if ui
                             .add_enabled(
                                 has_doc,
-                                Button::new(format!("{} Fullscreen", egui_phosphor::regular::ARROWS_OUT)),
+                                Button::new(format!(
+                                    "{} Fullscreen",
+                                    egui_phosphor::regular::ARROWS_OUT
+                                )),
                             )
                             .on_hover_text("Fullscreen Presentation")
                             .clicked()
@@ -3777,16 +4116,23 @@ impl RavPdfApp {
                                 ui.separator();
                                 if ui
                                     .button(
-                                        egui::RichText::new(format!("{} Delete", egui_phosphor::regular::TRASH))
-                                            .size(13.0)
-                                            .color(Color32::from_rgb(239, 68, 68)),
+                                        egui::RichText::new(format!(
+                                            "{} Delete",
+                                            egui_phosphor::regular::TRASH
+                                        ))
+                                        .size(13.0)
+                                        .color(Color32::from_rgb(239, 68, 68)),
                                     )
                                     .on_hover_text("Delete selected annotation (Del)")
                                     .clicked()
                                 {
                                     if let Some(sel) = self.selected_annotation.take() {
                                         if let Some(tab) = self.active_tab_mut() {
-                                            let _ = delete_annotation(&mut tab.doc, sel.page_index, sel.id);
+                                            let _ = delete_annotation(
+                                                &mut tab.doc,
+                                                sel.page_index,
+                                                sel.id,
+                                            );
                                             tab.is_modified = true;
                                             tab.invalidate_render();
                                             self.status_message = "Deleted annotation".into();
@@ -3806,9 +4152,12 @@ impl RavPdfApp {
                                 ui.separator();
                                 if ui
                                     .button(
-                                        egui::RichText::new(format!("{} Copy Text", egui_phosphor::regular::COPY))
-                                            .size(13.0)
-                                            .color(Color32::from_rgb(59, 130, 246)),
+                                        egui::RichText::new(format!(
+                                            "{} Copy Text",
+                                            egui_phosphor::regular::COPY
+                                        ))
+                                        .size(13.0)
+                                        .color(Color32::from_rgb(59, 130, 246)),
                                     )
                                     .on_hover_text("Copy selected text to clipboard (Ctrl+C)")
                                     .clicked()
@@ -3907,9 +4256,13 @@ impl RavPdfApp {
                                 let count = self.marked_redactions.len();
                                 if ui
                                     .button(
-                                        RichText::new(format!("{} Apply {} Redaction(s)", egui_phosphor::regular::WARNING, count))
-                                            .color(Color32::from_rgb(239, 68, 68))
-                                            .strong(),
+                                        RichText::new(format!(
+                                            "{} Apply {} Redaction(s)",
+                                            egui_phosphor::regular::WARNING,
+                                            count
+                                        ))
+                                        .color(Color32::from_rgb(239, 68, 68))
+                                        .strong(),
                                     )
                                     .on_hover_text("Permanently apply marked redactions")
                                     .clicked()
@@ -3917,7 +4270,9 @@ impl RavPdfApp {
                                     self.show_apply_redactions_confirm_dialog = true;
                                 }
                                 if ui
-                                    .button(egui::RichText::new(egui_phosphor::regular::X).size(12.0))
+                                    .button(
+                                        egui::RichText::new(egui_phosphor::regular::X).size(12.0),
+                                    )
                                     .on_hover_text("Clear all marked redactions")
                                     .clicked()
                                 {
@@ -3975,16 +4330,22 @@ impl RavPdfApp {
 
                             ui.separator();
 
-                            ui.checkbox(&mut self.form_test_mode, format!("{} Test Mode", egui_phosphor::regular::EYE))
-                                .on_hover_text("Toggle Form Test / Fill Preview Mode");
+                            ui.checkbox(
+                                &mut self.form_test_mode,
+                                format!("{} Test Mode", egui_phosphor::regular::EYE),
+                            )
+                            .on_hover_text("Toggle Form Test / Fill Preview Mode");
 
                             if self.selected_form_field.is_some() {
                                 ui.separator();
                                 if ui
                                     .button(
-                                        egui::RichText::new(format!("{} Delete", egui_phosphor::regular::TRASH))
-                                            .size(13.0)
-                                            .color(Color32::from_rgb(239, 68, 68)),
+                                        egui::RichText::new(format!(
+                                            "{} Delete",
+                                            egui_phosphor::regular::TRASH
+                                        ))
+                                        .size(13.0)
+                                        .color(Color32::from_rgb(239, 68, 68)),
                                     )
                                     .on_hover_text("Delete selected form field (Del)")
                                     .clicked()
@@ -4021,7 +4382,10 @@ impl RavPdfApp {
                     ToolbarCategory::Tools => {
                         ui.add_enabled_ui(has_doc, |ui| {
                             if ui
-                                .button(format!("{} Find & Replace", egui_phosphor::regular::ARROWS_CLOCKWISE))
+                                .button(format!(
+                                    "{} Find & Replace",
+                                    egui_phosphor::regular::ARROWS_CLOCKWISE
+                                ))
                                 .on_hover_text("Find and Replace (Ctrl+H)")
                                 .clicked()
                             {
@@ -4046,14 +4410,19 @@ impl RavPdfApp {
                                 || self.active_tool == ActiveTool::MeasureArea
                             {
                                 if ui
-                                    .button(egui::RichText::new(egui_phosphor::regular::GEAR).size(13.0))
+                                    .button(
+                                        egui::RichText::new(egui_phosphor::regular::GEAR)
+                                            .size(13.0),
+                                    )
                                     .on_hover_text("Configure scale ratio and measurement units")
                                     .clicked()
                                 {
                                     self.show_measure_scale_dialog = true;
                                 }
                                 ui.checkbox(&mut self.measure_bake_as_annot, "Annotate")
-                                    .on_hover_text("Bake measurements into document as annotations");
+                                    .on_hover_text(
+                                        "Bake measurements into document as annotations",
+                                    );
                             }
 
                             ui.separator();
@@ -4119,7 +4488,10 @@ impl RavPdfApp {
     fn render_search_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("search_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(format!("{} Find:", egui_phosphor::regular::MAGNIFYING_GLASS));
+                ui.label(format!(
+                    "{} Find:",
+                    egui_phosphor::regular::MAGNIFYING_GLASS
+                ));
                 let search_box = ui.add(
                     egui::TextEdit::singleline(&mut self.search_query)
                         .desired_width(180.0)
@@ -4128,7 +4500,10 @@ impl RavPdfApp {
 
                 if (search_box.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
                     || ui
-                        .button(egui::RichText::new(egui_phosphor::regular::MAGNIFYING_GLASS).size(13.0))
+                        .button(
+                            egui::RichText::new(egui_phosphor::regular::MAGNIFYING_GLASS)
+                                .size(13.0),
+                        )
                         .on_hover_text("Execute search (Enter)")
                         .clicked()
                 {
@@ -4150,11 +4525,7 @@ impl RavPdfApp {
                     {
                         self.current_search_idx -= 1;
                         let target_page = self.search_results[self.current_search_idx].page_index;
-                        if let Some(tab) = self.active_tab_mut() {
-                            tab.current_page = target_page;
-                            tab.page_input_buffer = (target_page + 1).to_string();
-                            tab.invalidate_page_texture();
-                        }
+                        self.record_page_navigation(target_page);
                     }
                     if ui
                         .button(egui::RichText::new(egui_phosphor::regular::CARET_DOWN).size(13.0))
@@ -4164,11 +4535,7 @@ impl RavPdfApp {
                     {
                         self.current_search_idx += 1;
                         let target_page = self.search_results[self.current_search_idx].page_index;
-                        if let Some(tab) = self.active_tab_mut() {
-                            tab.current_page = target_page;
-                            tab.page_input_buffer = (target_page + 1).to_string();
-                            tab.invalidate_page_texture();
-                        }
+                        self.record_page_navigation(target_page);
                     }
                 } else if !self.search_query.is_empty() {
                     ui.weak("(No matches)");
@@ -4176,6 +4543,13 @@ impl RavPdfApp {
 
                 ui.separator();
                 ui.checkbox(&mut self.search_replace_mode, "Replace Mode");
+                if ui
+                    .button("Advanced...")
+                    .on_hover_text("Search bookmarks/comments/forms, proximity, folder, or full-text index (FR-34)")
+                    .clicked()
+                {
+                    self.show_advanced_search_dialog = true;
+                }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
@@ -4191,7 +4565,10 @@ impl RavPdfApp {
 
             if self.search_replace_mode {
                 ui.horizontal(|ui| {
-                    ui.label(format!("{} Replace:", egui_phosphor::regular::ARROWS_CLOCKWISE));
+                    ui.label(format!(
+                        "{} Replace:",
+                        egui_phosphor::regular::ARROWS_CLOCKWISE
+                    ));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.search_replace_text)
                             .desired_width(180.0)
@@ -4579,11 +4956,7 @@ impl RavPdfApp {
                         if let Some(act) = page_action {
                             match act {
                                 PageAction::Select(idx) => {
-                                    if let Some(tab) = self.active_tab_mut() {
-                                        tab.current_page = idx;
-                                        tab.page_input_buffer = (idx + 1).to_string();
-                                        tab.invalidate_render();
-                                    }
+                                    self.record_page_navigation(idx);
                                 }
                                 PageAction::Rotate(idx) => {
                                     if let Some(tab) = self.active_tab_mut() {
@@ -4763,11 +5136,7 @@ impl RavPdfApp {
                         });
 
                         if let Some(page_idx) = target_page {
-                            if let Some(tab) = self.active_tab_mut() {
-                                tab.current_page = page_idx;
-                                tab.page_input_buffer = (page_idx + 1).to_string();
-                                tab.invalidate_render();
-                            }
+                            self.record_page_navigation(page_idx);
                         }
                     }
 
@@ -4854,11 +5223,7 @@ impl RavPdfApp {
                         }
 
                         if let Some(page_idx) = target_page {
-                            if let Some(tab) = self.active_tab_mut() {
-                                tab.current_page = page_idx;
-                                tab.page_input_buffer = (page_idx + 1).to_string();
-                                tab.invalidate_render();
-                            }
+                            self.record_page_navigation(page_idx);
                         }
                     }
 
@@ -5009,8 +5374,35 @@ impl RavPdfApp {
                             ui.label(format!("Pages: {}", page_count));
                             ui.label(format!("Page Size: {}", dims_str));
                             ui.label(format!("PDF Version: {}.{}", tab.doc.version.0, tab.doc.version.1));
-                            let enc = tab.doc.trailer.contains_key("Encrypt");
-                            ui.label(format!("Security: {}", if enc { "AES-128 Encrypted" } else { "None" }));
+                            let sec_label = match tab.doc.trailer.get("Encrypt") {
+                                Some(enc_obj) => {
+                                    let dict = match enc_obj {
+                                        ravpdf_core::object::Object::Dictionary(d) => Some(d),
+                                        ravpdf_core::object::Object::Reference(id) => {
+                                            tab.doc.get_object(*id).and_then(|o| o.as_dict())
+                                        }
+                                        _ => None,
+                                    };
+                                    match dict {
+                                        Some(d) => {
+                                            let v = d.get_i64("V").unwrap_or(0);
+                                            let len = d.get_i64("Length").unwrap_or(40);
+                                            if v == 5 || len >= 256 {
+                                                "AES-256 Encrypted"
+                                            } else if v == 4 {
+                                                "AES-128 Encrypted"
+                                            } else if len >= 128 {
+                                                "RC4 128-bit Encrypted"
+                                            } else {
+                                                "Encrypted"
+                                            }
+                                        }
+                                        None => "Encrypted",
+                                    }
+                                }
+                                None => "None",
+                            };
+                            ui.label(format!("Security: {}", sec_label));
 
                             ui.add_space(8.0);
                             if ui.button("Full Details Dialog (Ctrl+D)").clicked() {
@@ -5221,11 +5613,7 @@ impl RavPdfApp {
                             });
 
                             if let Some(p) = jump_page {
-                                if let Some(tab) = self.active_tab_mut() {
-                                    tab.current_page = p;
-                                    tab.page_input_buffer = (p + 1).to_string();
-                                    tab.invalidate_render();
-                                }
+                                self.record_page_navigation(p);
                             }
                         }
                     }
@@ -5427,11 +5815,7 @@ impl RavPdfApp {
 
                         if let Some((idx, p_idx)) = clicked_match {
                             self.current_search_idx = idx;
-                            if let Some(tab) = self.active_tab_mut() {
-                                tab.current_page = p_idx;
-                                tab.page_input_buffer = (p_idx + 1).to_string();
-                                tab.invalidate_render();
-                            }
+                            self.record_page_navigation(p_idx);
                         }
                     }
 
@@ -5439,7 +5823,7 @@ impl RavPdfApp {
                         ui.horizontal(|ui| {
                             ui.heading("Accessibility");
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.button("Auditing...").on_hover_text("Refresh accessibility audit").clicked() {
+                                if ui.button("Audit").on_hover_text("Refresh accessibility audit").clicked() {
                                     if let Some(tab) = self.active_tab() {
                                         self.accessibility_report = audit_accessibility(&tab.doc).ok();
                                     }
@@ -5605,7 +5989,12 @@ impl RavPdfApp {
     ) {
         for bm in bookmarks {
             let label = if let Some(p) = bm.page_index {
-                format!("{} {} [p.{}]", egui_phosphor::regular::BOOKMARK_SIMPLE, bm.title, p + 1)
+                format!(
+                    "{} {} [p.{}]",
+                    egui_phosphor::regular::BOOKMARK_SIMPLE,
+                    bm.title,
+                    p + 1
+                )
             } else {
                 format!("{} {}", egui_phosphor::regular::BOOKMARK_SIMPLE, bm.title)
             };
@@ -5893,12 +6282,7 @@ impl RavPdfApp {
                                                     }
                                                 }
                                                 if img_resp.double_clicked() {
-                                                    if let Some(tab) = self.active_tab_mut() {
-                                                        tab.current_page = page_idx;
-                                                        tab.page_input_buffer =
-                                                            (page_idx + 1).to_string();
-                                                        tab.invalidate_render();
-                                                    }
+                                                    self.record_page_navigation(page_idx);
                                                     self.page_view_mode = PageViewMode::SinglePage;
                                                 }
                                             } else {
@@ -6171,7 +6555,13 @@ impl RavPdfApp {
         let mut close_split = false;
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{} Split View Mode", egui_phosphor::regular::COLUMNS)).strong());
+            ui.label(
+                RichText::new(format!(
+                    "{} Split View Mode",
+                    egui_phosphor::regular::COLUMNS
+                ))
+                .strong(),
+            );
             ui.separator();
             if ui
                 .button(format!("{} Close Split View", egui_phosphor::regular::X))
@@ -6379,12 +6769,16 @@ impl RavPdfApp {
                             ui.allocate_exact_size(size_l, egui::Sense::click_and_drag());
 
                         ui.painter().rect_filled(
-                            rect_l.translate(Vec2::new(0.0_f32, 4.0_f32)).expand(6.0_f32),
+                            rect_l
+                                .translate(Vec2::new(0.0_f32, 4.0_f32))
+                                .expand(6.0_f32),
                             4.0_f32,
                             Color32::from_black_alpha(20),
                         );
                         ui.painter().rect_filled(
-                            rect_l.translate(Vec2::new(0.0_f32, 2.0_f32)).expand(3.0_f32),
+                            rect_l
+                                .translate(Vec2::new(0.0_f32, 2.0_f32))
+                                .expand(3.0_f32),
                             2.0_f32,
                             Color32::from_black_alpha(35),
                         );
@@ -6426,12 +6820,16 @@ impl RavPdfApp {
                                 ui.allocate_exact_size(size_r, egui::Sense::click_and_drag());
 
                             ui.painter().rect_filled(
-                                rect_r.translate(Vec2::new(0.0_f32, 4.0_f32)).expand(6.0_f32),
+                                rect_r
+                                    .translate(Vec2::new(0.0_f32, 4.0_f32))
+                                    .expand(6.0_f32),
                                 4.0_f32,
                                 Color32::from_black_alpha(20),
                             );
                             ui.painter().rect_filled(
-                                rect_r.translate(Vec2::new(0.0_f32, 2.0_f32)).expand(3.0_f32),
+                                rect_r
+                                    .translate(Vec2::new(0.0_f32, 2.0_f32))
+                                    .expand(3.0_f32),
                                 2.0_f32,
                                 Color32::from_black_alpha(35),
                             );
@@ -6545,12 +6943,16 @@ impl RavPdfApp {
                                 ui.allocate_exact_size(size_l, egui::Sense::click_and_drag());
 
                             ui.painter().rect_filled(
-                                rect_l.translate(Vec2::new(0.0_f32, 4.0_f32)).expand(6.0_f32),
+                                rect_l
+                                    .translate(Vec2::new(0.0_f32, 4.0_f32))
+                                    .expand(6.0_f32),
                                 4.0_f32,
                                 Color32::from_black_alpha(20),
                             );
                             ui.painter().rect_filled(
-                                rect_l.translate(Vec2::new(0.0_f32, 2.0_f32)).expand(3.0_f32),
+                                rect_l
+                                    .translate(Vec2::new(0.0_f32, 2.0_f32))
+                                    .expand(3.0_f32),
                                 2.0_f32,
                                 Color32::from_black_alpha(35),
                             );
@@ -6583,8 +6985,11 @@ impl RavPdfApp {
                                 );
                             }
 
-                            let is_center_page = rect_l.min.y <= viewport.center().y && rect_l.max.y >= viewport.center().y;
-                            if is_center_page || (ui.is_rect_visible(rect_l) && visible_in_focus.is_none()) {
+                            let is_center_page = rect_l.min.y <= viewport.center().y
+                                && rect_l.max.y >= viewport.center().y;
+                            if is_center_page
+                                || (ui.is_rect_visible(rect_l) && visible_in_focus.is_none())
+                            {
                                 visible_in_focus = Some(left_idx);
                             }
 
@@ -6611,12 +7016,16 @@ impl RavPdfApp {
                                     ui.allocate_exact_size(size_r, egui::Sense::click_and_drag());
 
                                 ui.painter().rect_filled(
-                                    rect_r.translate(Vec2::new(0.0_f32, 4.0_f32)).expand(6.0_f32),
+                                    rect_r
+                                        .translate(Vec2::new(0.0_f32, 4.0_f32))
+                                        .expand(6.0_f32),
                                     4.0_f32,
                                     Color32::from_black_alpha(20),
                                 );
                                 ui.painter().rect_filled(
-                                    rect_r.translate(Vec2::new(0.0_f32, 2.0_f32)).expand(3.0_f32),
+                                    rect_r
+                                        .translate(Vec2::new(0.0_f32, 2.0_f32))
+                                        .expand(3.0_f32),
                                     2.0_f32,
                                     Color32::from_black_alpha(35),
                                 );
@@ -6720,7 +7129,7 @@ impl RavPdfApp {
                 && self.page_view_mode != PageViewMode::OrganizePages
             {
                 if let Some(tab) = self.active_tab_mut() {
-                    tab.target_zoom = (tab.target_zoom * applied_zoom_factor).clamp(0.1, 64.0);
+                    tab.target_zoom = (tab.target_zoom * applied_zoom_factor).clamp(0.01, 64.0);
                     ctx.request_repaint();
                 }
             }
@@ -7217,12 +7626,11 @@ impl RavPdfApp {
                     }
 
                     if let Some(target) = jump_target_page {
-                        if let Some(tab) = self.active_tab_mut() {
-                            if target < tab.doc.page_count() {
-                                tab.current_page = target;
-                                tab.page_input_buffer = (target + 1).to_string();
-                                tab.invalidate_render();
-                            }
+                        let in_bounds = self
+                            .active_tab()
+                            .is_some_and(|tab| target < tab.doc.page_count());
+                        if in_bounds {
+                            self.record_page_navigation(target);
                         }
                     }
 
@@ -8084,8 +8492,9 @@ impl RavPdfApp {
                                         let factor = ((avail_w - 32.0_f32) / dw)
                                             .min((avail_h - 32.0_f32) / dh);
                                         if let Some(tab) = self.active_tab_mut() {
-                                            let target_zoom = (tab.zoom * factor).clamp(0.1_f32, 64.0_f32);
+                                            let target_zoom = (tab.zoom * factor).clamp(0.01_f32, 64.0_f32);
                                             tab.zoom = target_zoom;
+                                            tab.target_zoom = target_zoom;
                                             tab.invalidate_render();
                                             self.status_message = format!(
                                                 "Marquee zoom: {:.0}%",
@@ -8738,7 +9147,10 @@ impl RavPdfApp {
             painter.text(
                 rect.center() - Vec2::new(0.0, 10.0),
                 Align2::CENTER_CENTER,
-                format!("{} Drag and drop any PDF file here", egui_phosphor::regular::DOWNLOAD_SIMPLE),
+                format!(
+                    "{} Drag and drop any PDF file here",
+                    egui_phosphor::regular::DOWNLOAD_SIMPLE
+                ),
                 FontId::proportional(15.0),
                 Color32::from_gray(170),
             );
@@ -8755,13 +9167,41 @@ impl RavPdfApp {
             // Feature Badges
             ui.horizontal(|ui| {
                 ui.add_space((ui.available_width() - 480.0).max(0.0) * 0.5);
-                ui.label(RichText::new(format!("{} Sub-second Rendering", egui_phosphor::regular::LIGHTNING)).size(12.0).weak());
+                ui.label(
+                    RichText::new(format!(
+                        "{} Sub-second Rendering",
+                        egui_phosphor::regular::LIGHTNING
+                    ))
+                    .size(12.0)
+                    .weak(),
+                );
                 ui.label("•");
-                ui.label(RichText::new(format!("{} AES-128 Encryption", egui_phosphor::regular::LOCK)).size(12.0).weak());
+                ui.label(
+                    RichText::new(format!(
+                        "{} AES-128 / AES-256 Encryption",
+                        egui_phosphor::regular::LOCK
+                    ))
+                    .size(12.0)
+                    .weak(),
+                );
                 ui.label("•");
-                ui.label(RichText::new(format!("{} Form Flattening", egui_phosphor::regular::NOTE_PENCIL)).size(12.0).weak());
+                ui.label(
+                    RichText::new(format!(
+                        "{} Form Flattening",
+                        egui_phosphor::regular::NOTE_PENCIL
+                    ))
+                    .size(12.0)
+                    .weak(),
+                );
                 ui.label("•");
-                ui.label(RichText::new(format!("{} Memory Safe", egui_phosphor::regular::SHIELD_CHECK)).size(12.0).weak());
+                ui.label(
+                    RichText::new(format!(
+                        "{} Memory Safe",
+                        egui_phosphor::regular::SHIELD_CHECK
+                    ))
+                    .size(12.0)
+                    .weak(),
+                );
             });
         });
     }
@@ -8784,17 +9224,99 @@ impl RavPdfApp {
                         ui.label("Opacity (0.05 - 1.0):");
                         ui.add(egui::Slider::new(&mut self.watermark_opacity, 0.05..=1.0));
                     });
+                    ui.horizontal(|ui| {
+                        ui.label("Layer:");
+                        egui::ComboBox::from_id_salt("wm_layer")
+                            .selected_text(if self.watermark_layer_idx == 1 {
+                                "Behind Page"
+                            } else {
+                                "In Front"
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.watermark_layer_idx, 0, "In Front");
+                                ui.selectable_value(
+                                    &mut self.watermark_layer_idx,
+                                    1,
+                                    "Behind Page",
+                                );
+                            });
+                        ui.label("Pages:");
+                        egui::ComboBox::from_id_salt("wm_pages")
+                            .selected_text(match self.watermark_pages_idx {
+                                1 => "Odd Only",
+                                2 => "Even Only",
+                                _ => "All Pages",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.watermark_pages_idx, 0, "All Pages");
+                                ui.selectable_value(&mut self.watermark_pages_idx, 1, "Odd Only");
+                                ui.selectable_value(&mut self.watermark_pages_idx, 2, "Even Only");
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Visibility:");
+                        egui::ComboBox::from_id_salt("wm_vis")
+                            .selected_text(match self.watermark_vis_idx {
+                                1 => "Print Only",
+                                2 => "Screen Only",
+                                _ => "Screen & Print",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.watermark_vis_idx,
+                                    0,
+                                    "Screen & Print",
+                                );
+                                ui.selectable_value(&mut self.watermark_vis_idx, 1, "Print Only");
+                                ui.selectable_value(&mut self.watermark_vis_idx, 2, "Screen Only");
+                            });
+                    });
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if ui.button("Apply Watermark").clicked() {
-                            let text = self.watermark_text.clone();
-                            let opacity = self.watermark_opacity;
+                            let opts = TextWatermarkOptions {
+                                text: self.watermark_text.clone(),
+                                opacity: self.watermark_opacity,
+                                angle_degrees: 45.0,
+                                font_size: 54.0,
+                                position: WatermarkPosition::Center,
+                                layer: if self.watermark_layer_idx == 1 {
+                                    WatermarkLayer::Behind
+                                } else {
+                                    WatermarkLayer::InFront
+                                },
+                                pages: match self.watermark_pages_idx {
+                                    1 => PageSelection::Odd,
+                                    2 => PageSelection::Even,
+                                    _ => PageSelection::All,
+                                },
+                                appear_on_screen: self.watermark_vis_idx != 1,
+                                appear_when_printed: self.watermark_vis_idx != 2,
+                                ..Default::default()
+                            };
                             if let Some(tab) = self.active_tab_mut() {
-                                let _ =
-                                    apply_text_watermark(&mut tab.doc, &text, opacity, 45.0, 54.0);
-                                tab.is_modified = true;
-                                tab.invalidate_render();
-                                self.status_message = "Applied watermark to document".into();
+                                match apply_text_watermark_with_options(&mut tab.doc, &opts) {
+                                    Ok(count) => {
+                                        tab.is_modified = true;
+                                        tab.invalidate_render();
+                                        self.status_message =
+                                            format!("Applied watermark to {} page(s)", count);
+                                    }
+                                    Err(e) => {
+                                        self.status_message = format!("Watermark error: {}", e);
+                                    }
+                                }
+                            }
+                            close = true;
+                        }
+                        if ui.button("Remove Existing").clicked() {
+                            if let Some(tab) = self.active_tab_mut() {
+                                if let Ok(removed) = remove_watermarks(&mut tab.doc) {
+                                    tab.is_modified = removed > 0;
+                                    tab.invalidate_render();
+                                    self.status_message =
+                                        format!("Removed {} watermark stream(s)", removed);
+                                }
                             }
                             close = true;
                         }
@@ -8828,18 +9350,63 @@ impl RavPdfApp {
                         ui.label("Digit Count:");
                         ui.add(egui::Slider::new(&mut self.bates_digits, 3..=10));
                     });
+                    ui.horizontal(|ui| {
+                        ui.label("Position:");
+                        egui::ComboBox::from_id_salt("bates_pos")
+                            .selected_text(match self.bates_position_idx {
+                                1 => "Bottom Center",
+                                2 => "Bottom Left",
+                                3 => "Top Right",
+                                4 => "Top Center",
+                                5 => "Top Left",
+                                _ => "Bottom Right",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.bates_position_idx,
+                                    0,
+                                    "Bottom Right",
+                                );
+                                ui.selectable_value(
+                                    &mut self.bates_position_idx,
+                                    1,
+                                    "Bottom Center",
+                                );
+                                ui.selectable_value(&mut self.bates_position_idx, 2, "Bottom Left");
+                                ui.selectable_value(&mut self.bates_position_idx, 3, "Top Right");
+                                ui.selectable_value(&mut self.bates_position_idx, 4, "Top Center");
+                                ui.selectable_value(&mut self.bates_position_idx, 5, "Top Left");
+                            });
+                    });
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if ui.button("Apply Bates Numbering").clicked() {
-                            let prefix = self.bates_prefix.clone();
-                            let start = self.bates_start;
-                            let digits = self.bates_digits;
+                            let opts = BatesOptions {
+                                prefix: self.bates_prefix.clone(),
+                                start_num: self.bates_start,
+                                digits: self.bates_digits,
+                                position: match self.bates_position_idx {
+                                    1 => BatesPosition::BottomCenter,
+                                    2 => BatesPosition::BottomLeft,
+                                    3 => BatesPosition::TopRight,
+                                    4 => BatesPosition::TopCenter,
+                                    5 => BatesPosition::TopLeft,
+                                    _ => BatesPosition::BottomRight,
+                                },
+                                ..Default::default()
+                            };
                             if let Some(tab) = self.active_tab_mut() {
-                                let _ =
-                                    apply_bates_numbering(&mut tab.doc, &prefix, start, digits, "");
-                                tab.is_modified = true;
-                                tab.invalidate_render();
-                                self.status_message = "Applied Bates numbering".into();
+                                match apply_bates_numbering_with_options(&mut tab.doc, &opts) {
+                                    Ok(next) => {
+                                        tab.is_modified = true;
+                                        tab.invalidate_render();
+                                        self.status_message =
+                                            format!("Applied Bates numbering (next: {})", next);
+                                    }
+                                    Err(e) => {
+                                        self.status_message = format!("Bates error: {}", e);
+                                    }
+                                }
                             }
                             close = true;
                         }
@@ -8995,7 +9562,10 @@ impl RavPdfApp {
                     );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if ui.button(format!("{} Add PDF Files...", egui_phosphor::regular::PLUS)).clicked() {
+                        if ui
+                            .button(format!("{} Add PDF Files...", egui_phosphor::regular::PLUS))
+                            .clicked()
+                        {
                             if let Some(files) = rfd::FileDialog::new()
                                 .add_filter("PDF files", &["pdf"])
                                 .pick_files()
@@ -9003,7 +9573,10 @@ impl RavPdfApp {
                                 self.combine_file_paths.extend(files);
                             }
                         }
-                        if ui.button(format!("{} Clear List", egui_phosphor::regular::TRASH)).clicked() {
+                        if ui
+                            .button(format!("{} Clear List", egui_phosphor::regular::TRASH))
+                            .clicked()
+                        {
                             self.combine_file_paths.clear();
                         }
                     });
@@ -9025,7 +9598,10 @@ impl RavPdfApp {
                                 ui.label(format!("{}. {}", i + 1, name));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if ui
-                                        .button(egui::RichText::new(egui_phosphor::regular::X).size(11.0))
+                                        .button(
+                                            egui::RichText::new(egui_phosphor::regular::X)
+                                                .size(11.0),
+                                        )
                                         .on_hover_text("Remove")
                                         .clicked()
                                     {
@@ -9033,7 +9609,12 @@ impl RavPdfApp {
                                     }
                                     if i + 1 < self.combine_file_paths.len()
                                         && ui
-                                            .button(egui::RichText::new(egui_phosphor::regular::CARET_DOWN).size(11.0))
+                                            .button(
+                                                egui::RichText::new(
+                                                    egui_phosphor::regular::CARET_DOWN,
+                                                )
+                                                .size(11.0),
+                                            )
                                             .on_hover_text("Move down")
                                             .clicked()
                                     {
@@ -9041,7 +9622,12 @@ impl RavPdfApp {
                                     }
                                     if i > 0
                                         && ui
-                                            .button(egui::RichText::new(egui_phosphor::regular::CARET_UP).size(11.0))
+                                            .button(
+                                                egui::RichText::new(
+                                                    egui_phosphor::regular::CARET_UP,
+                                                )
+                                                .size(11.0),
+                                            )
                                             .on_hover_text("Move up")
                                             .clicked()
                                     {
@@ -9519,22 +10105,40 @@ impl RavPdfApp {
             }
         }
 
-        // 10. PDF Optimizer / Reduce File Size Dialog (FR-25.1)
+        // 10. PDF Optimizer / Reduce File Size Dialog (FR-25.1 - FR-25.11)
         if self.show_optimize_dialog {
             let mut close = false;
             let mut apply = false;
+            let mut save_as = false;
             egui::Window::new("Reduce File Size & Optimize")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label("Optimizes document streams using Flate compression and removes orphaned objects.");
+                    ui.label("Optimizes document streams, images, duplicate resources, and unused PDF objects.");
                     ui.add_space(6.0);
 
                     if let Some(tab) = self.active_tab() {
                         let cur_len = tab.doc.to_bytes().map(|b| b.len()).unwrap_or(0);
                         ui.label(format!("Current File Size: {:.1} KB ({} bytes)", cur_len as f64 / 1024.0, cur_len));
                     }
+
+                    ui.group(|ui| {
+                        ui.checkbox(&mut self.opt_downsample_enabled, "Downsample images (Bilinear, 8-bpc)");
+                        if self.opt_downsample_enabled {
+                            ui.horizontal(|ui| {
+                                ui.label("Target DPI:");
+                                ui.add(egui::DragValue::new(&mut self.opt_target_dpi).range(72.0..=600.0));
+                            });
+                        }
+                        ui.checkbox(&mut self.opt_consolidate_dups, "Consolidate duplicate streams");
+                        ui.checkbox(&mut self.opt_use_objstm, "Use PDF 1.5+ /ObjStm & /XRef streams (Save As)");
+                        ui.separator();
+                        ui.checkbox(&mut self.opt_discard_thumbnails, "Discard page thumbnails");
+                        ui.checkbox(&mut self.opt_discard_tags, "Discard structure tags");
+                        ui.checkbox(&mut self.opt_discard_comments, "Discard comments/markup");
+                        ui.checkbox(&mut self.opt_discard_form_data, "Discard form field values");
+                    });
 
                     if let Some(ref stats) = self.optimization_stats {
                         ui.separator();
@@ -9548,6 +10152,12 @@ impl RavPdfApp {
                         )).strong().color(Color32::from_rgb(46, 160, 67)));
                         ui.label(format!("Streams Compressed: {}", stats.streams_compressed));
                         ui.label(format!("Orphaned Objects Discarded: {}", stats.objects_removed));
+                        if stats.images_downsampled > 0 {
+                            ui.label(format!("Images Downsampled: {}", stats.images_downsampled));
+                        }
+                        if stats.duplicates_consolidated > 0 {
+                            ui.label(format!("Duplicates Consolidated: {}", stats.duplicates_consolidated));
+                        }
                     }
 
                     ui.add_space(10.0);
@@ -9557,10 +10167,20 @@ impl RavPdfApp {
                                 "{} Optimize Document",
                                 egui_phosphor::regular::LIGHTNING
                             ))
-                            .on_hover_text("Compress streams and remove unused PDF objects")
+                            .on_hover_text("Apply selected optimizations to open document")
                             .clicked()
                         {
                             apply = true;
+                        }
+                        if ui
+                            .button(format!(
+                                "{} Save Optimized As...",
+                                egui_phosphor::regular::FLOPPY_DISK
+                            ))
+                            .on_hover_text("Optimize and write to disk (including /ObjStm & /XRef streams)")
+                            .clicked()
+                        {
+                            save_as = true;
                         }
                         if ui
                             .button(format!("{} Close", egui_phosphor::regular::X))
@@ -9572,9 +10192,40 @@ impl RavPdfApp {
                     });
                 });
 
+            let opts = OptimizationOptions {
+                images: if self.opt_downsample_enabled {
+                    ImageOptimizationOptions {
+                        target_dpi: self.opt_target_dpi,
+                        threshold_dpi: self.opt_target_dpi * 1.25,
+                        method: DownsampleMethod::Bilinear,
+                        recompress_flate: true,
+                    }
+                } else {
+                    ImageOptimizationOptions::default()
+                },
+                flatten_transparency: None,
+                discard_objects: DiscardObjectsOptions {
+                    remove_thumbnails: self.opt_discard_thumbnails,
+                    remove_document_tags: self.opt_discard_tags,
+                    ..Default::default()
+                },
+                discard_user_data: DiscardUserDataOptions {
+                    remove_comments: self.opt_discard_comments,
+                    remove_form_data: self.opt_discard_form_data,
+                    remove_unreferenced_objects: true,
+                    ..Default::default()
+                },
+                clean_up: CleanUpOptions {
+                    compress_streams: true,
+                    consolidate_duplicate_resources: self.opt_consolidate_dups,
+                    use_object_streams: self.opt_use_objstm,
+                    ..Default::default()
+                },
+            };
+
             if apply {
                 if let Some(tab) = self.active_tab_mut() {
-                    match optimize_document(&mut tab.doc) {
+                    match optimize_document_with_options(&mut tab.doc, &opts) {
                         Ok(stats) => {
                             tab.is_modified = true;
                             tab.invalidate_render();
@@ -9586,6 +10237,34 @@ impl RavPdfApp {
                         }
                         Err(e) => {
                             self.status_message = format!("Optimization error: {}", e);
+                        }
+                    }
+                }
+            }
+            if save_as {
+                if let Some(dest) = rfd::FileDialog::new()
+                    .add_filter("PDF Document", &["pdf"])
+                    .save_file()
+                {
+                    if let Some(tab) = self.active_tab_mut() {
+                        match optimize_document_to_bytes(&mut tab.doc, &opts).and_then(
+                            |(bytes, stats)| {
+                                std::fs::write(&dest, bytes)?;
+                                Ok(stats)
+                            },
+                        ) {
+                            Ok(stats) => {
+                                tab.invalidate_render();
+                                self.status_message = format!(
+                                    "Saved optimized PDF ({:.1}% reduction) to {}",
+                                    stats.reduction_percent(),
+                                    dest.display()
+                                );
+                                self.optimization_stats = Some(stats);
+                            }
+                            Err(e) => {
+                                self.status_message = format!("Optimization save error: {}", e);
+                            }
                         }
                     }
                 }
@@ -9959,10 +10638,7 @@ impl RavPdfApp {
                     // Input files
                     ui.horizontal(|ui| {
                         if ui
-                            .button(format!(
-                                "{} Add PDF Files...",
-                                egui_phosphor::regular::PLUS
-                            ))
+                            .button(format!("{} Add PDF Files...", egui_phosphor::regular::PLUS))
                             .on_hover_text("Select PDF files to add to the batch processing queue")
                             .clicked()
                         {
@@ -9974,10 +10650,7 @@ impl RavPdfApp {
                             }
                         }
                         if ui
-                            .button(format!(
-                                "{} Clear Files",
-                                egui_phosphor::regular::TRASH
-                            ))
+                            .button(format!("{} Clear Files", egui_phosphor::regular::TRASH))
                             .on_hover_text("Clear all queued files")
                             .clicked()
                         {
@@ -10044,10 +10717,7 @@ impl RavPdfApp {
                     });
 
                     ui.heading("Action Sequence to Apply:");
-                    ui.checkbox(
-                        &mut self.batch_action_optimize,
-                        "Optimize & Flate Compress",
-                    );
+                    ui.checkbox(&mut self.batch_action_optimize, "Optimize & Flate Compress");
                     ui.checkbox(
                         &mut self.batch_action_linearize,
                         "Linearize for Fast Web Streaming",
@@ -10069,10 +10739,7 @@ impl RavPdfApp {
                     });
 
                     ui.horizontal(|ui| {
-                        ui.checkbox(
-                            &mut self.batch_action_bates,
-                            "Apply Bates Numbering:",
-                        );
+                        ui.checkbox(&mut self.batch_action_bates, "Apply Bates Numbering:");
                         if self.batch_action_bates {
                             ui.label("Prefix:");
                             ui.text_edit_singleline(&mut self.batch_bates_prefix);
@@ -10090,7 +10757,9 @@ impl RavPdfApp {
                                 egui_phosphor::regular::PLAY
                             )),
                         )
-                        .on_hover_text("Start running batch sequence actions across all queued PDF files")
+                        .on_hover_text(
+                            "Start running batch sequence actions across all queued PDF files",
+                        )
                         .clicked()
                     {
                         run_batch = true;
@@ -10191,85 +10860,105 @@ impl RavPdfApp {
         if self.show_crop_dialog {
             let mut close = false;
             let mut apply = false;
-            egui::Window::new(format!("Page Boundary Boxes - Page {}", self.crop_target_page + 1))
-                .collapsible(false)
-                .resizable(false)
-                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.label("Configure ISO 32000-1 page boundary box coordinates (points):");
-                    ui.add_space(4.0);
+            egui::Window::new(format!(
+                "Page Boundary Boxes - Page {}",
+                self.crop_target_page + 1
+            ))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label("Configure ISO 32000-1 page boundary box coordinates (points):");
+                ui.add_space(4.0);
 
-                    ui.horizontal(|ui| {
-                        ui.label("Box Type:");
-                        egui::ComboBox::from_id_salt("page_box_type_combo")
-                            .selected_text(match self.crop_box_type {
-                                PageBoxType::CropBox => "CropBox (Visible Page Area)",
-                                PageBoxType::MediaBox => "MediaBox (Physical Medium)",
-                                PageBoxType::BleedBox => "BleedBox (Production Bleed)",
-                                PageBoxType::TrimBox => "TrimBox (Finished Page Trim)",
-                                PageBoxType::ArtBox => "ArtBox (Meaningful Content)",
-                            })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.crop_box_type, PageBoxType::CropBox, "CropBox (Visible Page Area)");
-                                ui.selectable_value(&mut self.crop_box_type, PageBoxType::MediaBox, "MediaBox (Physical Medium)");
-                                ui.selectable_value(&mut self.crop_box_type, PageBoxType::BleedBox, "BleedBox (Production Bleed)");
-                                ui.selectable_value(&mut self.crop_box_type, PageBoxType::TrimBox, "TrimBox (Finished Page Trim)");
-                                ui.selectable_value(&mut self.crop_box_type, PageBoxType::ArtBox, "ArtBox (Meaningful Content)");
-                            });
-                    });
-
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label("Left (X1):");
-                        ui.add(egui::DragValue::new(&mut self.crop_left).speed(1.0));
-                        ui.label("Right (X2):");
-                        ui.add(egui::DragValue::new(&mut self.crop_right).speed(1.0));
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("Bottom (Y1):");
-                        ui.add(egui::DragValue::new(&mut self.crop_bottom).speed(1.0));
-                        ui.label("Top (Y2):");
-                        ui.add(egui::DragValue::new(&mut self.crop_top).speed(1.0));
-                    });
-
-                    let width = (self.crop_right - self.crop_left).abs();
-                    let height = (self.crop_top - self.crop_bottom).abs();
-                    ui.weak(format!(
-                        "Resulting dimensions: {:.1} × {:.1} pt ({:.2} × {:.2} in)",
-                        width,
-                        height,
-                        width / 72.0,
-                        height / 72.0
-                    ));
-
-                    ui.checkbox(
-                        &mut self.crop_all_pages,
-                        "Apply box settings to all pages in document",
-                    );
-
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .button(format!(
-                                "{} Apply Box",
-                                egui_phosphor::regular::SCISSORS
-                            ))
-                            .on_hover_text("Apply boundary box settings to specified pages")
-                            .clicked()
-                        {
-                            apply = true;
-                            close = true;
-                        }
-                        if ui
-                            .button(format!("{} Cancel", egui_phosphor::regular::X))
-                            .on_hover_text("Discard changes and close")
-                            .clicked()
-                        {
-                            close = true;
-                        }
-                    });
+                ui.horizontal(|ui| {
+                    ui.label("Box Type:");
+                    egui::ComboBox::from_id_salt("page_box_type_combo")
+                        .selected_text(match self.crop_box_type {
+                            PageBoxType::CropBox => "CropBox (Visible Page Area)",
+                            PageBoxType::MediaBox => "MediaBox (Physical Medium)",
+                            PageBoxType::BleedBox => "BleedBox (Production Bleed)",
+                            PageBoxType::TrimBox => "TrimBox (Finished Page Trim)",
+                            PageBoxType::ArtBox => "ArtBox (Meaningful Content)",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.crop_box_type,
+                                PageBoxType::CropBox,
+                                "CropBox (Visible Page Area)",
+                            );
+                            ui.selectable_value(
+                                &mut self.crop_box_type,
+                                PageBoxType::MediaBox,
+                                "MediaBox (Physical Medium)",
+                            );
+                            ui.selectable_value(
+                                &mut self.crop_box_type,
+                                PageBoxType::BleedBox,
+                                "BleedBox (Production Bleed)",
+                            );
+                            ui.selectable_value(
+                                &mut self.crop_box_type,
+                                PageBoxType::TrimBox,
+                                "TrimBox (Finished Page Trim)",
+                            );
+                            ui.selectable_value(
+                                &mut self.crop_box_type,
+                                PageBoxType::ArtBox,
+                                "ArtBox (Meaningful Content)",
+                            );
+                        });
                 });
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Left (X1):");
+                    ui.add(egui::DragValue::new(&mut self.crop_left).speed(1.0));
+                    ui.label("Right (X2):");
+                    ui.add(egui::DragValue::new(&mut self.crop_right).speed(1.0));
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Bottom (Y1):");
+                    ui.add(egui::DragValue::new(&mut self.crop_bottom).speed(1.0));
+                    ui.label("Top (Y2):");
+                    ui.add(egui::DragValue::new(&mut self.crop_top).speed(1.0));
+                });
+
+                let width = (self.crop_right - self.crop_left).abs();
+                let height = (self.crop_top - self.crop_bottom).abs();
+                ui.weak(format!(
+                    "Resulting dimensions: {:.1} × {:.1} pt ({:.2} × {:.2} in)",
+                    width,
+                    height,
+                    width / 72.0,
+                    height / 72.0
+                ));
+
+                ui.checkbox(
+                    &mut self.crop_all_pages,
+                    "Apply box settings to all pages in document",
+                );
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(format!("{} Apply Box", egui_phosphor::regular::SCISSORS))
+                        .on_hover_text("Apply boundary box settings to specified pages")
+                        .clicked()
+                    {
+                        apply = true;
+                        close = true;
+                    }
+                    if ui
+                        .button(format!("{} Cancel", egui_phosphor::regular::X))
+                        .on_hover_text("Discard changes and close")
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                });
+            });
 
             if apply {
                 let rect = [
@@ -10379,6 +11068,45 @@ impl RavPdfApp {
                             });
                         }
                         ui.checkbox(&mut self.sig_embed_ltv, "Embed Document Security Store (/DSS) for Long-Term Validation (LTV)");
+                        ui.separator();
+                        ui.label(RichText::new("Optional RFC 7292 PKCS#12 Identity (.p12 / .pfx):").small());
+                        ui.horizontal(|ui| {
+                            ui.label("File:");
+                            ui.text_edit_singleline(&mut self.sig_p12_path);
+                            if ui.button("Browse...").clicked() {
+                                if let Some(p) = rfd::FileDialog::new()
+                                    .add_filter("PKCS#12 Archive", &["p12", "pfx"])
+                                    .pick_file()
+                                {
+                                    self.sig_p12_path = p.display().to_string();
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("P12 Password:");
+                            ui.add(egui::TextEdit::singleline(&mut self.sig_p12_password).password(true));
+                            if ui.button("Export New ID (.p12)...").clicked() {
+                                if let Some(dest) = rfd::FileDialog::new()
+                                    .add_filter("PKCS#12 Archive", &["p12"])
+                                    .set_file_name("digital_id.p12")
+                                    .save_file()
+                                {
+                                    match DigitalId::generate(&self.sig_signer_name, &self.sig_org, &self.sig_email, 365)
+                                        .and_then(|id| id.to_rfc7292_pkcs12(&self.sig_p12_password))
+                                    {
+                                        Ok(bytes) => {
+                                            if std::fs::write(&dest, bytes).is_ok() {
+                                                self.sig_p12_path = dest.display().to_string();
+                                                self.status_message = format!("Exported RFC 7292 PKCS#12 ID to '{}'", dest.display());
+                                            }
+                                        }
+                                        Err(e) => {
+                                            self.status_message = format!("PKCS#12 export failed: {}", e);
+                                        }
+                                    }
+                                }
+                            }
+                        });
                     } else {
                         ui.label(RichText::new("Place an interactive form signature field to be signed later:").italics());
                         ui.horizontal(|ui| {
@@ -10431,7 +11159,14 @@ impl RavPdfApp {
                     });
                 });
 
-            if execute_sig {
+            if execute_sig && !self.marked_redactions.is_empty() {
+                // FR-15.7: Require all pending redactions to be applied before signing.
+                self.status_message = format!(
+                    "Cannot sign while {} pending redaction(s) remain. Apply or clear redactions first (FR-15.7).",
+                    self.marked_redactions.len()
+                );
+                self.show_apply_redactions_confirm_dialog = true;
+            } else if execute_sig {
                 let target_page = self.sig_target_page;
                 let mode = self.sig_mode_idx;
                 let field_name = self.sig_field_name.clone();
@@ -10444,6 +11179,8 @@ impl RavPdfApp {
                 let is_certify = self.sig_is_certify;
                 let cert_perm_idx = self.sig_cert_perm_idx;
                 let embed_ltv = self.sig_embed_ltv;
+                let p12_path = self.sig_p12_path.trim().to_string();
+                let p12_password = self.sig_p12_password.clone();
                 let mut status = None;
 
                 if let Some(tab) = self.active_tab_mut() {
@@ -10455,7 +11192,16 @@ impl RavPdfApp {
                     };
 
                     if mode == 0 {
-                        match DigitalId::generate(&signer, &org, &email, 365) {
+                        let id_result = if !p12_path.is_empty() {
+                            std::fs::read(&p12_path)
+                                .map_err(|e| anyhow::anyhow!("Failed to read PKCS#12 file: {}", e))
+                                .and_then(|bytes| {
+                                    DigitalId::from_rfc7292_pkcs12(&bytes, &p12_password)
+                                })
+                        } else {
+                            DigitalId::generate(&signer, &org, &email, 365)
+                        };
+                        match id_result {
                             Ok(digital_id) => {
                                 let doc_mdp_perm = match cert_perm_idx {
                                     1 => DocMdpPermission::FormFilling,
@@ -10648,10 +11394,7 @@ impl RavPdfApp {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if ui
-                            .button(format!(
-                                "{} Apply Labels",
-                                egui_phosphor::regular::CHECK
-                            ))
+                            .button(format!("{} Apply Labels", egui_phosphor::regular::CHECK))
                             .on_hover_text("Apply custom numbering scheme to document pages")
                             .clicked()
                         {
@@ -10784,11 +11527,10 @@ impl RavPdfApp {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if ui
-                            .button(format!(
-                                "{} Insert Link",
-                                egui_phosphor::regular::LINK
-                            ))
-                            .on_hover_text("Create interactive hyperlink annotation on selected region")
+                            .button(format!("{} Insert Link", egui_phosphor::regular::LINK))
+                            .on_hover_text(
+                                "Create interactive hyperlink annotation on selected region",
+                            )
                             .clicked()
                         {
                             insert = true;
@@ -10871,12 +11613,29 @@ impl RavPdfApp {
                         egui::ComboBox::from_id_salt("form_field_type_combo")
                             .selected_text(match self.form_field_type_idx {
                                 0 => format!("{} Text Field (Tx)", egui_phosphor::regular::TEXT_T),
-                                1 => format!("{} Checkbox (Btn)", egui_phosphor::regular::CHECK_SQUARE),
-                                2 => format!("{} Radio Button (Btn)", egui_phosphor::regular::RADIO_BUTTON),
-                                3 => format!("{} Dropdown Choice (Ch)", egui_phosphor::regular::CARET_CIRCLE_DOWN),
-                                4 => format!("{} List Box (Ch)", egui_phosphor::regular::LIST_BULLETS),
-                                5 => format!("{} Push Button (Btn)", egui_phosphor::regular::SQUARE),
-                                _ => format!("{} Barcode (Tx/Barcode)", egui_phosphor::regular::BARCODE),
+                                1 => format!(
+                                    "{} Checkbox (Btn)",
+                                    egui_phosphor::regular::CHECK_SQUARE
+                                ),
+                                2 => format!(
+                                    "{} Radio Button (Btn)",
+                                    egui_phosphor::regular::RADIO_BUTTON
+                                ),
+                                3 => format!(
+                                    "{} Dropdown Choice (Ch)",
+                                    egui_phosphor::regular::CARET_CIRCLE_DOWN
+                                ),
+                                4 => format!(
+                                    "{} List Box (Ch)",
+                                    egui_phosphor::regular::LIST_BULLETS
+                                ),
+                                5 => {
+                                    format!("{} Push Button (Btn)", egui_phosphor::regular::SQUARE)
+                                }
+                                _ => format!(
+                                    "{} Barcode (Tx/Barcode)",
+                                    egui_phosphor::regular::BARCODE
+                                ),
                             })
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(
@@ -10887,22 +11646,34 @@ impl RavPdfApp {
                                 ui.selectable_value(
                                     &mut self.form_field_type_idx,
                                     1,
-                                    format!("{} Checkbox (Btn)", egui_phosphor::regular::CHECK_SQUARE),
+                                    format!(
+                                        "{} Checkbox (Btn)",
+                                        egui_phosphor::regular::CHECK_SQUARE
+                                    ),
                                 );
                                 ui.selectable_value(
                                     &mut self.form_field_type_idx,
                                     2,
-                                    format!("{} Radio Button (Btn)", egui_phosphor::regular::RADIO_BUTTON),
+                                    format!(
+                                        "{} Radio Button (Btn)",
+                                        egui_phosphor::regular::RADIO_BUTTON
+                                    ),
                                 );
                                 ui.selectable_value(
                                     &mut self.form_field_type_idx,
                                     3,
-                                    format!("{} Dropdown Choice (Ch)", egui_phosphor::regular::CARET_CIRCLE_DOWN),
+                                    format!(
+                                        "{} Dropdown Choice (Ch)",
+                                        egui_phosphor::regular::CARET_CIRCLE_DOWN
+                                    ),
                                 );
                                 ui.selectable_value(
                                     &mut self.form_field_type_idx,
                                     4,
-                                    format!("{} List Box (Ch)", egui_phosphor::regular::LIST_BULLETS),
+                                    format!(
+                                        "{} List Box (Ch)",
+                                        egui_phosphor::regular::LIST_BULLETS
+                                    ),
                                 );
                                 ui.selectable_value(
                                     &mut self.form_field_type_idx,
@@ -10912,7 +11683,10 @@ impl RavPdfApp {
                                 ui.selectable_value(
                                     &mut self.form_field_type_idx,
                                     6,
-                                    format!("{} Barcode (Tx/Barcode)", egui_phosphor::regular::BARCODE),
+                                    format!(
+                                        "{} Barcode (Tx/Barcode)",
+                                        egui_phosphor::regular::BARCODE
+                                    ),
                                 );
                             });
                     });
@@ -11023,10 +11797,7 @@ impl RavPdfApp {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if ui
-                            .button(format!(
-                                "{} Create Field",
-                                egui_phosphor::regular::PLUS
-                            ))
+                            .button(format!("{} Create Field", egui_phosphor::regular::PLUS))
                             .on_hover_text("Insert interactive form field onto the document page")
                             .clicked()
                         {
@@ -11376,7 +12147,10 @@ impl RavPdfApp {
                                 0 => format!("{} HTML5 Webpage (.html)", egui_phosphor::regular::GLOBE),
                                 1 => format!("{} Plain Text Document (.txt)", egui_phosphor::regular::FILE_TEXT),
                                 2 => format!("{} High-Res PNG Image (.png)", egui_phosphor::regular::IMAGE),
-                                _ => format!("{} Compressed JPEG Image (.jpg)", egui_phosphor::regular::IMAGE),
+                                3 => format!("{} Compressed JPEG Image (.jpg)", egui_phosphor::regular::IMAGE),
+                                4 => format!("{} Archival TIFF Image (.tiff)", egui_phosphor::regular::IMAGE),
+                                5 => format!("{} Uncompressed BMP Image (.bmp)", egui_phosphor::regular::IMAGE),
+                                _ => format!("{} Lossless WebP Image (.webp)", egui_phosphor::regular::IMAGE),
                             })
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(
@@ -11399,6 +12173,21 @@ impl RavPdfApp {
                                     3,
                                     format!("{} Compressed JPEG Image (.jpg)", egui_phosphor::regular::IMAGE),
                                 );
+                                ui.selectable_value(
+                                    &mut self.export_format_idx,
+                                    4,
+                                    format!("{} Archival TIFF Image (.tiff)", egui_phosphor::regular::IMAGE),
+                                );
+                                ui.selectable_value(
+                                    &mut self.export_format_idx,
+                                    5,
+                                    format!("{} Uncompressed BMP Image (.bmp)", egui_phosphor::regular::IMAGE),
+                                );
+                                ui.selectable_value(
+                                    &mut self.export_format_idx,
+                                    6,
+                                    format!("{} Lossless WebP Image (.webp)", egui_phosphor::regular::IMAGE),
+                                );
                             });
                     });
 
@@ -11416,7 +12205,7 @@ impl RavPdfApp {
                         });
                     }
 
-                    if self.export_format_idx == 2 || self.export_format_idx == 3 {
+                    if (2..=6).contains(&self.export_format_idx) {
                         ui.horizontal(|ui| {
                             ui.label("Image DPI:");
                             ui.radio_value(&mut self.export_dpi, 72.0, "72 DPI");
@@ -11497,16 +12286,13 @@ impl RavPdfApp {
                                 }
                             }
                         }
-                        2 | 3 => {
-                            let fmt = if self.export_format_idx == 2 {
-                                ExportImageFormat::Png
-                            } else {
-                                ExportImageFormat::Jpeg
-                            };
-                            let ext = if self.export_format_idx == 2 {
-                                "png"
-                            } else {
-                                "jpg"
+                        2..=6 => {
+                            let (fmt, ext) = match self.export_format_idx {
+                                2 => (ExportImageFormat::Png, "png"),
+                                3 => (ExportImageFormat::Jpeg, "jpg"),
+                                4 => (ExportImageFormat::Tiff, "tiff"),
+                                5 => (ExportImageFormat::Bmp, "bmp"),
+                                _ => (ExportImageFormat::Webp, "webp"),
                             };
 
                             if let Some(folder) = rfd::FileDialog::new().pick_folder() {
@@ -11544,17 +12330,56 @@ impl RavPdfApp {
             let mut close = false;
             let mut do_csv = false;
 
+            let mut status_update: Option<(ravpdf_core::object::ObjectId, ReviewStatus)> = None;
+            let mut reply_submit: Option<(ravpdf_core::object::ObjectId, String)> = None;
             egui::Window::new("Comments & Review Summary")
                 .collapsible(false)
                 .resizable(true)
-                .default_size([600.0, 420.0])
+                .default_size([620.0, 480.0])
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
                     ui.label("Review markup, sticky notes, annotations, and reviewer comments in document.");
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Author:");
+                        ui.add(egui::TextEdit::singleline(&mut self.comments_filter_author).desired_width(100.0));
+                        ui.label("Status:");
+                        ui.add(egui::TextEdit::singleline(&mut self.comments_filter_status).desired_width(90.0));
+                        ui.label("Sort:");
+                        egui::ComboBox::from_id_salt("comments_sort_key")
+                            .selected_text(match self.comments_sort_idx {
+                                1 => "Date",
+                                2 => "Author",
+                                3 => "Type",
+                                _ => "Page",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.comments_sort_idx, 0, "Page");
+                                ui.selectable_value(&mut self.comments_sort_idx, 1, "Date");
+                                ui.selectable_value(&mut self.comments_sort_idx, 2, "Author");
+                                ui.selectable_value(&mut self.comments_sort_idx, 3, "Type");
+                            });
+                    });
+                    ui.add_space(4.0);
+
+                    let filter = CommentFilter {
+                        author: (!self.comments_filter_author.trim().is_empty())
+                            .then(|| self.comments_filter_author.trim().to_string()),
+                        status: (!self.comments_filter_status.trim().is_empty())
+                            .then(|| self.comments_filter_status.trim().to_string()),
+                        ..Default::default()
+                    };
+                    let mut visible = filter_comments(&self.comments_list, &filter);
+                    let sort_key = match self.comments_sort_idx {
+                        1 => CommentSortKey::Date,
+                        2 => CommentSortKey::Author,
+                        3 => CommentSortKey::Type,
+                        _ => CommentSortKey::Page,
+                    };
+                    sort_comments(&mut visible, sort_key, true);
 
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("Total Comments: {}", self.comments_list.len())).strong());
+                        ui.label(RichText::new(format!("Showing {} of {} Comments", visible.len(), self.comments_list.len())).strong());
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
                                 .button(format!(
@@ -11570,14 +12395,14 @@ impl RavPdfApp {
                     });
                     ui.separator();
 
-                    if self.comments_list.is_empty() {
+                    if visible.is_empty() {
                         ui.vertical_centered(|ui| {
                             ui.add_space(20.0);
-                            ui.weak("No annotations or comments found in current document.");
+                            ui.weak("No matching annotations or comments found.");
                         });
                     } else {
                         ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                            for (idx, c) in self.comments_list.iter().enumerate() {
+                            for (idx, c) in visible.iter().enumerate() {
                                 egui::Frame::none()
                                     .fill(Color32::from_rgb(22, 28, 38))
                                     .stroke(Stroke::new(1.0_f32, Color32::from_gray(60)))
@@ -11585,8 +12410,14 @@ impl RavPdfApp {
                                     .inner_margin(egui::Margin::same(8.0))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
+                                            if c.in_reply_to.is_some() {
+                                                ui.label(RichText::new("↳ Reply").color(Color32::from_rgb(160, 174, 192)).size(11.0));
+                                            }
                                             ui.label(RichText::new(format!("#{}. Page {}", idx + 1, c.page_index + 1)).strong());
                                             ui.label(RichText::new(format!("Type: {}", c.comment_type)).color(Color32::from_rgb(66, 153, 225)).size(11.0));
+                                            if let Some(ref st) = c.status {
+                                                ui.label(RichText::new(format!("[{}]", st)).color(Color32::from_rgb(46, 204, 113)).size(11.0));
+                                            }
                                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                 ui.label(RichText::new(&c.author).italics().size(11.0));
                                             });
@@ -11594,6 +12425,44 @@ impl RavPdfApp {
                                         if !c.contents.is_empty() {
                                             ui.add_space(2.0);
                                             ui.label(&c.contents);
+                                        }
+                                        if let Some(annot_id) = c.id {
+                                            ui.horizontal(|ui| {
+                                                if ui.small_button("Reply").clicked() {
+                                                    self.comments_reply_target = Some(annot_id);
+                                                    self.comments_reply_text.clear();
+                                                }
+                                                if ui.small_button("Resolve").clicked() {
+                                                    status_update = Some((annot_id, ReviewStatus::Resolved));
+                                                }
+                                                if ui.small_button("Accept").clicked() {
+                                                    status_update = Some((annot_id, ReviewStatus::Accepted));
+                                                }
+                                                if ui.small_button("Reject").clicked() {
+                                                    status_update = Some((annot_id, ReviewStatus::Rejected));
+                                                }
+                                            });
+                                            if self.comments_reply_target == Some(annot_id) {
+                                                ui.horizontal(|ui| {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(&mut self.comments_reply_text)
+                                                            .desired_width(260.0)
+                                                            .hint_text("Write threaded reply..."),
+                                                    );
+                                                    if ui.small_button("Send").clicked()
+                                                        && !self.comments_reply_text.trim().is_empty()
+                                                    {
+                                                        reply_submit = Some((
+                                                            annot_id,
+                                                            self.comments_reply_text.trim().to_string(),
+                                                        ));
+                                                    }
+                                                    if ui.small_button("Cancel").clicked() {
+                                                        self.comments_reply_target = None;
+                                                        self.comments_reply_text.clear();
+                                                    }
+                                                });
+                                            }
                                         }
                                     });
                                 ui.add_space(4.0);
@@ -11611,6 +12480,32 @@ impl RavPdfApp {
                     }
                 });
 
+            if let Some((parent_id, text)) = reply_submit {
+                if let Some(tab) = self.active_tab_mut() {
+                    match reply_to_comment(&mut tab.doc, parent_id, "Reviewer", &text) {
+                        Ok(_) => {
+                            tab.is_modified = true;
+                            self.comments_list =
+                                get_document_comments(&tab.doc).unwrap_or_default();
+                            self.comments_reply_target = None;
+                            self.comments_reply_text.clear();
+                            self.status_message = "Added threaded comment reply".into();
+                        }
+                        Err(e) => {
+                            self.status_message = format!("Reply error: {}", e);
+                        }
+                    }
+                }
+            }
+            if let Some((annot_id, st)) = status_update {
+                if let Some(tab) = self.active_tab_mut() {
+                    if let Ok(()) = set_comment_status(&mut tab.doc, annot_id, st) {
+                        tab.is_modified = true;
+                        self.comments_list = get_document_comments(&tab.doc).unwrap_or_default();
+                    }
+                }
+            }
+
             if do_csv {
                 if let Some(dest) = rfd::FileDialog::new()
                     .add_filter("CSV File", &["csv"])
@@ -11627,6 +12522,227 @@ impl RavPdfApp {
 
             if close {
                 self.show_comments_summary_dialog = false;
+            }
+        }
+
+        // 19b. Advanced Search & Full-Text Index Dialog (FR-34.3 - FR-34.6)
+        if self.show_advanced_search_dialog {
+            let mut close = false;
+            let mut run_all_sources = false;
+            let mut run_proximity = false;
+            let mut run_folder = false;
+            let mut run_build_index = false;
+            let mut run_query_index = false;
+            let mut jump_to_page: Option<usize> = None;
+
+            egui::Window::new("Advanced Search & Index")
+                .collapsible(false)
+                .resizable(true)
+                .default_size([560.0, 420.0])
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Query:");
+                        ui.add(egui::TextEdit::singleline(&mut self.search_query).desired_width(240.0));
+                        ui.checkbox(&mut self.search_case_sensitive, "Case");
+                        ui.checkbox(&mut self.search_whole_word, "Word");
+                        ui.checkbox(&mut self.search_is_regex, "Regex");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.adv_search_mode_idx, 0, "All Sources");
+                        ui.selectable_value(&mut self.adv_search_mode_idx, 1, "Proximity");
+                        ui.selectable_value(&mut self.adv_search_mode_idx, 2, "Folder / Index");
+                    });
+                    ui.separator();
+
+                    match self.adv_search_mode_idx {
+                        0 => {
+                            ui.label("Searches page text, bookmarks, comments/annotations, and form field values.");
+                            if ui.button("Search Active Document (All Sources)").clicked() {
+                                run_all_sources = true;
+                            }
+                        }
+                        1 => {
+                            ui.horizontal(|ui| {
+                                ui.label("Near Term:");
+                                ui.text_edit_singleline(&mut self.adv_search_proximity_term);
+                                ui.label("Max Words:");
+                                ui.add(egui::DragValue::new(&mut self.adv_search_max_distance).range(1..=100));
+                            });
+                            if ui.button("Run Proximity Search").clicked() {
+                                run_proximity = true;
+                            }
+                        }
+                        _ => {
+                            ui.checkbox(&mut self.adv_search_folder_recursive, "Include subdirectories");
+                            ui.horizontal(|ui| {
+                                if ui.button("Search Folder...").clicked() {
+                                    run_folder = true;
+                                }
+                                if ui.button("Build Index JSON...").clicked() {
+                                    run_build_index = true;
+                                }
+                                if ui.button("Query Index JSON...").clicked() {
+                                    run_query_index = true;
+                                }
+                            });
+                        }
+                    }
+
+                    ui.separator();
+                    ui.label(RichText::new(format!("Results ({})", self.adv_search_results.len())).strong());
+                    ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
+                        for (label, page_opt, snippet) in &self.adv_search_results {
+                            ui.horizontal(|ui| {
+                                if let Some(pg) = page_opt {
+                                    if ui.small_button(format!("P{}", pg + 1)).clicked() {
+                                        jump_to_page = Some(*pg);
+                                    }
+                                }
+                                ui.label(RichText::new(label).strong().size(11.0));
+                                ui.label(snippet);
+                            });
+                        }
+                    });
+                    ui.add_space(6.0);
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+
+            if let Some(pg) = jump_to_page {
+                self.record_page_navigation(pg);
+            }
+            if run_all_sources && !self.search_query.trim().is_empty() {
+                if let Some(tab) = self.active_tab() {
+                    match search_document_all_sources(
+                        &tab.doc,
+                        &self.search_query,
+                        self.search_is_regex,
+                        self.search_case_sensitive,
+                        self.search_whole_word,
+                    ) {
+                        Ok(hits) => {
+                            self.adv_search_results = hits
+                                .into_iter()
+                                .map(|h| {
+                                    (
+                                        format!("{:?}: {}", h.source, h.label),
+                                        h.page_index,
+                                        h.context_snippet,
+                                    )
+                                })
+                                .collect();
+                        }
+                        Err(e) => self.status_message = format!("Search error: {}", e),
+                    }
+                }
+            }
+            if run_proximity
+                && !self.search_query.trim().is_empty()
+                && !self.adv_search_proximity_term.trim().is_empty()
+            {
+                if let Some(tab) = self.active_tab() {
+                    match search_proximity(
+                        &tab.doc,
+                        &self.search_query,
+                        &self.adv_search_proximity_term,
+                        self.adv_search_max_distance,
+                        self.search_case_sensitive,
+                    ) {
+                        Ok(hits) => {
+                            self.adv_search_results = hits
+                                .into_iter()
+                                .map(|h| {
+                                    (
+                                        format!("dist {}", h.word_distance),
+                                        Some(h.page_index),
+                                        h.context_snippet,
+                                    )
+                                })
+                                .collect();
+                        }
+                        Err(e) => self.status_message = format!("Proximity error: {}", e),
+                    }
+                }
+            }
+            if run_folder && !self.search_query.trim().is_empty() {
+                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                    match search_folder(
+                        &folder,
+                        self.adv_search_folder_recursive,
+                        &self.search_query,
+                        self.search_is_regex,
+                        self.search_case_sensitive,
+                        self.search_whole_word,
+                    ) {
+                        Ok(hits) => {
+                            self.adv_search_results = hits
+                                .into_iter()
+                                .map(|h| {
+                                    (
+                                        h.path
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_default(),
+                                        Some(h.match_info.page_index),
+                                        h.match_info.context_snippet,
+                                    )
+                                })
+                                .collect();
+                        }
+                        Err(e) => self.status_message = format!("Folder search error: {}", e),
+                    }
+                }
+            }
+            if run_build_index {
+                if let (Some(folder), Some(dest)) = (
+                    rfd::FileDialog::new().pick_folder(),
+                    rfd::FileDialog::new()
+                        .add_filter("JSON", &["json"])
+                        .save_file(),
+                ) {
+                    match build_folder_index(&folder, self.adv_search_folder_recursive).and_then(
+                        |idx| {
+                            let json = idx.to_json()?;
+                            std::fs::write(&dest, json)?;
+                            Ok((idx.documents.len(), idx.postings.len()))
+                        },
+                    ) {
+                        Ok((docs, terms)) => {
+                            self.status_message = format!(
+                                "Built index ({} PDFs, {} terms) -> {}",
+                                docs,
+                                terms,
+                                dest.display()
+                            );
+                        }
+                        Err(e) => self.status_message = format!("Index build error: {}", e),
+                    }
+                }
+            }
+            if run_query_index && !self.search_query.trim().is_empty() {
+                if let Some(idx_path) = rfd::FileDialog::new()
+                    .add_filter("JSON", &["json"])
+                    .pick_file()
+                {
+                    match std::fs::read_to_string(&idx_path)
+                        .map_err(ravpdf_core::error::PdfError::Io)
+                        .and_then(|j| FullTextIndex::from_json(&j))
+                    {
+                        Ok(idx) => {
+                            self.adv_search_results = idx
+                                .search(&self.search_query)
+                                .into_iter()
+                                .map(|h| (h.doc_id, Some(h.page_index), "Indexed match".into()))
+                                .collect();
+                        }
+                        Err(e) => self.status_message = format!("Index query error: {}", e),
+                    }
+                }
+            }
+            if close {
+                self.show_advanced_search_dialog = false;
             }
         }
 
@@ -12457,6 +13573,45 @@ impl RavPdfApp {
                     ui.horizontal(|ui| {
                         if ui
                             .button(format!(
+                                "{} Send to OS Printer",
+                                egui_phosphor::regular::PRINTER
+                            ))
+                            .on_hover_text("Submit active PDF directly to the host OS print spooler (FR-35.1)")
+                            .clicked()
+                        {
+                            if let Some(tab) = self.active_tab() {
+                                let tmp_pdf = std::env::temp_dir()
+                                    .join(format!("ravpdf_print_{}.pdf", std::process::id()));
+                                match ravpdf_core::writer::PdfWriter::write_document(
+                                    &tab.doc.objects,
+                                    tab.doc.root_id,
+                                    tab.doc.info_id,
+                                ) {
+                                    Ok(bytes) => {
+                                        if std::fs::write(&tmp_pdf, bytes).is_ok() {
+                                            match ravpdf_tools::submit_pdf_to_os_printer(
+                                                &tmp_pdf,
+                                                None,
+                                                self.print_copies,
+                                            ) {
+                                                Ok(()) => {
+                                                    self.status_message = "Submitted PDF to OS print spooler".into();
+                                                    close = true;
+                                                }
+                                                Err(e) => {
+                                                    self.status_message = format!("OS print failed: {}", e);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        self.status_message = format!("Failed to serialize PDF for printing: {}", e);
+                                    }
+                                }
+                            }
+                        }
+                        if ui
+                            .button(format!(
                                 "{} Export PostScript Print Job (.ps)...",
                                 egui_phosphor::regular::PRINTER
                             ))
@@ -12689,10 +13844,7 @@ impl RavPdfApp {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if ui
-                            .button(format!(
-                                "{} Export As...",
-                                egui_phosphor::regular::EXPORT
-                            ))
+                            .button(format!("{} Export As...", egui_phosphor::regular::EXPORT))
                             .on_hover_text("Export form field values to chosen format")
                             .clicked()
                         {
@@ -14045,48 +15197,84 @@ impl RavPdfApp {
                     ui.horizontal(|ui| {
                         egui::ComboBox::from_id_salt("std_target_format")
                             .selected_text(match self.standards_format_idx {
-                                0 => "PDF/A-1b (ISO 19005-1:2005 Archival)",
-                                1 => "PDF/A-2b (ISO 19005-2:2011 Archival)",
-                                2 => "PDF/A-3b (ISO 19005-3:2012 Archival)",
-                                3 => "PDF/X-1a (ISO 15930-1:2001 Prepress CMYK)",
-                                4 => "PDF/X-3 (ISO 15930-3:2002 Prepress)",
-                                5 => "PDF/X-4 (ISO 15930-7:2010 Prepress)",
+                                0 => "PDF/A-1a (ISO 19005-1 Tagged Archival)",
+                                1 => "PDF/A-1b (ISO 19005-1:2005 Archival)",
+                                2 => "PDF/A-2a (ISO 19005-2 Tagged Archival)",
+                                3 => "PDF/A-2b (ISO 19005-2:2011 Archival)",
+                                4 => "PDF/A-2u (ISO 19005-2 Unicode Archival)",
+                                5 => "PDF/A-3a (ISO 19005-3 Tagged Archival)",
+                                6 => "PDF/A-3b (ISO 19005-3:2012 Archival)",
+                                7 => "PDF/A-4 (ISO 19005-4:2020 Archival)",
+                                8 => "PDF/X-1a (ISO 15930-1:2001 Prepress CMYK)",
+                                9 => "PDF/X-3 (ISO 15930-3:2002 Prepress)",
+                                10 => "PDF/X-4 (ISO 15930-7:2010 Prepress)",
+                                11 => "PDF/X-5 (ISO 15930-8:2010 Prepress)",
                                 _ => "PDF/E-1 (ISO 24517-1:2008 Engineering)",
                             })
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(
                                     &mut self.standards_format_idx,
                                     0,
-                                    "PDF/A-1b (ISO 19005-1:2005 Archival)",
+                                    "PDF/A-1a (ISO 19005-1 Tagged Archival)",
                                 );
                                 ui.selectable_value(
                                     &mut self.standards_format_idx,
                                     1,
-                                    "PDF/A-2b (ISO 19005-2:2011 Archival)",
+                                    "PDF/A-1b (ISO 19005-1:2005 Archival)",
                                 );
                                 ui.selectable_value(
                                     &mut self.standards_format_idx,
                                     2,
-                                    "PDF/A-3b (ISO 19005-3:2012 Archival)",
+                                    "PDF/A-2a (ISO 19005-2 Tagged Archival)",
                                 );
                                 ui.selectable_value(
                                     &mut self.standards_format_idx,
                                     3,
-                                    "PDF/X-1a (ISO 15930-1:2001 Prepress CMYK)",
+                                    "PDF/A-2b (ISO 19005-2:2011 Archival)",
                                 );
                                 ui.selectable_value(
                                     &mut self.standards_format_idx,
                                     4,
-                                    "PDF/X-3 (ISO 15930-3:2002 Prepress)",
+                                    "PDF/A-2u (ISO 19005-2 Unicode Archival)",
                                 );
                                 ui.selectable_value(
                                     &mut self.standards_format_idx,
                                     5,
-                                    "PDF/X-4 (ISO 15930-7:2010 Prepress)",
+                                    "PDF/A-3a (ISO 19005-3 Tagged Archival)",
                                 );
                                 ui.selectable_value(
                                     &mut self.standards_format_idx,
                                     6,
+                                    "PDF/A-3b (ISO 19005-3:2012 Archival)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.standards_format_idx,
+                                    7,
+                                    "PDF/A-4 (ISO 19005-4:2020 Archival)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.standards_format_idx,
+                                    8,
+                                    "PDF/X-1a (ISO 15930-1:2001 Prepress CMYK)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.standards_format_idx,
+                                    9,
+                                    "PDF/X-3 (ISO 15930-3:2002 Prepress)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.standards_format_idx,
+                                    10,
+                                    "PDF/X-4 (ISO 15930-7:2010 Prepress)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.standards_format_idx,
+                                    11,
+                                    "PDF/X-5 (ISO 15930-8:2010 Prepress)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.standards_format_idx,
+                                    12,
                                     "PDF/E-1 (ISO 24517-1:2008 Engineering)",
                                 );
                             });
@@ -14150,6 +15338,10 @@ impl RavPdfApp {
                         ui.checkbox(
                             &mut self.standards_convert_cmyk,
                             "Convert all colors to CMYK (mandatory for PDF/X-1a)",
+                        );
+                        ui.checkbox(
+                            &mut self.standards_with_pdfua,
+                            "Enforce simultaneous PDF/A + PDF/UA-1 compliance (FR-22.7)",
                         );
                     });
 
@@ -14224,18 +15416,28 @@ impl RavPdfApp {
                 });
 
             let std_enum = match self.standards_format_idx {
-                0 => StandardFormat::PdfA1b,
-                1 => StandardFormat::PdfA2b,
-                2 => StandardFormat::PdfA3b,
-                3 => StandardFormat::PdfX1a,
-                4 => StandardFormat::PdfX3,
-                5 => StandardFormat::PdfX4,
+                0 => StandardFormat::PdfA1a,
+                1 => StandardFormat::PdfA1b,
+                2 => StandardFormat::PdfA2a,
+                3 => StandardFormat::PdfA2b,
+                4 => StandardFormat::PdfA2u,
+                5 => StandardFormat::PdfA3a,
+                6 => StandardFormat::PdfA3b,
+                7 => StandardFormat::PdfA4,
+                8 => StandardFormat::PdfX1a,
+                9 => StandardFormat::PdfX3,
+                10 => StandardFormat::PdfX4,
+                11 => StandardFormat::PdfX5,
                 _ => StandardFormat::PdfE1,
             };
 
             if execute_validate {
                 if let Some(tab) = self.active_tab() {
-                    let rep = validate_standard_compliance(&tab.doc, std_enum);
+                    let rep = if self.standards_with_pdfua && std_enum.is_pdf_a() {
+                        validate_pdfa_and_pdfua(&tab.doc, std_enum)
+                    } else {
+                        validate_standard_compliance(&tab.doc, std_enum)
+                    };
                     self.standards_validation_report = Some(rep);
                 }
             }
@@ -14248,7 +15450,7 @@ impl RavPdfApp {
                     4 => StandardIccProfile::GRACoL2006,
                     5 => StandardIccProfile::JapanColor2001Coated,
                     _ => {
-                        if std_enum == StandardFormat::PdfX1a {
+                        if std_enum.is_pdf_x() {
                             StandardIccProfile::USWebCoatedSWOP
                         } else {
                             StandardIccProfile::SRgb
@@ -14264,11 +15466,26 @@ impl RavPdfApp {
                     embed_output_intent: true,
                     embed_xmp_metadata: true,
                 };
+                let use_dual = self.standards_with_pdfua && std_enum.is_pdf_a();
                 let result = if let Some(tab) = self.active_tab_mut() {
-                    match convert_to_standard(&mut tab.doc, &cfg) {
+                    let conv_res = if use_dual {
+                        convert_to_pdfa_and_pdfua(
+                            &mut tab.doc,
+                            &cfg,
+                            "Accessible Document",
+                            "en-US",
+                        )
+                    } else {
+                        convert_to_standard(&mut tab.doc, &cfg)
+                    };
+                    match conv_res {
                         Ok(rep) => {
                             tab.is_modified = true;
-                            let val = validate_standard_compliance(&tab.doc, std_enum);
+                            let val = if use_dual {
+                                validate_pdfa_and_pdfua(&tab.doc, std_enum)
+                            } else {
+                                validate_standard_compliance(&tab.doc, std_enum)
+                            };
                             Ok((rep.actions_applied.len(), val))
                         }
                         Err(e) => Err(e.to_string()),
@@ -15029,162 +16246,170 @@ impl RavPdfApp {
             let mut close = false;
             let mut apply_stamp = false;
 
-            egui::Window::new(format!("{} Rubber Stamps & Sign Here", egui_phosphor::regular::STAMP))
-                .collapsible(false)
-                .resizable(true)
-                .default_width(520.0)
-                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.label(
-                        RichText::new(
-                            "Insert ISO 32000-compliant vector rubber stamps and sign-here marks:",
-                        )
-                        .small(),
-                    );
-                    ui.add_space(4.0);
+            egui::Window::new(format!(
+                "{} Rubber Stamps & Sign Here",
+                egui_phosphor::regular::STAMP
+            ))
+            .collapsible(false)
+            .resizable(true)
+            .default_width(520.0)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Insert ISO 32000-compliant vector rubber stamps and sign-here marks:",
+                    )
+                    .small(),
+                );
+                ui.add_space(4.0);
 
-                    // Category tabs
-                    ui.horizontal(|ui| {
-                        let categories =
-                            ["Standard Business", "Sign Here", "Dynamic Stamps", "Custom"];
-                        for (idx, cat) in categories.iter().enumerate() {
-                            if ui
-                                .selectable_label(self.stamp_category_idx == idx, *cat)
-                                .clicked()
-                            {
-                                self.stamp_category_idx = idx;
-                            }
+                // Category tabs
+                ui.horizontal(|ui| {
+                    let categories = ["Standard Business", "Sign Here", "Dynamic Stamps", "Custom"];
+                    for (idx, cat) in categories.iter().enumerate() {
+                        if ui
+                            .selectable_label(self.stamp_category_idx == idx, *cat)
+                            .clicked()
+                        {
+                            self.stamp_category_idx = idx;
                         }
-                    });
-                    ui.separator();
-
-                    let stamp_presets: &[StandardStamp] = match self.stamp_category_idx {
-                        0 => &[
-                            StandardStamp::Approved,
-                            StandardStamp::NotApproved,
-                            StandardStamp::Draft,
-                            StandardStamp::Final,
-                            StandardStamp::Confidential,
-                            StandardStamp::ForPublicRelease,
-                            StandardStamp::Void,
-                            StandardStamp::PreliminaryResults,
-                            StandardStamp::InformationOnly,
-                            StandardStamp::ForComment,
-                            StandardStamp::Expired,
-                        ],
-                        1 => &[
-                            StandardStamp::SignHere,
-                            StandardStamp::InitialHere,
-                            StandardStamp::Witness,
-                            StandardStamp::Accepted,
-                        ],
-                        2 => &[
-                            StandardStamp::Approved,
-                            StandardStamp::Confidential,
-                            StandardStamp::Accepted,
-                            StandardStamp::Draft,
-                        ],
-                        _ => &[StandardStamp::Custom(self.stamp_custom_label.clone())],
-                    };
-
-                    // Grid palette of stamp buttons
-                    ui.label("Select Stamp Preset:");
-                    ui.horizontal_wrapped(|ui| {
-                        for (idx, s) in stamp_presets.iter().enumerate() {
-                            let col = s.default_color();
-                            let is_selected = self.stamp_type_idx == idx;
-                            let btn_text = RichText::new(s.label())
-                                .color(Color32::from_rgb(
-                                    (col.0 * 255.0) as u8,
-                                    (col.1 * 255.0) as u8,
-                                    (col.2 * 255.0) as u8,
-                                ))
-                                .strong();
-
-                            if ui.selectable_label(is_selected, btn_text).clicked() {
-                                self.stamp_type_idx = idx;
-                                let (def_w, def_h) = s.default_dimensions();
-                                self.stamp_width = def_w;
-                                self.stamp_height = def_h;
-                            }
-                        }
-                    });
-
-                    if self.stamp_category_idx == 3 {
-                        ui.horizontal(|ui| {
-                            ui.label("Custom Stamp Text:");
-                            ui.text_edit_singleline(&mut self.stamp_custom_label);
-                        });
                     }
-
-                    ui.separator();
-
-                    // Dynamic Stamp Options (FR-10.3)
-                    ui.checkbox(
-                        &mut self.stamp_include_dynamic_date,
-                        "Embed Dynamic User & Timestamp",
-                    );
-                    if self.stamp_include_dynamic_date {
-                        ui.horizontal(|ui| {
-                            ui.label("Author / Reviewer Name:");
-                            ui.text_edit_singleline(&mut self.stamp_author_input);
-                        });
-                        let now_str = chrono::Utc::now().format("%Y-%m-%d %H:%M UTC").to_string();
-                        ui.label(
-                            RichText::new(format!(
-                                "Preview: By: {} | {}",
-                                self.stamp_author_input, now_str
-                            ))
-                            .small()
-                            .italics(),
-                        );
-                    }
-
-                    ui.separator();
-
-                    // Position, Dimensions, Tilt, Opacity
-                    ui.horizontal(|ui| {
-                        ui.label("Position X:");
-                        ui.add(egui::DragValue::new(&mut self.stamp_pos_x));
-                        ui.label("Y:");
-                        ui.add(egui::DragValue::new(&mut self.stamp_pos_y));
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("Width:");
-                        ui.add(egui::DragValue::new(&mut self.stamp_width).range(40.0..=600.0));
-                        ui.label("Height:");
-                        ui.add(egui::DragValue::new(&mut self.stamp_height).range(20.0..=300.0));
-                        ui.label("Tilt Angle:");
-                        ui.add(
-                            egui::DragValue::new(&mut self.stamp_tilt_deg)
-                                .range(-45.0..=45.0)
-                                .suffix("°"),
-                        );
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("Opacity:");
-                        ui.add(egui::Slider::new(&mut self.stamp_opacity, 0.2..=1.0));
-                    });
-
-                    // Pop-up Note (FR-10.7)
-                    ui.horizontal(|ui| {
-                        ui.label("Pop-up Note:");
-                        ui.text_edit_singleline(&mut self.stamp_note_input);
-                    });
-
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button(format!("{} Stamp Current Page", egui_phosphor::regular::STAMP)).clicked() {
-                            apply_stamp = true;
-                            close = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            close = true;
-                        }
-                    });
                 });
+                ui.separator();
+
+                let stamp_presets: &[StandardStamp] = match self.stamp_category_idx {
+                    0 => &[
+                        StandardStamp::Approved,
+                        StandardStamp::NotApproved,
+                        StandardStamp::Draft,
+                        StandardStamp::Final,
+                        StandardStamp::Confidential,
+                        StandardStamp::ForPublicRelease,
+                        StandardStamp::Void,
+                        StandardStamp::PreliminaryResults,
+                        StandardStamp::InformationOnly,
+                        StandardStamp::ForComment,
+                        StandardStamp::Expired,
+                    ],
+                    1 => &[
+                        StandardStamp::SignHere,
+                        StandardStamp::InitialHere,
+                        StandardStamp::Witness,
+                        StandardStamp::Accepted,
+                    ],
+                    2 => &[
+                        StandardStamp::Approved,
+                        StandardStamp::Confidential,
+                        StandardStamp::Accepted,
+                        StandardStamp::Draft,
+                    ],
+                    _ => &[StandardStamp::Custom(self.stamp_custom_label.clone())],
+                };
+
+                // Grid palette of stamp buttons
+                ui.label("Select Stamp Preset:");
+                ui.horizontal_wrapped(|ui| {
+                    for (idx, s) in stamp_presets.iter().enumerate() {
+                        let col = s.default_color();
+                        let is_selected = self.stamp_type_idx == idx;
+                        let btn_text = RichText::new(s.label())
+                            .color(Color32::from_rgb(
+                                (col.0 * 255.0) as u8,
+                                (col.1 * 255.0) as u8,
+                                (col.2 * 255.0) as u8,
+                            ))
+                            .strong();
+
+                        if ui.selectable_label(is_selected, btn_text).clicked() {
+                            self.stamp_type_idx = idx;
+                            let (def_w, def_h) = s.default_dimensions();
+                            self.stamp_width = def_w;
+                            self.stamp_height = def_h;
+                        }
+                    }
+                });
+
+                if self.stamp_category_idx == 3 {
+                    ui.horizontal(|ui| {
+                        ui.label("Custom Stamp Text:");
+                        ui.text_edit_singleline(&mut self.stamp_custom_label);
+                    });
+                }
+
+                ui.separator();
+
+                // Dynamic Stamp Options (FR-10.3)
+                ui.checkbox(
+                    &mut self.stamp_include_dynamic_date,
+                    "Embed Dynamic User & Timestamp",
+                );
+                if self.stamp_include_dynamic_date {
+                    ui.horizontal(|ui| {
+                        ui.label("Author / Reviewer Name:");
+                        ui.text_edit_singleline(&mut self.stamp_author_input);
+                    });
+                    let now_str = chrono::Utc::now().format("%Y-%m-%d %H:%M UTC").to_string();
+                    ui.label(
+                        RichText::new(format!(
+                            "Preview: By: {} | {}",
+                            self.stamp_author_input, now_str
+                        ))
+                        .small()
+                        .italics(),
+                    );
+                }
+
+                ui.separator();
+
+                // Position, Dimensions, Tilt, Opacity
+                ui.horizontal(|ui| {
+                    ui.label("Position X:");
+                    ui.add(egui::DragValue::new(&mut self.stamp_pos_x));
+                    ui.label("Y:");
+                    ui.add(egui::DragValue::new(&mut self.stamp_pos_y));
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Width:");
+                    ui.add(egui::DragValue::new(&mut self.stamp_width).range(40.0..=600.0));
+                    ui.label("Height:");
+                    ui.add(egui::DragValue::new(&mut self.stamp_height).range(20.0..=300.0));
+                    ui.label("Tilt Angle:");
+                    ui.add(
+                        egui::DragValue::new(&mut self.stamp_tilt_deg)
+                            .range(-45.0..=45.0)
+                            .suffix("°"),
+                    );
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Opacity:");
+                    ui.add(egui::Slider::new(&mut self.stamp_opacity, 0.2..=1.0));
+                });
+
+                // Pop-up Note (FR-10.7)
+                ui.horizontal(|ui| {
+                    ui.label("Pop-up Note:");
+                    ui.text_edit_singleline(&mut self.stamp_note_input);
+                });
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(format!(
+                            "{} Stamp Current Page",
+                            egui_phosphor::regular::STAMP
+                        ))
+                        .clicked()
+                    {
+                        apply_stamp = true;
+                        close = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
 
             if apply_stamp {
                 let chosen_stamp = match self.stamp_category_idx {
@@ -15795,69 +17020,78 @@ impl RavPdfApp {
             let mut close = false;
             let mut apply_callout = false;
 
-            egui::Window::new(format!("{} Callout Annotation", egui_phosphor::regular::CHAT_CIRCLE_TEXT))
-                .collapsible(false)
-                .resizable(true)
-                .default_width(420.0)
-                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.label(
-                        RichText::new(
-                            "Configure text callout with leader arrow pointing to page feature:",
-                        )
-                        .small(),
-                    );
-                    ui.add_space(4.0);
+            egui::Window::new(format!(
+                "{} Callout Annotation",
+                egui_phosphor::regular::CHAT_CIRCLE_TEXT
+            ))
+            .collapsible(false)
+            .resizable(true)
+            .default_width(420.0)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Configure text callout with leader arrow pointing to page feature:",
+                    )
+                    .small(),
+                );
+                ui.add_space(4.0);
 
-                    ui.horizontal(|ui| {
-                        ui.label("Callout Text:");
-                    });
-                    ui.text_edit_multiline(&mut self.callout_text_input);
-                    ui.separator();
-
-                    ui.horizontal(|ui| {
-                        ui.label("Box Position X:");
-                        ui.add(egui::DragValue::new(&mut self.callout_box_x));
-                        ui.label("Y:");
-                        ui.add(egui::DragValue::new(&mut self.callout_box_y));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Width:");
-                        ui.add(egui::DragValue::new(&mut self.callout_box_w).range(40.0..=600.0));
-                        ui.label("Height:");
-                        ui.add(egui::DragValue::new(&mut self.callout_box_h).range(20.0..=300.0));
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("Arrow Target X:");
-                        ui.add(egui::DragValue::new(&mut self.callout_leader_x));
-                        ui.label("Y:");
-                        ui.add(egui::DragValue::new(&mut self.callout_leader_y));
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("Elbow / Knee X:");
-                        ui.add(egui::DragValue::new(&mut self.callout_knee_x));
-                        ui.label("Y:");
-                        ui.add(egui::DragValue::new(&mut self.callout_knee_y));
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("Border & Line Color:");
-                        ui.color_edit_button_rgb(&mut self.callout_border_color);
-                    });
-
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button(format!("{} Insert Callout", egui_phosphor::regular::CHAT_CIRCLE_TEXT)).clicked() {
-                            apply_callout = true;
-                            close = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            close = true;
-                        }
-                    });
+                ui.horizontal(|ui| {
+                    ui.label("Callout Text:");
                 });
+                ui.text_edit_multiline(&mut self.callout_text_input);
+                ui.separator();
+
+                ui.horizontal(|ui| {
+                    ui.label("Box Position X:");
+                    ui.add(egui::DragValue::new(&mut self.callout_box_x));
+                    ui.label("Y:");
+                    ui.add(egui::DragValue::new(&mut self.callout_box_y));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Width:");
+                    ui.add(egui::DragValue::new(&mut self.callout_box_w).range(40.0..=600.0));
+                    ui.label("Height:");
+                    ui.add(egui::DragValue::new(&mut self.callout_box_h).range(20.0..=300.0));
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Arrow Target X:");
+                    ui.add(egui::DragValue::new(&mut self.callout_leader_x));
+                    ui.label("Y:");
+                    ui.add(egui::DragValue::new(&mut self.callout_leader_y));
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Elbow / Knee X:");
+                    ui.add(egui::DragValue::new(&mut self.callout_knee_x));
+                    ui.label("Y:");
+                    ui.add(egui::DragValue::new(&mut self.callout_knee_y));
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Border & Line Color:");
+                    ui.color_edit_button_rgb(&mut self.callout_border_color);
+                });
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(format!(
+                            "{} Insert Callout",
+                            egui_phosphor::regular::CHAT_CIRCLE_TEXT
+                        ))
+                        .clicked()
+                    {
+                        apply_callout = true;
+                        close = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
 
             if apply_callout {
                 let config = CalloutConfig {
@@ -15907,51 +17141,58 @@ impl RavPdfApp {
             let mut close = false;
             let mut apply_typewriter = false;
 
-            egui::Window::new(format!("{} Typewriter Annotation", egui_phosphor::regular::KEYBOARD))
-                .collapsible(false)
-                .resizable(true)
-                .default_width(380.0)
-                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.label(
-                        RichText::new("Place text directly onto page at coordinates:").small(),
-                    );
-                    ui.add_space(4.0);
+            egui::Window::new(format!(
+                "{} Typewriter Annotation",
+                egui_phosphor::regular::KEYBOARD
+            ))
+            .collapsible(false)
+            .resizable(true)
+            .default_width(380.0)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(RichText::new("Place text directly onto page at coordinates:").small());
+                ui.add_space(4.0);
 
-                    ui.horizontal(|ui| {
-                        ui.label("Text:");
-                        ui.text_edit_singleline(&mut self.typewriter_text_input);
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("Position X:");
-                        ui.add(egui::DragValue::new(&mut self.typewriter_pos_x));
-                        ui.label("Y:");
-                        ui.add(egui::DragValue::new(&mut self.typewriter_pos_y));
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("Font Size:");
-                        ui.add(
-                            egui::DragValue::new(&mut self.typewriter_font_size)
-                                .range(6.0..=72.0)
-                                .suffix(" pt"),
-                        );
-                        ui.label("Color:");
-                        ui.color_edit_button_rgb(&mut self.typewriter_color);
-                    });
-
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button(format!("{} Add Typewritten Text", egui_phosphor::regular::KEYBOARD)).clicked() {
-                            apply_typewriter = true;
-                            close = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            close = true;
-                        }
-                    });
+                ui.horizontal(|ui| {
+                    ui.label("Text:");
+                    ui.text_edit_singleline(&mut self.typewriter_text_input);
                 });
+
+                ui.horizontal(|ui| {
+                    ui.label("Position X:");
+                    ui.add(egui::DragValue::new(&mut self.typewriter_pos_x));
+                    ui.label("Y:");
+                    ui.add(egui::DragValue::new(&mut self.typewriter_pos_y));
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Font Size:");
+                    ui.add(
+                        egui::DragValue::new(&mut self.typewriter_font_size)
+                            .range(6.0..=72.0)
+                            .suffix(" pt"),
+                    );
+                    ui.label("Color:");
+                    ui.color_edit_button_rgb(&mut self.typewriter_color);
+                });
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(format!(
+                            "{} Add Typewritten Text",
+                            egui_phosphor::regular::KEYBOARD
+                        ))
+                        .clicked()
+                    {
+                        apply_typewriter = true;
+                        close = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
 
             if apply_typewriter {
                 let config = TypewriterConfig {
@@ -16000,73 +17241,113 @@ impl RavPdfApp {
                 let subtype_str = sel.annot_type.subtype_name().to_string();
                 let rect_coords = sel.rect;
 
-                egui::Window::new(format!("{} Annotation Properties", egui_phosphor::regular::NOTE))
-                    .collapsible(true)
-                    .resizable(true)
-                    .default_size([300.0, 320.0])
-                    .show(ctx, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("Type: {}", subtype_str)).strong());
-                            ui.label(format!("(Page {})", page_idx + 1));
-                        });
-                        ui.label(format!(
-                            "Rect: [{:.1}, {:.1}, {:.1}, {:.1}]",
-                            rect_coords[0], rect_coords[1], rect_coords[2], rect_coords[3]
-                        ));
-                        ui.separator();
-
-                        ui.label("Author / User (T):");
-                        ui.text_edit_singleline(&mut self.annot_inspector_author);
-
-                        ui.label("Contents / Note Text:");
-                        ui.text_edit_multiline(&mut self.annot_inspector_contents);
-
-                        if ui.button(format!("{} Apply Text & Author", egui_phosphor::regular::FLOPPY_DISK)).clicked() {
-                            apply_contents = true;
-                        }
-
-                        ui.separator();
-                        ui.label("Color & Opacity:");
-                        ui.horizontal(|ui| {
-                            ui.color_edit_button_rgb(&mut self.annot_inspector_color);
-                            ui.label("Color");
-                        });
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::Slider::new(&mut self.annot_inspector_opacity, 0.05..=1.0)
-                                    .text("Opacity"),
-                            );
-                        });
-
-                        if ui.button(format!("{} Apply Color & Opacity", egui_phosphor::regular::PENCIL_SIMPLE)).clicked() {
-                            apply_color = true;
-                        }
-
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            if ui.button(format!("{} Toggle Lock", egui_phosphor::regular::LOCK)).clicked() {
-                                toggle_lock = true;
-                            }
-                            if ui
-                                .button(
-                                    RichText::new(format!("{} Delete Annotation", egui_phosphor::regular::TRASH))
-                                        .color(Color32::from_rgb(239, 68, 68)),
-                                )
-                                .clicked()
-                            {
-                                delete_requested = true;
-                            }
-                            if ui.button("Close").clicked() {
-                                close = true;
-                            }
-                        });
+                egui::Window::new(format!(
+                    "{} Annotation Properties",
+                    egui_phosphor::regular::NOTE
+                ))
+                .collapsible(true)
+                .resizable(true)
+                .default_size([300.0, 320.0])
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("Type: {}", subtype_str)).strong());
+                        ui.label(format!("(Page {})", page_idx + 1));
                     });
+                    ui.label(format!(
+                        "Rect: [{:.1}, {:.1}, {:.1}, {:.1}]",
+                        rect_coords[0], rect_coords[1], rect_coords[2], rect_coords[3]
+                    ));
+                    ui.separator();
+
+                    ui.label("Author / User (T):");
+                    ui.text_edit_singleline(&mut self.annot_inspector_author);
+
+                    ui.label("Contents / Note Text:");
+                    ui.text_edit_multiline(&mut self.annot_inspector_contents);
+
+                    if ui
+                        .button(format!(
+                            "{} Apply Text & Author",
+                            egui_phosphor::regular::FLOPPY_DISK
+                        ))
+                        .clicked()
+                    {
+                        apply_contents = true;
+                    }
+
+                    ui.separator();
+                    ui.label("Color & Opacity:");
+                    ui.horizontal(|ui| {
+                        ui.color_edit_button_rgb(&mut self.annot_inspector_color);
+                        ui.label("Color");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Slider::new(&mut self.annot_inspector_opacity, 0.05..=1.0)
+                                .text("Opacity"),
+                        );
+                    });
+
+                    if ui
+                        .button(format!(
+                            "{} Apply Color & Opacity",
+                            egui_phosphor::regular::PENCIL_SIMPLE
+                        ))
+                        .clicked()
+                    {
+                        apply_color = true;
+                    }
+
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(format!("{} Toggle Lock", egui_phosphor::regular::LOCK))
+                            .clicked()
+                        {
+                            toggle_lock = true;
+                        }
+                        if ui
+                            .button(
+                                RichText::new(format!(
+                                    "{} Delete Annotation",
+                                    egui_phosphor::regular::TRASH
+                                ))
+                                .color(Color32::from_rgb(239, 68, 68)),
+                            )
+                            .clicked()
+                        {
+                            delete_requested = true;
+                        }
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                });
 
                 if toggle_lock {
                     if let Some(tab) = self.active_tab_mut() {
-                        let _ = set_annotation_locked(&mut tab.doc, annot_id, true);
-                        tab.is_modified = true;
-                        self.status_message = "Toggled annotation lock flag".into();
+                        let currently_locked = tab
+                            .doc
+                            .objects
+                            .get(&annot_id)
+                            .and_then(|o| o.as_dict())
+                            .and_then(|d| d.get_i64("F"))
+                            .map(|f| (f & 128) != 0)
+                            .unwrap_or(false);
+                        let new_locked = !currently_locked;
+                        match set_annotation_locked(&mut tab.doc, annot_id, new_locked) {
+                            Ok(()) => {
+                                tab.is_modified = true;
+                                self.status_message = if new_locked {
+                                    "Annotation locked".into()
+                                } else {
+                                    "Annotation unlocked".into()
+                                };
+                            }
+                            Err(e) => {
+                                self.status_message = format!("Failed to toggle lock: {}", e);
+                            }
+                        }
                     }
                 } else if delete_requested {
                     if let Some(tab) = self.active_tab_mut() {
@@ -16131,106 +17412,118 @@ impl RavPdfApp {
                 let field_type_name = sel.field_type.ft_name().to_string();
                 let rect_coords = sel.rect;
 
-                egui::Window::new(format!("{} Form Field Properties", egui_phosphor::regular::NOTE_PENCIL))
-                    .collapsible(true)
-                    .resizable(true)
-                    .default_size([340.0, 420.0])
-                    .show(ctx, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("Type: {}", field_type_name)).strong());
-                            ui.label(format!(
-                                "(Page {}, ID: {}:{})",
-                                page_idx + 1,
-                                field_id.number,
-                                field_id.generation
-                            ));
-                        });
+                egui::Window::new(format!(
+                    "{} Form Field Properties",
+                    egui_phosphor::regular::NOTE_PENCIL
+                ))
+                .collapsible(true)
+                .resizable(true)
+                .default_size([340.0, 420.0])
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("Type: {}", field_type_name)).strong());
                         ui.label(format!(
-                            "Rect: [{:.1}, {:.1}, {:.1}, {:.1}] ({} × {})",
-                            rect_coords[0],
-                            rect_coords[1],
-                            rect_coords[2],
-                            rect_coords[3],
-                            (rect_coords[2] - rect_coords[0]).abs() as i32,
-                            (rect_coords[3] - rect_coords[1]).abs() as i32,
+                            "(Page {}, ID: {}:{})",
+                            page_idx + 1,
+                            field_id.number,
+                            field_id.generation
                         ));
-                        ui.separator();
-
-                        ui.label(RichText::new("General Properties").strong());
-                        ui.horizontal(|ui| {
-                            ui.label("Field Name (/T):");
-                            ui.text_edit_singleline(&mut self.form_field_inspector_name);
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Tooltip (/TU):");
-                            ui.text_edit_singleline(&mut self.form_field_inspector_tooltip);
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Default Value (/DV):");
-                            ui.text_edit_singleline(&mut self.form_field_inspector_default_val);
-                        });
-
-                        ui.separator();
-                        ui.label(RichText::new("Appearance").strong());
-                        ui.horizontal(|ui| {
-                            ui.label("Font Size:");
-                            ui.add(
-                                egui::Slider::new(
-                                    &mut self.form_field_inspector_font_size,
-                                    6.0..=72.0,
-                                )
-                                .suffix(" pt"),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            ui.color_edit_button_rgb(&mut self.form_field_inspector_color);
-                            ui.label("Text Color (/DA)");
-                        });
-
-                        ui.separator();
-                        ui.label(RichText::new("Field Flags").strong());
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut self.form_field_inspector_readonly, "Read-Only");
-                            ui.checkbox(&mut self.form_field_inspector_required, "Required");
-                        });
-
-                        if sel.field_type == FormFieldType::Signature {
-                            ui.separator();
-                            if ui
-                                .button(
-                                    RichText::new(format!("{} Digitally Sign This Document Now...", egui_phosphor::regular::SIGNATURE))
-                                        .color(Color32::from_rgb(59, 130, 246))
-                                        .strong(),
-                                )
-                                .clicked()
-                            {
-                                self.sig_field_name = self.form_field_inspector_name.clone();
-                                self.sig_target_page = page_idx;
-                                self.sig_mode_idx = 0;
-                                self.show_add_signature_dialog = true;
-                                close = true;
-                            }
-                        }
-
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            if ui.button(format!("{} Apply Properties", egui_phosphor::regular::FLOPPY_DISK)).clicked() {
-                                apply_props = true;
-                            }
-                            if ui
-                                .button(
-                                    RichText::new(format!("{} Delete Field", egui_phosphor::regular::TRASH))
-                                        .color(Color32::from_rgb(239, 68, 68)),
-                                )
-                                .clicked()
-                            {
-                                delete_field = true;
-                            }
-                            if ui.button("Close").clicked() {
-                                close = true;
-                            }
-                        });
                     });
+                    ui.label(format!(
+                        "Rect: [{:.1}, {:.1}, {:.1}, {:.1}] ({} × {})",
+                        rect_coords[0],
+                        rect_coords[1],
+                        rect_coords[2],
+                        rect_coords[3],
+                        (rect_coords[2] - rect_coords[0]).abs() as i32,
+                        (rect_coords[3] - rect_coords[1]).abs() as i32,
+                    ));
+                    ui.separator();
+
+                    ui.label(RichText::new("General Properties").strong());
+                    ui.horizontal(|ui| {
+                        ui.label("Field Name (/T):");
+                        ui.text_edit_singleline(&mut self.form_field_inspector_name);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Tooltip (/TU):");
+                        ui.text_edit_singleline(&mut self.form_field_inspector_tooltip);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Default Value (/DV):");
+                        ui.text_edit_singleline(&mut self.form_field_inspector_default_val);
+                    });
+
+                    ui.separator();
+                    ui.label(RichText::new("Appearance").strong());
+                    ui.horizontal(|ui| {
+                        ui.label("Font Size:");
+                        ui.add(
+                            egui::Slider::new(&mut self.form_field_inspector_font_size, 6.0..=72.0)
+                                .suffix(" pt"),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.color_edit_button_rgb(&mut self.form_field_inspector_color);
+                        ui.label("Text Color (/DA)");
+                    });
+
+                    ui.separator();
+                    ui.label(RichText::new("Field Flags").strong());
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.form_field_inspector_readonly, "Read-Only");
+                        ui.checkbox(&mut self.form_field_inspector_required, "Required");
+                    });
+
+                    if sel.field_type == FormFieldType::Signature {
+                        ui.separator();
+                        if ui
+                            .button(
+                                RichText::new(format!(
+                                    "{} Digitally Sign This Document Now...",
+                                    egui_phosphor::regular::SIGNATURE
+                                ))
+                                .color(Color32::from_rgb(59, 130, 246))
+                                .strong(),
+                            )
+                            .clicked()
+                        {
+                            self.sig_field_name = self.form_field_inspector_name.clone();
+                            self.sig_target_page = page_idx;
+                            self.sig_mode_idx = 0;
+                            self.show_add_signature_dialog = true;
+                            close = true;
+                        }
+                    }
+
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(format!(
+                                "{} Apply Properties",
+                                egui_phosphor::regular::FLOPPY_DISK
+                            ))
+                            .clicked()
+                        {
+                            apply_props = true;
+                        }
+                        if ui
+                            .button(
+                                RichText::new(format!(
+                                    "{} Delete Field",
+                                    egui_phosphor::regular::TRASH
+                                ))
+                                .color(Color32::from_rgb(239, 68, 68)),
+                            )
+                            .clicked()
+                        {
+                            delete_field = true;
+                        }
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                });
 
                 if delete_field {
                     if let Some(tab) = self.active_tab_mut() {
@@ -16367,8 +17660,7 @@ impl RavPdfApp {
                         Ok(num) => {
                             tab.is_modified = true;
                             tab.invalidate_render();
-                            self.status_message =
-                                format!("Permanently burned {} redactions", num);
+                            self.status_message = format!("Permanently burned {} redactions", num);
                             self.marked_redactions.clear();
                         }
                         Err(e) => {
@@ -16460,8 +17752,7 @@ impl RavPdfApp {
                         Ok(rep) => {
                             tab.is_modified = true;
                             tab.invalidate_render();
-                            self.status_message =
-                                "Document sanitized successfully".into();
+                            self.status_message = "Document sanitized successfully".into();
                             self.sanitize_report = Some(rep);
                         }
                         Err(e) => {
@@ -16673,7 +17964,13 @@ impl RavPdfApp {
                     ui.add_space(4.0);
 
                     ui.horizontal(|ui| {
-                        if ui.button(format!("{} Export from Current Document", egui_phosphor::regular::DOWNLOAD_SIMPLE)).clicked() {
+                        if ui
+                            .button(format!(
+                                "{} Export from Current Document",
+                                egui_phosphor::regular::DOWNLOAD_SIMPLE
+                            ))
+                            .clicked()
+                        {
                             if let Some(tab) = self.active_tab() {
                                 match ravpdf_annot::export_annotations_to_xfdf(&tab.doc) {
                                     Ok(xml) => {
@@ -16686,7 +17983,13 @@ impl RavPdfApp {
                                 }
                             }
                         }
-                        if ui.button(format!("{} Copy to Clipboard", egui_phosphor::regular::COPY)).clicked() {
+                        if ui
+                            .button(format!(
+                                "{} Copy to Clipboard",
+                                egui_phosphor::regular::COPY
+                            ))
+                            .clicked()
+                        {
                             ctx.output_mut(|o| o.copied_text = self.xfdf_buffer.clone());
                             self.status_message = "Copied XFDF to clipboard".into();
                         }
@@ -16707,9 +18010,12 @@ impl RavPdfApp {
                     ui.horizontal(|ui| {
                         if ui
                             .button(
-                                RichText::new(format!("{} Import Annotations", egui_phosphor::regular::UPLOAD_SIMPLE))
-                                    .strong()
-                                    .color(Color32::from_rgb(37, 99, 235)),
+                                RichText::new(format!(
+                                    "{} Import Annotations",
+                                    egui_phosphor::regular::UPLOAD_SIMPLE
+                                ))
+                                .strong()
+                                .color(Color32::from_rgb(37, 99, 235)),
                             )
                             .clicked()
                         {
@@ -16759,11 +18065,13 @@ impl RavPdfApp {
                 .show(ctx, |ui| {
                     ui.label(self.current_language.tr("recovery_prompt"));
                     ui.add_space(8.0);
-                    egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
-                        for path in &self.recovery_files {
-                            ui.monospace(path.display().to_string());
-                        }
-                    });
+                    egui::ScrollArea::vertical()
+                        .max_height(120.0)
+                        .show(ui, |ui| {
+                            for path in &self.recovery_files {
+                                ui.monospace(path.display().to_string());
+                            }
+                        });
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if ui
@@ -16890,7 +18198,8 @@ impl RavPdfApp {
                         if self.save_tab(idx) {
                             self.close_tab(idx);
                             if self.pending_close_all {
-                                if let Some(next_idx) = self.tabs.iter().position(|t| t.is_modified) {
+                                if let Some(next_idx) = self.tabs.iter().position(|t| t.is_modified)
+                                {
                                     self.pending_close_tab_idx = Some(next_idx);
                                 } else {
                                     self.show_unsaved_changes_dialog = false;
@@ -16946,6 +18255,13 @@ impl RavPdfApp {
 }
 
 impl eframe::App for RavPdfApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.app_prefs.theme_dark = self.dark_theme;
+        if let Some(cfg_path) = prefs::config_file_path() {
+            let _ = self.app_prefs.save_to_path(&cfg_path);
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Enforce window title header strictly as "RAV PDF"
         ctx.send_viewport_cmd(egui::ViewportCommand::Title("RAV PDF".to_string()));
@@ -16969,7 +18285,6 @@ impl eframe::App for RavPdfApp {
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
                 {
                     self.open_file(path);
-                    break;
                 }
             }
         }
@@ -17028,8 +18343,10 @@ fn setup_custom_theme(ctx: &egui::Context, dark: bool) {
         let rounding = egui::Rounding::same(5.0);
 
         visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(30, 30, 34);
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(48, 48, 56));
-        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(228, 228, 231));
+        visuals.widgets.noninteractive.bg_stroke =
+            Stroke::new(1.0_f32, Color32::from_rgb(48, 48, 56));
+        visuals.widgets.noninteractive.fg_stroke =
+            Stroke::new(1.0_f32, Color32::from_rgb(228, 228, 231));
         visuals.widgets.noninteractive.rounding = rounding;
 
         visuals.widgets.inactive.bg_fill = Color32::from_rgb(39, 39, 44);
@@ -17068,8 +18385,10 @@ fn setup_custom_theme(ctx: &egui::Context, dark: bool) {
         let rounding = egui::Rounding::same(5.0);
 
         visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(248, 250, 252);
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(226, 232, 240));
-        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(30, 41, 59));
+        visuals.widgets.noninteractive.bg_stroke =
+            Stroke::new(1.0_f32, Color32::from_rgb(226, 232, 240));
+        visuals.widgets.noninteractive.fg_stroke =
+            Stroke::new(1.0_f32, Color32::from_rgb(30, 41, 59));
         visuals.widgets.noninteractive.rounding = rounding;
 
         visuals.widgets.inactive.bg_fill = Color32::from_rgb(255, 255, 255);
@@ -17104,7 +18423,6 @@ fn setup_custom_theme(ctx: &egui::Context, dark: bool) {
     ctx.set_style(style);
 }
 
-
 fn main() -> eframe::Result<()> {
     tracing_subscriber::fmt::init();
 
@@ -17118,17 +18436,18 @@ fn main() -> eframe::Result<()> {
         }
     }
 
-    let icon_data = if let Ok(img) = image::load_from_memory(include_bytes!("../../../assets/logo.png")) {
-        let rgba = img.into_rgba8();
-        let (width, height) = rgba.dimensions();
-        Some(std::sync::Arc::new(egui::IconData {
-            rgba: rgba.into_raw(),
-            width,
-            height,
-        }))
-    } else {
-        None
-    };
+    let icon_data =
+        if let Ok(img) = image::load_from_memory(include_bytes!("../../../assets/logo.png")) {
+            let rgba = img.into_rgba8();
+            let (width, height) = rgba.dimensions();
+            Some(std::sync::Arc::new(egui::IconData {
+                rgba: rgba.into_raw(),
+                width,
+                height,
+            }))
+        } else {
+            None
+        };
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("RAV PDF")

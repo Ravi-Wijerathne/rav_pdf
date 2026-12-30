@@ -57,6 +57,19 @@ impl CheckboxStyle {
             CheckboxStyle::Star => "H",
         }
     }
+
+    /// Parses a ZapfDingbats character from `/MK /CA` back into a `CheckboxStyle`.
+    pub fn from_zapf_char(s: &str) -> Option<Self> {
+        match s {
+            "4" => Some(CheckboxStyle::Check),
+            "l" => Some(CheckboxStyle::Circle),
+            "8" => Some(CheckboxStyle::Cross),
+            "u" => Some(CheckboxStyle::Diamond),
+            "n" => Some(CheckboxStyle::Square),
+            "H" => Some(CheckboxStyle::Star),
+            _ => None,
+        }
+    }
 }
 
 /// 2D / 1D Barcode symbologies for interactive barcode fields (FR-11.1.8).
@@ -66,6 +79,25 @@ pub enum BarcodeSymbology {
     QrCode,
     Code128,
     Pdf417,
+}
+
+impl BarcodeSymbology {
+    pub fn as_pdf_name(&self) -> &'static str {
+        match self {
+            Self::QrCode => "QrCode",
+            Self::Code128 => "Code128",
+            Self::Pdf417 => "Pdf417",
+        }
+    }
+
+    pub fn from_pdf_name(name: &str) -> Option<Self> {
+        match name {
+            "QrCode" => Some(Self::QrCode),
+            "Code128" => Some(Self::Code128),
+            "Pdf417" => Some(Self::Pdf417),
+            _ => None,
+        }
+    }
 }
 
 /// An interactive AcroForm field representation (FR-11.1, FR-11.2).
@@ -570,10 +602,18 @@ impl FormField {
                 mk.insert("CA", PdfString::from_str(label));
                 has_mk = true;
             }
+        } else if self.field_type == FormFieldType::Checkbox
+            || self.field_type == FormFieldType::Radio
+        {
+            mk.insert("CA", PdfString::from_str(self.check_style.zapf_char()));
+            has_mk = true;
         }
         if has_mk {
             dict.insert("MK", Object::Dictionary(mk));
         }
+
+        // Widget Annotation Flags (/F): Bit 3 (4) = Print
+        dict.insert("F", 4i64);
 
         // Tooltip (/TU)
         if let Some(ref tu) = self.tooltip {
@@ -583,6 +623,13 @@ impl FormField {
         // Max Length (/MaxLen)
         if let Some(max_len) = self.max_len {
             dict.insert("MaxLen", max_len as i64);
+        }
+
+        // Persist barcode symbology marker for appearance regeneration (FR-11.1.8)
+        if self.field_type == FormFieldType::Barcode {
+            if let Some(sym) = self.barcode_symbology {
+                dict.insert("RavPdfBarcodeSymbology", PdfName::new(sym.as_pdf_name()));
+            }
         }
 
         // Additional Actions (/AA: validation, calculation, format scripts)
@@ -684,16 +731,46 @@ impl FormField {
             }
         }
 
-        let rect_arr = dict.get_array("Rect")?;
-        if rect_arr.len() < 4 {
+        let rect = if let Some(rect_arr) = dict.get_array("Rect") {
+            if rect_arr.len() < 4 {
+                return None;
+            }
+            [
+                rect_arr[0].as_f64()?,
+                rect_arr[1].as_f64()?,
+                rect_arr[2].as_f64()?,
+                rect_arr[3].as_f64()?,
+            ]
+        } else if dict.get_array("Kids").is_some() {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
             return None;
-        }
-        let rect = [
-            rect_arr[0].as_f64()?,
-            rect_arr[1].as_f64()?,
-            rect_arr[2].as_f64()?,
-            rect_arr[3].as_f64()?,
-        ];
+        };
+
+        // Parse /DA (font name, size, color)
+        let (da_font, da_size, da_color) = dict
+            .get_str("DA")
+            .map(|da| parse_da_string(&da))
+            .unwrap_or((None, None, None));
+
+        // Parse /MK (border color, background color, checkbox/radio symbol)
+        let mk_dict = dict.get_dict("MK");
+        let border_color = mk_dict.and_then(|mk| parse_mk_color(mk, "BC"));
+        let background_color = mk_dict.and_then(|mk| parse_mk_color(mk, "BG"));
+        let default_check_style = if field_type == FormFieldType::Radio {
+            CheckboxStyle::Circle
+        } else {
+            CheckboxStyle::Check
+        };
+        let check_style =
+            if field_type == FormFieldType::Checkbox || field_type == FormFieldType::Radio {
+                mk_dict
+                    .and_then(|mk| mk.get_str("CA"))
+                    .and_then(|s| CheckboxStyle::from_zapf_char(&s))
+                    .unwrap_or(default_check_style)
+            } else {
+                default_check_style
+            };
 
         // Parse scripts from /AA
         let mut validation_script = None;
@@ -712,6 +789,15 @@ impl FormField {
             }
         }
 
+        let barcode_symbology = dict
+            .get_name("RavPdfBarcodeSymbology")
+            .and_then(BarcodeSymbology::from_pdf_name);
+        let field_type = if barcode_symbology.is_some() {
+            FormFieldType::Barcode
+        } else {
+            field_type
+        };
+
         Some(Self {
             id: Some(id),
             field_type,
@@ -726,23 +812,246 @@ impl FormField {
             multiline,
             password,
             rich_text,
-            check_style: CheckboxStyle::Check,
+            check_style,
             radio_group: None,
             radio_export_value: None,
             is_multiselect,
-            barcode_symbology: None,
+            barcode_symbology,
             tooltip,
             max_len,
-            font_name: Some("Helv".into()),
-            font_size: Some(12.0),
-            text_color: Some([0.0, 0.0, 0.0]),
-            border_color: None,
-            background_color: None,
+            font_name: da_font.or_else(|| Some("Helv".into())),
+            font_size: da_size.or(Some(12.0)),
+            text_color: da_color.or(Some([0.0, 0.0, 0.0])),
+            border_color,
+            background_color,
             validation_script,
             calculation_script,
             format_script,
         })
     }
+}
+
+fn parse_da_string(da: &str) -> (Option<String>, Option<f32>, Option<[f32; 3]>) {
+    let tokens: Vec<&str> = da.split_whitespace().collect();
+    let mut font_name = None;
+    let mut font_size = None;
+    let mut color = None;
+
+    for (i, &tok) in tokens.iter().enumerate() {
+        match tok {
+            "Tf" if i >= 2 => {
+                if let Some(name) = tokens[i - 2].strip_prefix('/') {
+                    font_name = Some(name.to_string());
+                }
+                if let Ok(sz) = tokens[i - 1].parse::<f32>() {
+                    font_size = Some(sz);
+                }
+            }
+            "g" if i >= 1 => {
+                if let Ok(gray) = tokens[i - 1].parse::<f32>() {
+                    color = Some([gray, gray, gray]);
+                }
+            }
+            "rg" if i >= 3 => {
+                if let (Ok(r), Ok(g), Ok(b)) = (
+                    tokens[i - 3].parse::<f32>(),
+                    tokens[i - 2].parse::<f32>(),
+                    tokens[i - 1].parse::<f32>(),
+                ) {
+                    color = Some([r, g, b]);
+                }
+            }
+            "k" if i >= 4 => {
+                if let (Ok(c), Ok(m), Ok(y), Ok(k)) = (
+                    tokens[i - 4].parse::<f32>(),
+                    tokens[i - 3].parse::<f32>(),
+                    tokens[i - 2].parse::<f32>(),
+                    tokens[i - 1].parse::<f32>(),
+                ) {
+                    color = Some([
+                        (1.0 - c) * (1.0 - k),
+                        (1.0 - m) * (1.0 - k),
+                        (1.0 - y) * (1.0 - k),
+                    ]);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    (font_name, font_size, color)
+}
+
+fn parse_mk_color(mk: &PdfDictionary, key: &str) -> Option<[f32; 3]> {
+    let arr = mk.get_array(key)?;
+    match arr.len() {
+        1 => {
+            let g = arr[0].as_f64()? as f32;
+            Some([g, g, g])
+        }
+        3 => Some([
+            arr[0].as_f64()? as f32,
+            arr[1].as_f64()? as f32,
+            arr[2].as_f64()? as f32,
+        ]),
+        4 => {
+            let c = arr[0].as_f64()? as f32;
+            let m = arr[1].as_f64()? as f32;
+            let y = arr[2].as_f64()? as f32;
+            let k = arr[3].as_f64()? as f32;
+            Some([
+                (1.0 - c) * (1.0 - k),
+                (1.0 - m) * (1.0 - k),
+                (1.0 - y) * (1.0 - k),
+            ])
+        }
+        _ => None,
+    }
+}
+
+fn format_da_string(font: &str, size: f32, color: [f32; 3]) -> String {
+    if (color[0] - color[1]).abs() < 1e-4 && (color[1] - color[2]).abs() < 1e-4 {
+        format!("/{} {:.1} Tf {:.2} g", font, size, color[0])
+    } else {
+        format!(
+            "/{} {:.1} Tf {:.2} {:.2} {:.2} rg",
+            font, size, color[0], color[1], color[2]
+        )
+    }
+}
+
+fn find_radio_group_parent(doc: &PdfDocument, group_name: &str) -> Option<ObjectId> {
+    let fields = doc.catalog()?.get_dict("AcroForm")?.get_array("Fields")?;
+    for item in fields {
+        if let Some(id) = item.as_reference() {
+            if let Some(dict) = doc.objects.get(&id).and_then(Object::as_dict) {
+                let is_radio = dict.get_name("FT") == Some("Btn")
+                    && (dict.get_i64("Ff").unwrap_or(0) & (1 << 15)) != 0;
+                if is_radio && dict.get_str("T").as_deref() == Some(group_name) {
+                    return Some(id);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn build_radio_child_widget(
+    field: &FormField,
+    parent_id: ObjectId,
+    page_id: ObjectId,
+    selected_value: &str,
+) -> PdfDictionary {
+    let mut widget = PdfDictionary::new();
+    widget.insert("Type", PdfName::new("Annot"));
+    widget.insert("Subtype", PdfName::new("Widget"));
+    widget.insert("Parent", parent_id);
+    widget.insert("P", page_id);
+    widget.insert(
+        "Rect",
+        vec![
+            Object::Real(field.rect[0]),
+            Object::Real(field.rect[1]),
+            Object::Real(field.rect[2]),
+            Object::Real(field.rect[3]),
+        ],
+    );
+    widget.insert("AS", PdfName::new(selected_value));
+    widget.insert("F", 4i64);
+
+    let mut mk = PdfDictionary::new();
+    mk.insert("CA", PdfString::from_str(field.check_style.zapf_char()));
+    if let Some(bc) = field.border_color {
+        mk.insert(
+            "BC",
+            vec![
+                Object::Real(bc[0] as f64),
+                Object::Real(bc[1] as f64),
+                Object::Real(bc[2] as f64),
+            ],
+        );
+    }
+    if let Some(bg) = field.background_color {
+        mk.insert(
+            "BG",
+            vec![
+                Object::Real(bg[0] as f64),
+                Object::Real(bg[1] as f64),
+                Object::Real(bg[2] as f64),
+            ],
+        );
+    }
+    widget.insert("MK", Object::Dictionary(mk));
+    widget
+}
+
+/// Returns whether the widget annotation `/F` Hidden flag (bit 2, value 2) is set (FR-11.2.6).
+pub fn is_form_field_hidden(doc: &PdfDocument, field_id: ObjectId) -> bool {
+    let Some(dict) = doc.objects.get(&field_id).and_then(Object::as_dict) else {
+        return false;
+    };
+    if let Some(flags) = dict.get_i64("F") {
+        return (flags & 2) != 0;
+    }
+    if let Some(kids) = dict.get_array("Kids") {
+        let kid_ids: Vec<ObjectId> = kids.iter().filter_map(Object::as_reference).collect();
+        if !kid_ids.is_empty() {
+            return kid_ids.iter().all(|kid_id| {
+                doc.objects
+                    .get(kid_id)
+                    .and_then(Object::as_dict)
+                    .and_then(|d| d.get_i64("F"))
+                    .is_some_and(|f| (f & 2) != 0)
+            });
+        }
+    }
+    false
+}
+
+/// Sets or clears the widget annotation `/F` Hidden flag (bit 2, value 2), preserving other flags (FR-11.2.6).
+pub fn set_form_field_hidden(
+    doc: &mut PdfDocument,
+    field_id: ObjectId,
+    hidden: bool,
+) -> Result<()> {
+    let kid_ids = {
+        let dict = doc
+            .objects
+            .get_mut(&field_id)
+            .and_then(Object::as_dict_mut)
+            .ok_or(PdfError::ObjectNotFound(
+                field_id.number,
+                field_id.generation,
+            ))?;
+        let mut flags = dict.get_i64("F").unwrap_or(4);
+        if hidden {
+            flags |= 2;
+        } else {
+            flags &= !2;
+        }
+        dict.insert("F", flags);
+        dict.get_array("Kids")
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Object::as_reference)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+
+    for kid_id in kid_ids {
+        if let Some(kid_dict) = doc.objects.get_mut(&kid_id).and_then(Object::as_dict_mut) {
+            let mut flags = kid_dict.get_i64("F").unwrap_or(4);
+            if hidden {
+                flags |= 2;
+            } else {
+                flags &= !2;
+            }
+            kid_dict.insert("F", flags);
+        }
+    }
+
+    Ok(())
 }
 
 /// Adds a form field to a specific page and registers it in the document AcroForm dictionary.
@@ -756,10 +1065,160 @@ pub fn add_form_field(
         .get(page_index)
         .ok_or_else(|| PdfError::InvalidStructure(format!("Page {} out of range", page_index)))?;
 
+    // ISO 32000-1 Section 12.7.4.2.4: Attach radio widgets in the same group under one parent's /Kids
+    if field.field_type == FormFieldType::Radio {
+        if let Some(ref group_name) = field.radio_group {
+            if let Some(parent_id) = find_radio_group_parent(doc, group_name) {
+                let selected_value = field.value.as_deref().unwrap_or("Off");
+                let is_selected = selected_value != "Off";
+                let has_kids = doc
+                    .objects
+                    .get(&parent_id)
+                    .and_then(Object::as_dict)
+                    .is_some_and(|d| d.get_array("Kids").is_some());
+
+                let mut existing_kids: Vec<ObjectId> = if has_kids {
+                    doc.objects
+                        .get(&parent_id)
+                        .and_then(Object::as_dict)
+                        .and_then(|d| d.get_array("Kids"))
+                        .map(|arr| arr.iter().filter_map(Object::as_reference).collect())
+                        .unwrap_or_default()
+                } else {
+                    // Promote the initial merged radio widget into a parent + first child widget
+                    let first_child_id = doc.next_object_id();
+                    let (mut first_child, first_page_ref) = {
+                        let parent_dict = doc
+                            .objects
+                            .get_mut(&parent_id)
+                            .and_then(Object::as_dict_mut)
+                            .ok_or(PdfError::ObjectNotFound(
+                                parent_id.number,
+                                parent_id.generation,
+                            ))?;
+                        let mut child = PdfDictionary::new();
+                        child.insert("Type", PdfName::new("Annot"));
+                        child.insert("Subtype", PdfName::new("Widget"));
+                        child.insert("Parent", parent_id);
+                        let p_ref = parent_dict.get_ref("P");
+                        for key in ["Rect", "P", "AS", "MK", "AP", "BS", "F"] {
+                            if let Some(val) = parent_dict.map.remove(&PdfName::new(key)) {
+                                child.insert(key, val);
+                            }
+                        }
+                        if !child.contains_key("F") {
+                            child.insert("F", 4i64);
+                        }
+                        parent_dict.remove("Subtype");
+                        (child, p_ref)
+                    };
+                    if !first_child.contains_key("AS") {
+                        first_child.insert("AS", PdfName::new("Off"));
+                    }
+                    doc.objects
+                        .insert(first_child_id, Object::Dictionary(first_child));
+
+                    // Replace parent_id with first_child_id in the original page's /Annots
+                    let pages_to_scan = if let Some(pid) = first_page_ref {
+                        vec![pid]
+                    } else {
+                        page_ids.clone()
+                    };
+                    for pid in pages_to_scan {
+                        if let Some(pd) = doc.objects.get_mut(&pid).and_then(Object::as_dict_mut) {
+                            if let Some(annots) = pd.get_array_mut("Annots") {
+                                for item in annots.iter_mut() {
+                                    if item.as_reference() == Some(parent_id) {
+                                        *item = Object::Reference(first_child_id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    vec![first_child_id]
+                };
+
+                let new_child_id = doc.next_object_id();
+                let new_child_dict =
+                    build_radio_child_widget(field, parent_id, page_id, selected_value);
+                doc.objects
+                    .insert(new_child_id, Object::Dictionary(new_child_dict));
+
+                if is_selected {
+                    for &sibling_id in &existing_kids {
+                        if let Some(sib) = doc
+                            .objects
+                            .get_mut(&sibling_id)
+                            .and_then(Object::as_dict_mut)
+                        {
+                            sib.insert("AS", PdfName::new("Off"));
+                        }
+                    }
+                }
+
+                existing_kids.push(new_child_id);
+                if let Some(parent_dict) = doc
+                    .objects
+                    .get_mut(&parent_id)
+                    .and_then(Object::as_dict_mut)
+                {
+                    parent_dict.insert(
+                        "Kids",
+                        Object::Array(existing_kids.into_iter().map(Object::Reference).collect()),
+                    );
+                    if is_selected {
+                        parent_dict.insert("V", PdfName::new(selected_value));
+                    }
+                }
+
+                // Attach new child widget to the target page's /Annots
+                let page_dict = doc
+                    .objects
+                    .get_mut(&page_id)
+                    .and_then(Object::as_dict_mut)
+                    .ok_or_else(|| PdfError::InvalidStructure("Expected page dictionary".into()))?;
+                let annots = page_dict
+                    .map
+                    .entry(PdfName::new("Annots"))
+                    .or_insert_with(|| Object::Array(Vec::new()));
+                if let Object::Array(arr) = annots {
+                    arr.push(Object::Reference(new_child_id));
+                }
+
+                return Ok(new_child_id);
+            }
+        }
+    }
+
     let field_id = doc.next_object_id();
-    let widget_dict = field.to_widget_dictionary(page_id);
+    let mut widget_dict = field.to_widget_dictionary(page_id);
+    // Generate vector barcode /AP /N appearance stream for QrCode and Code128 (FR-11.1.8)
+    let barcode_ap_stream = if field.field_type == FormFieldType::Barcode {
+        if let (Some(sym), Some(val)) = (
+            field.barcode_symbology,
+            field.value.as_deref().filter(|s| !s.is_empty()),
+        ) {
+            let w = (field.rect[2] - field.rect[0]).abs();
+            let h = (field.rect[3] - field.rect[1]).abs();
+            crate::barcode::generate_barcode_appearance(sym, val, w, h).ok()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     doc.objects
-        .insert(field_id, Object::Dictionary(widget_dict));
+        .insert(field_id, Object::Dictionary(widget_dict.clone()));
+    if let Some(ap_stream) = barcode_ap_stream {
+        let ap_id = doc.next_object_id();
+        doc.objects.insert(ap_id, Object::Stream(ap_stream));
+        let mut ap_dict = PdfDictionary::new();
+        ap_dict.insert("N", Object::Reference(ap_id));
+        widget_dict.insert("AP", Object::Dictionary(ap_dict));
+        doc.objects
+            .insert(field_id, Object::Dictionary(widget_dict));
+    }
 
     // 1. Add to page /Annots
     let page_obj = doc
@@ -833,7 +1292,44 @@ pub fn get_form_fields(doc: &PdfDocument) -> Result<Vec<FormField>> {
             for item in arr {
                 if let Some(field_id) = item.as_reference() {
                     if let Some(f_dict) = doc.objects.get(&field_id).and_then(Object::as_dict) {
-                        if let Some(field) = FormField::from_dictionary(field_id, f_dict) {
+                        if let Some(mut field) = FormField::from_dictionary(field_id, f_dict) {
+                            // Fill Rect and check_style from first kid widget when parent omits them
+                            if let Some(first_kid_id) = f_dict
+                                .get_array("Kids")
+                                .and_then(|kids| kids.first())
+                                .and_then(Object::as_reference)
+                            {
+                                if let Some(kid_dict) =
+                                    doc.objects.get(&first_kid_id).and_then(Object::as_dict)
+                                {
+                                    if !f_dict.contains_key("Rect") {
+                                        if let Some(ra) = kid_dict.get_array("Rect") {
+                                            if ra.len() >= 4 {
+                                                if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
+                                                    ra[0].as_f64(),
+                                                    ra[1].as_f64(),
+                                                    ra[2].as_f64(),
+                                                    ra[3].as_f64(),
+                                                ) {
+                                                    field.rect = [x0, y0, x1, y1];
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !f_dict.contains_key("MK")
+                                        && (field.field_type == FormFieldType::Checkbox
+                                            || field.field_type == FormFieldType::Radio)
+                                    {
+                                        if let Some(cs) = kid_dict
+                                            .get_dict("MK")
+                                            .and_then(|mk| mk.get_str("CA"))
+                                            .and_then(|s| CheckboxStyle::from_zapf_char(&s))
+                                        {
+                                            field.check_style = cs;
+                                        }
+                                    }
+                                }
+                            }
                             fields.push(field);
                         }
                     }
@@ -864,7 +1360,38 @@ pub fn get_page_form_fields(doc: &PdfDocument, page_index: usize) -> Result<Vec<
             if let Some(ref_id) = item.as_reference() {
                 if let Some(dict) = doc.objects.get(&ref_id).and_then(Object::as_dict) {
                     if dict.get_name("Subtype") == Some("Widget") {
-                        if let Some(field) = FormField::from_dictionary(ref_id, dict) {
+                        let resolved = if !dict.contains_key("FT") {
+                            if let Some(parent_dict) = dict
+                                .get_ref("Parent")
+                                .and_then(|pid| doc.objects.get(&pid))
+                                .and_then(Object::as_dict)
+                            {
+                                let mut merged = dict.clone();
+                                for key in
+                                    ["FT", "T", "Ff", "DV", "DA", "TU", "AA", "Opt", "MaxLen"]
+                                {
+                                    if !merged.contains_key(key) {
+                                        if let Some(val) = parent_dict.get(key) {
+                                            merged.insert(key, val.clone());
+                                        }
+                                    }
+                                }
+                                if !merged.contains_key("V") {
+                                    if let Some(as_val) = dict.get("AS") {
+                                        merged.insert("V", as_val.clone());
+                                    } else if let Some(v_val) = parent_dict.get("V") {
+                                        merged.insert("V", v_val.clone());
+                                    }
+                                }
+                                Some(merged)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        let effective = resolved.as_ref().unwrap_or(dict);
+                        if let Some(field) = FormField::from_dictionary(ref_id, effective) {
                             fields.push(field);
                         }
                     }
@@ -878,23 +1405,54 @@ pub fn get_page_form_fields(doc: &PdfDocument, page_index: usize) -> Result<Vec<
 
 /// Updates the value of an existing interactive form field conforming to ISO 32000-1 Section 12.7.4.3.
 pub fn set_form_field_value(doc: &mut PdfDocument, field_id: ObjectId, value: &str) -> Result<()> {
-    let field_obj = doc
-        .objects
-        .get_mut(&field_id)
-        .ok_or(PdfError::ObjectNotFound(
-            field_id.number,
-            field_id.generation,
-        ))?;
-    let field_dict = field_obj
-        .as_dict_mut()
-        .ok_or_else(|| PdfError::InvalidStructure("Expected field dictionary".into()))?;
+    let barcode_info = {
+        let field_obj = doc
+            .objects
+            .get_mut(&field_id)
+            .ok_or(PdfError::ObjectNotFound(
+                field_id.number,
+                field_id.generation,
+            ))?;
+        let field_dict = field_obj
+            .as_dict_mut()
+            .ok_or_else(|| PdfError::InvalidStructure("Expected field dictionary".into()))?;
 
-    let ft = field_dict.get_name("FT").unwrap_or("Tx");
-    if ft == "Btn" {
-        field_dict.insert("V", PdfName::new(value));
-        field_dict.insert("AS", PdfName::new(value));
-    } else {
-        field_dict.insert("V", PdfString::from_str(value));
+        let ft = field_dict.get_name("FT").unwrap_or("Tx");
+        if ft == "Btn" {
+            field_dict.insert("V", PdfName::new(value));
+            field_dict.insert("AS", PdfName::new(value));
+        } else {
+            field_dict.insert("V", PdfString::from_str(value));
+        }
+
+        let sym = field_dict
+            .get_name("RavPdfBarcodeSymbology")
+            .and_then(BarcodeSymbology::from_pdf_name);
+        let dims = field_dict.get_array("Rect").and_then(|arr| {
+            if arr.len() >= 4 {
+                Some((
+                    (arr[2].as_f64()? - arr[0].as_f64()?).abs(),
+                    (arr[3].as_f64()? - arr[1].as_f64()?).abs(),
+                ))
+            } else {
+                None
+            }
+        });
+        sym.zip(dims)
+    };
+
+    if let Some((sym, (w, h))) = barcode_info {
+        if !value.is_empty() {
+            if let Ok(ap_stream) = crate::barcode::generate_barcode_appearance(sym, value, w, h) {
+                let ap_id = doc.next_object_id();
+                doc.objects.insert(ap_id, Object::Stream(ap_stream));
+                if let Some(fd) = doc.objects.get_mut(&field_id).and_then(Object::as_dict_mut) {
+                    let mut ap_dict = PdfDictionary::new();
+                    ap_dict.insert("N", Object::Reference(ap_id));
+                    fd.insert("AP", Object::Dictionary(ap_dict));
+                }
+            }
+        }
     }
 
     Ok(())
@@ -1030,19 +1588,154 @@ pub fn update_form_field_properties(
     }
     field_dict.insert("Ff", flags);
 
-    // Appearance DA string:
+    // Appearance DA string: preserve existing font, size, and color unless overridden
     if font_size.is_some() || text_color.is_some() {
-        let size = font_size.unwrap_or(12.0);
-        let da_str = if let Some(tc) = text_color {
-            format!(
-                "/Helv {:.1} Tf {:.2} {:.2} {:.2} rg",
-                size, tc[0], tc[1], tc[2]
-            )
-        } else {
-            format!("/Helv {:.1} Tf 0 g", size)
-        };
+        let (existing_font, existing_size, existing_color) = field_dict
+            .get_str("DA")
+            .map(|da| parse_da_string(&da))
+            .unwrap_or((None, None, None));
+        let font = existing_font.unwrap_or_else(|| "Helv".to_string());
+        let size = font_size.or(existing_size).unwrap_or(12.0);
+        let color = text_color.or(existing_color).unwrap_or([0.0, 0.0, 0.0]);
+        let da_str = format_da_string(&font, size, color);
         field_dict.insert("DA", PdfString::from_str(&da_str));
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_checkbox_style_da_and_mk_roundtrip() {
+        let mut doc = PdfDocument::new();
+        doc.add_blank_page(612.0, 792.0);
+
+        let mut cb = FormField::new_checkbox("Approve", [50.0, 50.0, 70.0, 70.0], true);
+        cb.check_style = CheckboxStyle::Diamond;
+        cb.font_name = Some("Cour".into());
+        cb.font_size = Some(15.0);
+        cb.text_color = Some([0.2, 0.4, 0.6]);
+        cb.border_color = Some([0.1, 0.2, 0.3]);
+        cb.background_color = Some([0.9, 0.9, 0.8]);
+
+        let cb_id = add_form_field(&mut doc, 0, &cb).expect("add checkbox");
+        let loaded = get_form_fields(&doc).expect("get fields");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].check_style, CheckboxStyle::Diamond);
+        assert_eq!(loaded[0].font_name.as_deref(), Some("Cour"));
+        assert_eq!(loaded[0].font_size, Some(15.0));
+        let tc = loaded[0].text_color.unwrap();
+        assert!(
+            (tc[0] - 0.2).abs() < 0.02 && (tc[1] - 0.4).abs() < 0.02 && (tc[2] - 0.6).abs() < 0.02
+        );
+        let bc = loaded[0].border_color.unwrap();
+        assert!(
+            (bc[0] - 0.1).abs() < 0.02 && (bc[1] - 0.2).abs() < 0.02 && (bc[2] - 0.3).abs() < 0.02
+        );
+        let bg = loaded[0].background_color.unwrap();
+        assert!(
+            (bg[0] - 0.9).abs() < 0.02 && (bg[1] - 0.9).abs() < 0.02 && (bg[2] - 0.8).abs() < 0.02
+        );
+
+        // Update only font_size and verify font & color are preserved
+        update_form_field_properties(
+            &mut doc,
+            cb_id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(18.0),
+        )
+        .expect("update font_size only");
+        let updated = get_form_fields(&doc).expect("get updated");
+        assert_eq!(updated[0].font_name.as_deref(), Some("Cour"));
+        assert_eq!(updated[0].font_size, Some(18.0));
+        let utc = updated[0].text_color.unwrap();
+        assert!(
+            (utc[0] - 0.2).abs() < 0.02
+                && (utc[1] - 0.4).abs() < 0.02
+                && (utc[2] - 0.6).abs() < 0.02
+        );
+    }
+
+    #[test]
+    fn test_radio_group_kids_and_hidden_flag() {
+        let mut doc = PdfDocument::new();
+        doc.add_blank_page(612.0, 792.0);
+
+        let r1 = FormField::new_radio_button("Plan", "Basic", [50.0, 100.0, 70.0, 120.0], true);
+        let r2 = FormField::new_radio_button("Plan", "Pro", [50.0, 70.0, 70.0, 90.0], true);
+        let r3 = FormField::new_radio_button("Plan", "Enterprise", [50.0, 40.0, 70.0, 60.0], false);
+
+        let _id1 = add_form_field(&mut doc, 0, &r1).expect("add r1");
+        let _id2 = add_form_field(&mut doc, 0, &r2).expect("add r2");
+        let _id3 = add_form_field(&mut doc, 0, &r3).expect("add r3");
+
+        // AcroForm /Fields should have exactly 1 parent radio group with 3 /Kids
+        let fields = get_form_fields(&doc).expect("get fields");
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].name, "Plan");
+        assert_eq!(fields[0].field_type, FormFieldType::Radio);
+        assert_eq!(fields[0].value.as_deref(), Some("Pro"));
+
+        let parent_id = fields[0].id.unwrap();
+        let kid_ids: Vec<ObjectId> = doc
+            .objects
+            .get(&parent_id)
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get_array("Kids")
+            .expect("kids array")
+            .iter()
+            .map(|k| k.as_reference().unwrap())
+            .collect();
+        assert_eq!(kid_ids.len(), 3);
+
+        // Mutual exclusivity: only r2 should have /AS /Pro
+        let kid0 = doc.objects.get(&kid_ids[0]).unwrap().as_dict().unwrap();
+        let kid1 = doc.objects.get(&kid_ids[1]).unwrap().as_dict().unwrap();
+        let kid2 = doc.objects.get(&kid_ids[2]).unwrap().as_dict().unwrap();
+        assert_eq!(kid0.get_name("AS"), Some("Off"));
+        assert_eq!(kid1.get_name("AS"), Some("Pro"));
+        assert_eq!(kid2.get_name("AS"), Some("Off"));
+
+        // Page fields should still list all 3 radio widgets inheriting group name and type
+        let page_fields = get_page_form_fields(&doc, 0).expect("page fields");
+        assert_eq!(page_fields.len(), 3);
+        assert!(page_fields
+            .iter()
+            .all(|f| f.name == "Plan" && f.field_type == FormFieldType::Radio));
+
+        // Hidden flag toggle preserves Print flag (bit 3 = 4)
+        assert!(!is_form_field_hidden(&doc, parent_id));
+        set_form_field_hidden(&mut doc, parent_id, true).expect("hide");
+        assert!(is_form_field_hidden(&doc, parent_id));
+        assert_eq!(
+            doc.objects
+                .get(&kid_ids[0])
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .get_i64("F"),
+            Some(6)
+        );
+        set_form_field_hidden(&mut doc, parent_id, false).expect("show");
+        assert!(!is_form_field_hidden(&doc, parent_id));
+        assert_eq!(
+            doc.objects
+                .get(&kid_ids[0])
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .get_i64("F"),
+            Some(4)
+        );
+    }
 }

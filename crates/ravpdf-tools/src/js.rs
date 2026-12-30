@@ -193,11 +193,20 @@ impl JsFormField {
     }
 }
 
+/// Default maximum loop iterations enforced inside the Boa JS sandbox (FR-12.10).
+pub const DEFAULT_JS_LOOP_LIMIT: u64 = 100_000;
+/// Default maximum call recursion depth enforced inside the Boa JS sandbox (FR-12.10).
+pub const DEFAULT_JS_RECURSION_LIMIT: usize = 128;
+
 /// JavaScript sandboxed execution context conforming to FR-12.1 - FR-12.11.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsExecutionContext {
     pub js_enabled: bool,
     pub sandbox_strict: bool,
+    #[serde(default = "default_js_loop_limit")]
+    pub max_loop_iterations: u64,
+    #[serde(default = "default_js_recursion_limit")]
+    pub max_recursion_depth: usize,
     pub num_pages: usize,
     pub page_num: usize,
     pub title: String,
@@ -220,11 +229,21 @@ impl Default for JsExecutionContext {
     }
 }
 
+fn default_js_loop_limit() -> u64 {
+    DEFAULT_JS_LOOP_LIMIT
+}
+
+fn default_js_recursion_limit() -> usize {
+    DEFAULT_JS_RECURSION_LIMIT
+}
+
 impl JsExecutionContext {
     pub fn new() -> Self {
         Self {
             js_enabled: true,
             sandbox_strict: true,
+            max_loop_iterations: DEFAULT_JS_LOOP_LIMIT,
+            max_recursion_depth: DEFAULT_JS_RECURSION_LIMIT,
             num_pages: 1,
             page_num: 0,
             title: String::new(),
@@ -295,7 +314,7 @@ impl JsExecutionContext {
         }
     }
 
-    /// Synchronize form fields from a `PdfDocument` into this execution context.
+    /// Synchronize form fields and `/AA` scripts (`C`, `F`, `V`) from a `PdfDocument` into this execution context.
     pub fn sync_from_document(&mut self, doc: &PdfDocument) -> Result<()> {
         self.num_pages = doc.page_count();
         let doc_fields = get_form_fields(doc)?;
@@ -307,6 +326,40 @@ impl JsExecutionContext {
             if let Some(def) = f.default_value {
                 js_f.default_value = JsValue::String(def);
             }
+            js_f.calculate_script = f.calculation_script;
+            js_f.format_script = f.format_script;
+            js_f.validate_script = f.validation_script;
+
+            // Resolve indirect /AA action dictionaries or streams if FormField::from_dictionary missed them
+            if let Some(field_id) = f.id {
+                if let Some(aa_dict) = doc
+                    .objects
+                    .get(&field_id)
+                    .and_then(Object::as_dict)
+                    .and_then(|d| d.get("AA"))
+                    .and_then(|o| doc.resolve(o))
+                    .and_then(Object::as_dict)
+                {
+                    let read_aa_js = |key: &str| -> Option<String> {
+                        let act = aa_dict.get(key).and_then(|o| doc.resolve(o))?.as_dict()?;
+                        if !matches!(act.get_name("S"), None | Some("JavaScript")) {
+                            return None;
+                        }
+                        let js_obj = act.get("JS")?;
+                        extract_js_text(doc, js_obj).ok()
+                    };
+                    if js_f.calculate_script.is_none() {
+                        js_f.calculate_script = read_aa_js("C");
+                    }
+                    if js_f.format_script.is_none() {
+                        js_f.format_script = read_aa_js("F");
+                    }
+                    if js_f.validate_script.is_none() {
+                        js_f.validate_script = read_aa_js("V");
+                    }
+                }
+            }
+
             self.register_field(js_f);
         }
         Ok(())
@@ -348,17 +401,69 @@ pub fn execute_script(ctx: &mut JsExecutionContext, script: &str) -> Result<JsVa
         validate_sandbox_safety(trimmed)?;
     }
 
-    // 2. Prepare Boa ECMAScript Context
+    // 2. Prepare Boa ECMAScript Context with runtime execution limits (FR-12.10)
     let mut boa_ctx = boa_engine::Context::default();
+    let limits = boa_ctx.runtime_limits_mut();
+    limits.set_loop_iteration_limit(ctx.max_loop_iterations);
+    limits.set_recursion_limit(ctx.max_recursion_depth);
 
-    // 3. Serialize initial state
+    // 3. Serialize initial state (JSON-escape all string metadata to prevent injection/syntax breaks)
     let fields_json = serde_json::to_string(&ctx.fields).unwrap_or_else(|_| "{}".to_string());
-    let prompt_responses_json = serde_json::to_string(&ctx.prompt_responses).unwrap_or_else(|_| "{}".to_string());
-    let event_val_json = serde_json::to_string(&ctx.event.value).unwrap_or_else(|_| "null".to_string());
+    let global_vars_json =
+        serde_json::to_string(&ctx.global_vars).unwrap_or_else(|_| "{}".to_string());
+    let prompt_responses_json =
+        serde_json::to_string(&ctx.prompt_responses).unwrap_or_else(|_| "{}".to_string());
+    let event_val_json =
+        serde_json::to_string(&ctx.event.value).unwrap_or_else(|_| "null".to_string());
+    let target_name_json =
+        serde_json::to_string(&ctx.event.target_name).unwrap_or_else(|_| "\"\"".to_string());
+    let change_json =
+        serde_json::to_string(&ctx.event.change).unwrap_or_else(|_| "\"\"".to_string());
+    let event_name_json =
+        serde_json::to_string(&ctx.event.name).unwrap_or_else(|_| "\"\"".to_string());
+    let event_type_json =
+        serde_json::to_string(&ctx.event.event_type).unwrap_or_else(|_| "\"\"".to_string());
+    let doc_title_json = serde_json::to_string(&ctx.title).unwrap_or_else(|_| "\"\"".to_string());
+    let doc_author_json = serde_json::to_string(&ctx.author).unwrap_or_else(|_| "\"\"".to_string());
+    let doc_subject_json =
+        serde_json::to_string(&ctx.subject).unwrap_or_else(|_| "\"\"".to_string());
 
     let preamble = format!(
-        r#"
+        r##"
+        function _unwrap_val(v) {{
+            if (v === "Undefined") return undefined;
+            if (v === "Null") return null;
+            if (v === null || v === undefined) return v;
+            if (typeof v === "object" && !Array.isArray(v)) {{
+                var keys = Object.keys(v);
+                if (keys.length === 1) {{
+                    var k = keys[0];
+                    if (k === "String") return v.String;
+                    if (k === "Number") return v.Number;
+                    if (k === "Boolean") return v.Boolean;
+                    if (k === "Array" && Array.isArray(v.Array)) return v.Array.map(_unwrap_val);
+                    if (k === "Object" && v.Object && typeof v.Object === "object") {{
+                        var out = {{}};
+                        for (var ok in v.Object) out[ok] = _unwrap_val(v.Object[ok]);
+                        return out;
+                    }}
+                }}
+            }}
+            return v;
+        }}
+
         var _rav_fields = {fields_json};
+        for (var _fk in _rav_fields) {{
+            if (_rav_fields[_fk]) {{
+                _rav_fields[_fk].value = _unwrap_val(_rav_fields[_fk].value);
+                _rav_fields[_fk].default_value = _unwrap_val(_rav_fields[_fk].default_value);
+            }}
+        }}
+        var _rav_global_raw = {global_vars_json};
+        var global = {{}};
+        for (var _gk in _rav_global_raw) {{
+            global[_gk] = _unwrap_val(_rav_global_raw[_gk]);
+        }}
         var _rav_prompt_responses = {prompt_responses_json};
         var _rav_logs = [];
         var _rav_alerts = [];
@@ -366,29 +471,55 @@ pub fn execute_script(ctx: &mut JsExecutionContext, script: &str) -> Result<JsVa
         var _rav_submissions = [];
         var _rav_mails = [];
 
-        function _unwrap_val(v) {{
-            if (v === null || v === undefined) return "";
-            if (typeof v === "object") {{
-                if ("String" in v) return v.String;
-                if ("Number" in v) return v.Number;
-                if ("Boolean" in v) return v.Boolean;
-                return "";
-            }}
-            return v;
-        }}
-
         var event = {{
-            value: {event_val_json},
-            target_name: "{target_name}",
-            change: "{change}",
+            value: _unwrap_val({event_val_json}),
+            target_name: {target_name_json},
+            change: {change_json},
             rc: {rc},
-            name: "{event_name}",
-            type: "{event_type}"
+            name: {event_name_json},
+            type: {event_type_json}
         }};
 
         var console = {{
             println: function(msg) {{ _rav_logs.push(String(msg)); }},
             clear: function() {{ _rav_logs.length = 0; }}
+        }};
+
+        var color = {{
+            black: "#000000",
+            white: "#FFFFFF",
+            red: "#FF0000",
+            green: "#00FF00",
+            blue: "#0000FF",
+            cyan: "#00FFFF",
+            magenta: "#FF00FF",
+            yellow: "#FFFF00",
+            gray: "#808080",
+            dkGray: "#808080",
+            ltGray: "#C0C0C0",
+            transparent: "transparent"
+        }};
+
+        var util = {{
+            printf: function(cFormat) {{
+                var args = Array.prototype.slice.call(arguments, 1);
+                var idx = 0;
+                return String(cFormat).replace(/%(?:\.(\d+))?([dfis%])/g, function(m, dec, spec) {{
+                    if (spec === "%") return "%";
+                    var val = idx < args.length ? args[idx++] : "";
+                    if (spec === "f") {{
+                        var n = parseFloat(val);
+                        if (isNaN(n)) n = 0;
+                        return dec !== undefined ? n.toFixed(parseInt(dec, 10)) : String(n);
+                    }}
+                    if (spec === "d" || spec === "i") {{
+                        var n = parseFloat(val);
+                        if (isNaN(n)) n = 0;
+                        return String(Math.trunc(n));
+                    }}
+                    return String(val);
+                }});
+            }}
         }};
 
         var app = {{
@@ -444,12 +575,33 @@ pub fn execute_script(ctx: &mut JsExecutionContext, script: &str) -> Result<JsVa
             return res;
         }}
 
+        function AFPercent_Format(nDec, nSepStyle) {{
+            var dec = typeof nDec === "number" ? nDec : 2;
+            var raw = _unwrap_val(event.value);
+            var num = parseFloat(raw);
+            if (isNaN(num)) num = 0.0;
+            var res = (num * 100.0).toFixed(dec) + "%";
+            event.value = res;
+            return res;
+        }}
+
+        function AFRange_Validate(bGreaterThan, nLower, bLessThan, nUpper) {{
+            var raw = _unwrap_val(event.value);
+            var val = parseFloat(raw);
+            if (isNaN(val)) val = 0.0;
+            var valid = true;
+            if (bGreaterThan && val < nLower) valid = false;
+            if (bLessThan && val > nUpper) valid = false;
+            event.rc = valid;
+            return valid;
+        }}
+
         var this_doc = {{
             numPages: {num_pages},
             pageNum: {page_num},
-            title: "{doc_title}",
-            author: "{doc_author}",
-            subject: "{doc_subject}",
+            title: {doc_title_json},
+            author: {doc_author_json},
+            subject: {doc_subject_json},
             getField: function(name) {{
                 var f = _rav_fields[name];
                 if (!f) return null;
@@ -487,12 +639,24 @@ pub fn execute_script(ctx: &mut JsExecutionContext, script: &str) -> Result<JsVa
         }};
 
         var getField = this_doc.getField.bind(this_doc);
+        globalThis.this_doc = this_doc;
         globalThis.getField = getField;
+        globalThis.resetForm = this_doc.resetForm.bind(this_doc);
+        globalThis.mailDoc = this_doc.mailDoc.bind(this_doc);
+        globalThis.submitForm = this_doc.submitForm.bind(this_doc);
+        globalThis.title = this_doc.title;
+        globalThis.author = this_doc.author;
+        globalThis.subject = this_doc.subject;
         globalThis.app = app;
         globalThis.event = event;
         globalThis.console = console;
+        globalThis.color = color;
+        globalThis.util = util;
+        globalThis.global = global;
         globalThis.AFSimple_Calculate = AFSimple_Calculate;
         globalThis.AFNumber_Format = AFNumber_Format;
+        globalThis.AFPercent_Format = AFPercent_Format;
+        globalThis.AFRange_Validate = AFRange_Validate;
         globalThis.numPages = this_doc.numPages;
         globalThis.pageNum = this_doc.pageNum;
 
@@ -513,20 +677,21 @@ pub fn execute_script(ctx: &mut JsExecutionContext, script: &str) -> Result<JsVa
                 }} catch(e) {{}}
             }})(_fn);
         }}
-    "#,
+    "##,
         fields_json = fields_json,
+        global_vars_json = global_vars_json,
         prompt_responses_json = prompt_responses_json,
         event_val_json = event_val_json,
-        target_name = ctx.event.target_name,
-        change = ctx.event.change,
+        target_name_json = target_name_json,
+        change_json = change_json,
         rc = ctx.event.rc,
-        event_name = ctx.event.name,
-        event_type = ctx.event.event_type,
+        event_name_json = event_name_json,
+        event_type_json = event_type_json,
         num_pages = ctx.num_pages,
         page_num = ctx.page_num,
-        doc_title = ctx.title,
-        doc_author = ctx.author,
-        doc_subject = ctx.subject,
+        doc_title_json = doc_title_json,
+        doc_author_json = doc_author_json,
+        doc_subject_json = doc_subject_json,
     );
 
     let setup_source = boa_engine::Source::from_bytes(preamble.as_bytes());
@@ -541,7 +706,7 @@ pub fn execute_script(ctx: &mut JsExecutionContext, script: &str) -> Result<JsVa
         Err(err) => {
             let err_str = format!("{:?}", err);
             if err_str.contains("return") {
-                let wrapped = format!("(function() {{\n{}\n}})()", trimmed);
+                let wrapped = format!("(function() {{\n{}\n}}).call(globalThis)", trimmed);
                 let wrapped_src = boa_engine::Source::from_bytes(wrapped.as_bytes());
                 boa_ctx
                     .eval(wrapped_src)
@@ -559,6 +724,7 @@ pub fn execute_script(ctx: &mut JsExecutionContext, script: &str) -> Result<JsVa
             event_rc: event.rc,
             event_change: event.change,
             fields: _rav_fields,
+            global: global,
             logs: _rav_logs,
             alerts: _rav_alerts,
             beeps: _rav_beeps,
@@ -598,13 +764,81 @@ pub fn execute_script(ctx: &mut JsExecutionContext, script: &str) -> Result<JsVa
                         .unwrap_or("Alert")
                         .to_string();
                     let icon = alert.get("icon").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                    let dt = alert.get("dialog_type").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                    let dt = alert
+                        .get("dialog_type")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as u32;
                     ctx.alerts.push(JsAlert {
                         message: msg,
                         title,
                         icon,
                         dialog_type: dt,
                     });
+                }
+            }
+            if let Some(submissions) = synced.get("submissions").and_then(|v| v.as_array()) {
+                for sub in submissions {
+                    let url = sub
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let fdf = sub.get("fdf").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let empty_fields = sub
+                        .get("empty_fields")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    ctx.submissions.push(JsSubmitFormAction {
+                        url,
+                        fdf,
+                        empty_fields,
+                    });
+                }
+            }
+            if let Some(mails) = synced.get("mails").and_then(|v| v.as_array()) {
+                for mail in mails {
+                    let interactive = mail
+                        .get("interactive")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let to = mail
+                        .get("to")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let cc = mail
+                        .get("cc")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let bcc = mail
+                        .get("bcc")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let subject = mail
+                        .get("subject")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let message = mail
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    ctx.mails.push(JsMailDocAction {
+                        interactive,
+                        to,
+                        cc,
+                        bcc,
+                        subject,
+                        message,
+                    });
+                }
+            }
+            if let Some(global_obj) = synced.get("global").and_then(|v| v.as_object()) {
+                for (k, v) in global_obj {
+                    ctx.global_vars.insert(k.clone(), json_to_js_value(v));
                 }
             }
             if let Some(rc) = synced.get("event_rc").and_then(|v| v.as_bool()) {
@@ -791,17 +1025,8 @@ fn split_assignment(stmt: &str) -> Option<(&str, &str)> {
         } else if b == b'=' && !in_single && !in_double && paren_depth == 0 {
             // Ensure not == or === or != or <= or >=
             let prev = if i > 0 { bytes[i - 1] } else { 0 };
-            let next = if i + 1 < bytes.len() {
-                bytes[i + 1]
-            } else {
-                0
-            };
-            if prev != b'='
-                && prev != b'!'
-                && prev != b'<'
-                && prev != b'>'
-                && next != b'='
-            {
+            let next = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
+            if prev != b'=' && prev != b'!' && prev != b'<' && prev != b'>' && next != b'=' {
                 return Some((&stmt[..i], &stmt[i + 1..]));
             }
         }
@@ -1291,7 +1516,11 @@ fn handle_function_call(
     if fn_name == "app.alert" {
         let msg = raw_args
             .first()
-            .map(|a| eval_expression(ctx, locals, a).unwrap_or(JsValue::Undefined).to_string_repr())
+            .map(|a| {
+                eval_expression(ctx, locals, a)
+                    .unwrap_or(JsValue::Undefined)
+                    .to_string_repr()
+            })
             .unwrap_or_default();
         let arg1_val = raw_args
             .get(1)
@@ -1341,11 +1570,19 @@ fn handle_function_call(
     if fn_name == "app.response" {
         let question = raw_args
             .first()
-            .map(|a| eval_expression(ctx, locals, a).unwrap_or(JsValue::Undefined).to_string_repr())
+            .map(|a| {
+                eval_expression(ctx, locals, a)
+                    .unwrap_or(JsValue::Undefined)
+                    .to_string_repr()
+            })
             .unwrap_or_default();
         let default_ans = raw_args
             .get(2)
-            .map(|a| eval_expression(ctx, locals, a).unwrap_or(JsValue::Undefined).to_string_repr())
+            .map(|a| {
+                eval_expression(ctx, locals, a)
+                    .unwrap_or(JsValue::Undefined)
+                    .to_string_repr()
+            })
             .unwrap_or_default();
         let response = ctx
             .prompt_responses
@@ -1359,7 +1596,11 @@ fn handle_function_call(
     if fn_name == "console.println" || fn_name == "console.log" {
         let msg = raw_args
             .first()
-            .map(|a| eval_expression(ctx, locals, a).unwrap_or(JsValue::Undefined).to_string_repr())
+            .map(|a| {
+                eval_expression(ctx, locals, a)
+                    .unwrap_or(JsValue::Undefined)
+                    .to_string_repr()
+            })
             .unwrap_or_default();
         ctx.console_println(msg);
         return Ok(Some(JsValue::Undefined));
@@ -1459,7 +1700,11 @@ fn handle_function_call(
     if fn_name == "AFSimple_Calculate" {
         let func_type = raw_args
             .first()
-            .map(|a| eval_expression(ctx, locals, a).unwrap_or(JsValue::Undefined).to_string_repr())
+            .map(|a| {
+                eval_expression(ctx, locals, a)
+                    .unwrap_or(JsValue::Undefined)
+                    .to_string_repr()
+            })
             .unwrap_or_else(|| "SUM".to_string());
 
         let field_names = if let Some(arg) = raw_args.get(1) {
@@ -1944,7 +2189,10 @@ pub fn get_document_javascript(doc: &PdfDocument) -> Result<Vec<(String, String)
         None => return Ok(scripts),
     };
 
-    let js_dict_obj = match names_dict.get("JavaScript").and_then(|obj| doc.resolve(obj)) {
+    let js_dict_obj = match names_dict
+        .get("JavaScript")
+        .and_then(|obj| doc.resolve(obj))
+    {
         Some(resolved) => resolved,
         None => return Ok(scripts),
     };
@@ -2003,7 +2251,10 @@ pub fn add_document_javascript(
         let nid = doc.next_object_id();
         let names_dict = PdfDictionary::new();
         doc.objects.insert(nid, Object::Dictionary(names_dict));
-        let catalog = doc.get_object_mut(doc.root_id).and_then(|o| o.as_dict_mut()).unwrap();
+        let catalog = doc
+            .get_object_mut(doc.root_id)
+            .and_then(|o| o.as_dict_mut())
+            .unwrap();
         catalog.insert("Names", nid);
         nid
     };
@@ -2021,7 +2272,10 @@ pub fn add_document_javascript(
         let mut js_tree = PdfDictionary::new();
         js_tree.insert("Names", vec![]);
         doc.objects.insert(jid, Object::Dictionary(js_tree));
-        let names_dict = doc.get_object_mut(names_id).and_then(|o| o.as_dict_mut()).unwrap();
+        let names_dict = doc
+            .get_object_mut(names_id)
+            .and_then(|o| o.as_dict_mut())
+            .unwrap();
         names_dict.insert("JavaScript", jid);
         jid
     };
@@ -2051,7 +2305,9 @@ fn extract_js_text(doc: &PdfDocument, js_obj: &Object) -> Result<String> {
             let data = st.decode().unwrap_or_else(|_| st.raw_data.clone());
             Ok(String::from_utf8_lossy(&data).to_string())
         }
-        _ => Err(anyhow!("Invalid JavaScript object representation in action")),
+        _ => Err(anyhow!(
+            "Invalid JavaScript object representation in action"
+        )),
     }
 }
 
@@ -2256,5 +2512,89 @@ mod tests {
         assert!(err.is_err());
         let err_msg = err.unwrap_err().to_string();
         assert!(err_msg.contains("JavaScript Sandbox Security Violation"));
+    }
+
+    #[test]
+    fn test_boa_doc_bindings_helpers_metadata_escape_and_field_preservation() {
+        let mut ctx = JsExecutionContext::new();
+        ctx.title = "Quote \"Title\"\nLine2\\End".to_string();
+        ctx.author = "A\"B".to_string();
+        ctx.subject = "S\t'1'".to_string();
+        ctx.event.target_name = "fld\"1".to_string();
+        ctx.event.change = "x\ny".to_string();
+        ctx.event.value = JsValue::Number(0.25);
+        ctx.register_field(JsFormField::new("untouched", "hello"));
+        ctx.register_field(JsFormField::new("score", "50"));
+
+        let script = r#"
+            global.note = this_doc.title + "|" + color.red + "|" + util.printf("%.2f", 3.14159);
+            this.submitForm("https://example.com/submit", true, false);
+            this_doc.mailDoc(true, "a@example.com", "", "", this.author, this.subject);
+            AFPercent_Format(1, 0);
+        "#;
+        let res = execute_script(&mut ctx, script).expect("execute boa bindings");
+        assert_eq!(res, JsValue::String("25.0%".to_string()));
+        assert_eq!(
+            ctx.fields.get("untouched").map(|f| &f.value),
+            Some(&JsValue::String("hello".to_string()))
+        );
+        assert_eq!(
+            ctx.global_vars.get("note"),
+            Some(&JsValue::String(
+                "Quote \"Title\"\nLine2\\End|#FF0000|3.14".to_string()
+            ))
+        );
+        assert_eq!(ctx.submissions.len(), 1);
+        assert_eq!(ctx.submissions[0].url, "https://example.com/submit");
+        assert!(ctx.submissions[0].fdf);
+        assert_eq!(ctx.mails.len(), 1);
+        assert_eq!(ctx.mails[0].to, "a@example.com");
+        assert_eq!(ctx.mails[0].subject, "A\"B");
+        assert_eq!(ctx.mails[0].message, "S\t'1'");
+
+        // Range validation helper in Boa
+        ctx.event.value = JsValue::Number(150.0);
+        ctx.event.rc = true;
+        let valid = execute_script(&mut ctx, "AFRange_Validate(true, 0, true, 100);")
+            .expect("range validate");
+        assert_eq!(valid, JsValue::Boolean(false));
+        assert!(!ctx.event.rc);
+    }
+
+    #[test]
+    fn test_sync_from_document_loads_aa_scripts() {
+        let mut doc = PdfDocument::new();
+        doc.add_blank_page(612.0, 792.0);
+        let mut field = ravpdf_forms::FormField::new_text("total", [10.0, 10.0, 100.0, 30.0]);
+        field.calculation_script = Some("event.value = 42;".to_string());
+        field.format_script = Some("AFNumber_Format(2, 0, 0, '$', true);".to_string());
+        field.validation_script = Some("AFRange_Validate(true, 0, true, 100);".to_string());
+        ravpdf_forms::add_form_field(&mut doc, 0, &field).expect("add form field");
+
+        let mut ctx = JsExecutionContext::new();
+        ctx.sync_from_document(&doc).expect("sync from doc");
+        let js_field = ctx.get_field("total").expect("total field");
+        assert_eq!(
+            js_field.calculate_script.as_deref(),
+            Some("event.value = 42;")
+        );
+        assert_eq!(
+            js_field.format_script.as_deref(),
+            Some("AFNumber_Format(2, 0, 0, '$', true);")
+        );
+        assert_eq!(
+            js_field.validate_script.as_deref(),
+            Some("AFRange_Validate(true, 0, true, 100);")
+        );
+    }
+
+    #[test]
+    fn test_runtime_execution_limits_block_infinite_loop_and_recursion() {
+        let mut ctx = JsExecutionContext::new();
+        ctx.max_loop_iterations = 500;
+        ctx.max_recursion_depth = 32;
+
+        assert!(execute_script(&mut ctx, "while (true) {}").is_err());
+        assert!(execute_script(&mut ctx, "function f() { return f(); } f();").is_err());
     }
 }
