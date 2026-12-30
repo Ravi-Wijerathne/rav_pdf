@@ -14441,48 +14441,84 @@ impl RavPdfApp {
                     ui.horizontal(|ui| {
                         egui::ComboBox::from_id_salt("std_target_format")
                             .selected_text(match self.standards_format_idx {
-                                0 => "PDF/A-1b (ISO 19005-1:2005 Archival)",
-                                1 => "PDF/A-2b (ISO 19005-2:2011 Archival)",
-                                2 => "PDF/A-3b (ISO 19005-3:2012 Archival)",
-                                3 => "PDF/X-1a (ISO 15930-1:2001 Prepress CMYK)",
-                                4 => "PDF/X-3 (ISO 15930-3:2002 Prepress)",
-                                5 => "PDF/X-4 (ISO 15930-7:2010 Prepress)",
+                                0 => "PDF/A-1a (ISO 19005-1 Tagged Archival)",
+                                1 => "PDF/A-1b (ISO 19005-1:2005 Archival)",
+                                2 => "PDF/A-2a (ISO 19005-2 Tagged Archival)",
+                                3 => "PDF/A-2b (ISO 19005-2:2011 Archival)",
+                                4 => "PDF/A-2u (ISO 19005-2 Unicode Archival)",
+                                5 => "PDF/A-3a (ISO 19005-3 Tagged Archival)",
+                                6 => "PDF/A-3b (ISO 19005-3:2012 Archival)",
+                                7 => "PDF/A-4 (ISO 19005-4:2020 Archival)",
+                                8 => "PDF/X-1a (ISO 15930-1:2001 Prepress CMYK)",
+                                9 => "PDF/X-3 (ISO 15930-3:2002 Prepress)",
+                                10 => "PDF/X-4 (ISO 15930-7:2010 Prepress)",
+                                11 => "PDF/X-5 (ISO 15930-8:2010 Prepress)",
                                 _ => "PDF/E-1 (ISO 24517-1:2008 Engineering)",
                             })
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(
                                     &mut self.standards_format_idx,
                                     0,
-                                    "PDF/A-1b (ISO 19005-1:2005 Archival)",
+                                    "PDF/A-1a (ISO 19005-1 Tagged Archival)",
                                 );
                                 ui.selectable_value(
                                     &mut self.standards_format_idx,
                                     1,
-                                    "PDF/A-2b (ISO 19005-2:2011 Archival)",
+                                    "PDF/A-1b (ISO 19005-1:2005 Archival)",
                                 );
                                 ui.selectable_value(
                                     &mut self.standards_format_idx,
                                     2,
-                                    "PDF/A-3b (ISO 19005-3:2012 Archival)",
+                                    "PDF/A-2a (ISO 19005-2 Tagged Archival)",
                                 );
                                 ui.selectable_value(
                                     &mut self.standards_format_idx,
                                     3,
-                                    "PDF/X-1a (ISO 15930-1:2001 Prepress CMYK)",
+                                    "PDF/A-2b (ISO 19005-2:2011 Archival)",
                                 );
                                 ui.selectable_value(
                                     &mut self.standards_format_idx,
                                     4,
-                                    "PDF/X-3 (ISO 15930-3:2002 Prepress)",
+                                    "PDF/A-2u (ISO 19005-2 Unicode Archival)",
                                 );
                                 ui.selectable_value(
                                     &mut self.standards_format_idx,
                                     5,
-                                    "PDF/X-4 (ISO 15930-7:2010 Prepress)",
+                                    "PDF/A-3a (ISO 19005-3 Tagged Archival)",
                                 );
                                 ui.selectable_value(
                                     &mut self.standards_format_idx,
                                     6,
+                                    "PDF/A-3b (ISO 19005-3:2012 Archival)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.standards_format_idx,
+                                    7,
+                                    "PDF/A-4 (ISO 19005-4:2020 Archival)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.standards_format_idx,
+                                    8,
+                                    "PDF/X-1a (ISO 15930-1:2001 Prepress CMYK)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.standards_format_idx,
+                                    9,
+                                    "PDF/X-3 (ISO 15930-3:2002 Prepress)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.standards_format_idx,
+                                    10,
+                                    "PDF/X-4 (ISO 15930-7:2010 Prepress)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.standards_format_idx,
+                                    11,
+                                    "PDF/X-5 (ISO 15930-8:2010 Prepress)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.standards_format_idx,
+                                    12,
                                     "PDF/E-1 (ISO 24517-1:2008 Engineering)",
                                 );
                             });
@@ -14620,12 +14656,18 @@ impl RavPdfApp {
                 });
 
             let std_enum = match self.standards_format_idx {
-                0 => StandardFormat::PdfA1b,
-                1 => StandardFormat::PdfA2b,
-                2 => StandardFormat::PdfA3b,
-                3 => StandardFormat::PdfX1a,
-                4 => StandardFormat::PdfX3,
-                5 => StandardFormat::PdfX4,
+                0 => StandardFormat::PdfA1a,
+                1 => StandardFormat::PdfA1b,
+                2 => StandardFormat::PdfA2a,
+                3 => StandardFormat::PdfA2b,
+                4 => StandardFormat::PdfA2u,
+                5 => StandardFormat::PdfA3a,
+                6 => StandardFormat::PdfA3b,
+                7 => StandardFormat::PdfA4,
+                8 => StandardFormat::PdfX1a,
+                9 => StandardFormat::PdfX3,
+                10 => StandardFormat::PdfX4,
+                11 => StandardFormat::PdfX5,
                 _ => StandardFormat::PdfE1,
             };
 
@@ -14644,7 +14686,7 @@ impl RavPdfApp {
                     4 => StandardIccProfile::GRACoL2006,
                     5 => StandardIccProfile::JapanColor2001Coated,
                     _ => {
-                        if std_enum == StandardFormat::PdfX1a {
+                        if std_enum.is_pdf_x() {
                             StandardIccProfile::USWebCoatedSWOP
                         } else {
                             StandardIccProfile::SRgb

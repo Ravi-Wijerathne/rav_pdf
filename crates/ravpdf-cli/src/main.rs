@@ -5034,15 +5034,21 @@ fn main() -> Result<()> {
 
 fn parse_standard_format(s: &str) -> Result<StandardFormat> {
     match s.to_lowercase().replace(['-', '/'], "").as_str() {
+        "pdfa1a" | "a1a" => Ok(StandardFormat::PdfA1a),
         "pdfa1b" | "a1b" => Ok(StandardFormat::PdfA1b),
+        "pdfa2a" | "a2a" => Ok(StandardFormat::PdfA2a),
         "pdfa2b" | "a2b" => Ok(StandardFormat::PdfA2b),
+        "pdfa2u" | "a2u" => Ok(StandardFormat::PdfA2u),
+        "pdfa3a" | "a3a" => Ok(StandardFormat::PdfA3a),
         "pdfa3b" | "a3b" => Ok(StandardFormat::PdfA3b),
+        "pdfa4" | "a4" => Ok(StandardFormat::PdfA4),
         "pdfx1a" | "x1a" => Ok(StandardFormat::PdfX1a),
         "pdfx3" | "x3" => Ok(StandardFormat::PdfX3),
         "pdfx4" | "x4" => Ok(StandardFormat::PdfX4),
+        "pdfx5" | "x5" => Ok(StandardFormat::PdfX5),
         "pdfe1" | "e1" => Ok(StandardFormat::PdfE1),
         _ => Err(anyhow!(
-            "Unknown standard format '{}'. Expected one of: pdfa-1b, pdfa-2b, pdfa-3b, pdfx-1a, pdfx-3, pdfx-4, pdfe-1",
+            "Unknown standard format '{}'. Expected one of: pdfa-1a, pdfa-1b, pdfa-2a, pdfa-2b, pdfa-2u, pdfa-3a, pdfa-3b, pdfa-4, pdfx-1a, pdfx-3, pdfx-4, pdfx-5, pdfe-1",
             s
         )),
     }

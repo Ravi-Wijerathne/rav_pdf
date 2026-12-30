@@ -41,9 +41,11 @@ pub mod threed;
 pub mod watermark;
 
 pub use accessibility::{
-    audit_accessibility, fix_document_language, fix_document_title, fix_ensure_tagged_pdf,
-    fix_tab_order_to_structure, remediate_all_automatic, AccessibilityCategory,
-    AccessibilityReport, AccessibilityRule, AccessibilityStatus,
+    add_structure_element, audit_accessibility, fix_document_language, fix_document_title,
+    fix_ensure_tagged_pdf, fix_tab_order_to_structure, get_structure_tree, mark_image_as_artifact,
+    remediate_all_automatic, reorder_structure_children, set_element_language, set_figure_alt_text,
+    set_table_header_attributes, AccessibilityCategory, AccessibilityReport, AccessibilityRule,
+    AccessibilityStatus, StructElementInfo, StructureTag, TableScope, STANDARD_ROLE_MAP_TAGS,
 };
 pub use attachments::{add_attachment, get_attachments, remove_attachment, FileAttachment};
 pub use batch::{
@@ -89,7 +91,11 @@ pub use office::{
     export_pdf_to_docx, export_pdf_to_pptx, export_pdf_to_xlsx, import_docx_from_bytes,
     import_pptx_from_bytes, import_xlsx_from_bytes, OfficeImportOptions,
 };
-pub use optimize::{audit_space_usage, optimize_document, OptimizationStats, SpaceAudit};
+pub use optimize::{
+    audit_space_usage, optimize_document, optimize_document_to_bytes,
+    optimize_document_with_options, CleanUpOptions, DiscardObjectsOptions, DiscardUserDataOptions,
+    DownsampleMethod, ImageOptimizationOptions, OptimizationOptions, OptimizationStats, SpaceAudit,
+};
 pub use plugin::{
     ContextMenuTarget, MenuCategory, PluginContextMenuEntry, PluginHost, PluginInfo,
     PluginManifest, PluginMenuItem, PluginPermission, PluginRegistry, PluginToolbarButton,
@@ -138,7 +144,8 @@ pub use search::{
     find_and_replace_page, search_document, SearchMatch,
 };
 pub use standards::{
-    convert_to_standard, embed_standard_xmp_metadata, generate_standard_xmp,
+    convert_to_pdfa_and_pdfua, convert_to_standard, embed_standard_xmp_metadata,
+    generate_standard_xmp, generate_standard_xmp_with_pdf_ua, validate_pdfa_and_pdfua,
     validate_standard_compliance, StandardCheckResult, StandardConversionConfig,
     StandardConversionReport, StandardFormat, StandardValidationReport,
 };
