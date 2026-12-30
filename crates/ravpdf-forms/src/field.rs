@@ -736,16 +736,15 @@ impl FormField {
         } else {
             CheckboxStyle::Check
         };
-        let check_style = if field_type == FormFieldType::Checkbox
-            || field_type == FormFieldType::Radio
-        {
-            mk_dict
-                .and_then(|mk| mk.get_str("CA"))
-                .and_then(|s| CheckboxStyle::from_zapf_char(&s))
-                .unwrap_or(default_check_style)
-        } else {
-            default_check_style
-        };
+        let check_style =
+            if field_type == FormFieldType::Checkbox || field_type == FormFieldType::Radio {
+                mk_dict
+                    .and_then(|mk| mk.get_str("CA"))
+                    .and_then(|s| CheckboxStyle::from_zapf_char(&s))
+                    .unwrap_or(default_check_style)
+            } else {
+                default_check_style
+            };
 
         // Parse scripts from /AA
         let mut validation_script = None;
@@ -834,7 +833,11 @@ fn parse_da_string(da: &str) -> (Option<String>, Option<f32>, Option<[f32; 3]>) 
                     tokens[i - 2].parse::<f32>(),
                     tokens[i - 1].parse::<f32>(),
                 ) {
-                    color = Some([(1.0 - c) * (1.0 - k), (1.0 - m) * (1.0 - k), (1.0 - y) * (1.0 - k)]);
+                    color = Some([
+                        (1.0 - c) * (1.0 - k),
+                        (1.0 - m) * (1.0 - k),
+                        (1.0 - y) * (1.0 - k),
+                    ]);
                 }
             }
             _ => {}
@@ -861,7 +864,11 @@ fn parse_mk_color(mk: &PdfDictionary, key: &str) -> Option<[f32; 3]> {
             let m = arr[1].as_f64()? as f32;
             let y = arr[2].as_f64()? as f32;
             let k = arr[3].as_f64()? as f32;
-            Some([(1.0 - c) * (1.0 - k), (1.0 - m) * (1.0 - k), (1.0 - y) * (1.0 - k)])
+            Some([
+                (1.0 - c) * (1.0 - k),
+                (1.0 - m) * (1.0 - k),
+                (1.0 - y) * (1.0 - k),
+            ])
         }
         _ => None,
     }
@@ -879,10 +886,7 @@ fn format_da_string(font: &str, size: f32, color: [f32; 3]) -> String {
 }
 
 fn find_radio_group_parent(doc: &PdfDocument, group_name: &str) -> Option<ObjectId> {
-    let fields = doc
-        .catalog()?
-        .get_dict("AcroForm")?
-        .get_array("Fields")?;
+    let fields = doc.catalog()?.get_dict("AcroForm")?.get_array("Fields")?;
     for item in fields {
         if let Some(id) = item.as_reference() {
             if let Some(dict) = doc.objects.get(&id).and_then(Object::as_dict) {
@@ -970,7 +974,11 @@ pub fn is_form_field_hidden(doc: &PdfDocument, field_id: ObjectId) -> bool {
 }
 
 /// Sets or clears the widget annotation `/F` Hidden flag (bit 2, value 2), preserving other flags (FR-11.2.6).
-pub fn set_form_field_hidden(doc: &mut PdfDocument, field_id: ObjectId, hidden: bool) -> Result<()> {
+pub fn set_form_field_hidden(
+    doc: &mut PdfDocument,
+    field_id: ObjectId,
+    hidden: bool,
+) -> Result<()> {
     let kid_ids = {
         let dict = doc
             .objects
@@ -988,7 +996,11 @@ pub fn set_form_field_hidden(doc: &mut PdfDocument, field_id: ObjectId, hidden: 
         }
         dict.insert("F", flags);
         dict.get_array("Kids")
-            .map(|arr| arr.iter().filter_map(Object::as_reference).collect::<Vec<_>>())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Object::as_reference)
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default()
     };
 
@@ -1296,9 +1308,9 @@ pub fn get_page_form_fields(doc: &PdfDocument, page_index: usize) -> Result<Vec<
                                 .and_then(Object::as_dict)
                             {
                                 let mut merged = dict.clone();
-                                for key in [
-                                    "FT", "T", "Ff", "DV", "DA", "TU", "AA", "Opt", "MaxLen",
-                                ] {
+                                for key in
+                                    ["FT", "T", "Ff", "DV", "DA", "TU", "AA", "Opt", "MaxLen"]
+                                {
                                     if !merged.contains_key(key) {
                                         if let Some(val) = parent_dict.get(key) {
                                             merged.insert(key, val.clone());
@@ -1526,20 +1538,40 @@ mod tests {
         assert_eq!(loaded[0].font_name.as_deref(), Some("Cour"));
         assert_eq!(loaded[0].font_size, Some(15.0));
         let tc = loaded[0].text_color.unwrap();
-        assert!((tc[0] - 0.2).abs() < 0.02 && (tc[1] - 0.4).abs() < 0.02 && (tc[2] - 0.6).abs() < 0.02);
+        assert!(
+            (tc[0] - 0.2).abs() < 0.02 && (tc[1] - 0.4).abs() < 0.02 && (tc[2] - 0.6).abs() < 0.02
+        );
         let bc = loaded[0].border_color.unwrap();
-        assert!((bc[0] - 0.1).abs() < 0.02 && (bc[1] - 0.2).abs() < 0.02 && (bc[2] - 0.3).abs() < 0.02);
+        assert!(
+            (bc[0] - 0.1).abs() < 0.02 && (bc[1] - 0.2).abs() < 0.02 && (bc[2] - 0.3).abs() < 0.02
+        );
         let bg = loaded[0].background_color.unwrap();
-        assert!((bg[0] - 0.9).abs() < 0.02 && (bg[1] - 0.9).abs() < 0.02 && (bg[2] - 0.8).abs() < 0.02);
+        assert!(
+            (bg[0] - 0.9).abs() < 0.02 && (bg[1] - 0.9).abs() < 0.02 && (bg[2] - 0.8).abs() < 0.02
+        );
 
         // Update only font_size and verify font & color are preserved
-        update_form_field_properties(&mut doc, cb_id, None, None, None, None, None, None, Some(18.0))
-            .expect("update font_size only");
+        update_form_field_properties(
+            &mut doc,
+            cb_id,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(18.0),
+        )
+        .expect("update font_size only");
         let updated = get_form_fields(&doc).expect("get updated");
         assert_eq!(updated[0].font_name.as_deref(), Some("Cour"));
         assert_eq!(updated[0].font_size, Some(18.0));
         let utc = updated[0].text_color.unwrap();
-        assert!((utc[0] - 0.2).abs() < 0.02 && (utc[1] - 0.4).abs() < 0.02 && (utc[2] - 0.6).abs() < 0.02);
+        assert!(
+            (utc[0] - 0.2).abs() < 0.02
+                && (utc[1] - 0.4).abs() < 0.02
+                && (utc[2] - 0.6).abs() < 0.02
+        );
     }
 
     #[test]
@@ -1587,20 +1619,32 @@ mod tests {
         // Page fields should still list all 3 radio widgets inheriting group name and type
         let page_fields = get_page_form_fields(&doc, 0).expect("page fields");
         assert_eq!(page_fields.len(), 3);
-        assert!(page_fields.iter().all(|f| f.name == "Plan" && f.field_type == FormFieldType::Radio));
+        assert!(page_fields
+            .iter()
+            .all(|f| f.name == "Plan" && f.field_type == FormFieldType::Radio));
 
         // Hidden flag toggle preserves Print flag (bit 3 = 4)
         assert!(!is_form_field_hidden(&doc, parent_id));
         set_form_field_hidden(&mut doc, parent_id, true).expect("hide");
         assert!(is_form_field_hidden(&doc, parent_id));
         assert_eq!(
-            doc.objects.get(&kid_ids[0]).unwrap().as_dict().unwrap().get_i64("F"),
+            doc.objects
+                .get(&kid_ids[0])
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .get_i64("F"),
             Some(6)
         );
         set_form_field_hidden(&mut doc, parent_id, false).expect("show");
         assert!(!is_form_field_hidden(&doc, parent_id));
         assert_eq!(
-            doc.objects.get(&kid_ids[0]).unwrap().as_dict().unwrap().get_i64("F"),
+            doc.objects
+                .get(&kid_ids[0])
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .get_i64("F"),
             Some(4)
         );
     }

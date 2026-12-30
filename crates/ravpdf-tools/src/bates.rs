@@ -18,7 +18,13 @@ pub fn apply_bates_numbering(
 
     for (i, &page_id) in page_ids.iter().enumerate() {
         let bates_number = start_num + (i as u32);
-        let bates_str = format!("{}{:0width$}{}", prefix, bates_number, suffix, width = digits);
+        let bates_str = format!(
+            "{}{:0width$}{}",
+            prefix,
+            bates_number,
+            suffix,
+            width = digits
+        );
 
         let page = match doc.get_page(i) {
             Some(p) => p,
@@ -36,8 +42,7 @@ pub fn apply_bates_numbering(
         );
 
         let stream_id = doc.next_object_id();
-        let mut stream =
-            PdfStream::with_plain_data(PdfDictionary::new(), bates_cmd.into_bytes());
+        let mut stream = PdfStream::with_plain_data(PdfDictionary::new(), bates_cmd.into_bytes());
         let _ = stream.compress_flate();
         doc.objects.insert(stream_id, Object::Stream(stream));
 
@@ -114,8 +119,7 @@ mod tests {
         let mut doc = PdfDocument::new();
         doc.add_blank_page(612.0, 792.0);
 
-        apply_bates_numbering(&mut doc, "DOC(A)\\", 7, 4, ")\r\n")
-            .expect("apply bates");
+        apply_bates_numbering(&mut doc, "DOC(A)\\", 7, 4, ")\r\n").expect("apply bates");
 
         let content = doc.get_page_content(0).expect("page content");
         let content_str = String::from_utf8_lossy(&content);

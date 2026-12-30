@@ -19,7 +19,9 @@ pub fn merge_documents_with_options(
     preserve_bookmarks: bool,
 ) -> Result<PdfDocument> {
     if docs.is_empty() {
-        return Err(PdfError::InvalidStructure("No documents provided to merge".into()));
+        return Err(PdfError::InvalidStructure(
+            "No documents provided to merge".into(),
+        ));
     }
 
     let mut merged = PdfDocument::new();
@@ -183,10 +185,7 @@ fn offset_bookmark_pages(bm: &mut Bookmark, offset: usize) {
 }
 
 /// Splits a document into multiple documents based on slice ranges (start_idx, end_idx inclusive).
-pub fn split_document(
-    doc: &PdfDocument,
-    ranges: &[(usize, usize)],
-) -> Result<Vec<PdfDocument>> {
+pub fn split_document(doc: &PdfDocument, ranges: &[(usize, usize)]) -> Result<Vec<PdfDocument>> {
     let mut results = Vec::new();
     let total_pages = doc.page_count();
 
@@ -218,9 +217,7 @@ pub fn split_document_into_single_pages(doc: &PdfDocument) -> Result<Vec<PdfDocu
 }
 
 /// Splits a document by its top-level bookmarks / chapters (FR-07.4).
-pub fn split_document_by_bookmarks(
-    doc: &PdfDocument,
-) -> Result<Vec<(String, PdfDocument)>> {
+pub fn split_document_by_bookmarks(doc: &PdfDocument) -> Result<Vec<(String, PdfDocument)>> {
     let bookmarks = get_document_bookmarks(doc)?;
     let total_pages = doc.page_count();
     if bookmarks.is_empty() || total_pages == 0 {
@@ -255,10 +252,7 @@ pub fn split_document_by_bookmarks(
 }
 
 /// Splits a document into chunks constrained by maximum serialized file size (FR-07.4).
-pub fn split_document_by_size(
-    doc: &PdfDocument,
-    max_bytes: usize,
-) -> Result<Vec<PdfDocument>> {
+pub fn split_document_by_size(doc: &PdfDocument, max_bytes: usize) -> Result<Vec<PdfDocument>> {
     let total_pages = doc.page_count();
     if total_pages == 0 {
         return Ok(Vec::new());
@@ -328,7 +322,8 @@ mod tests {
         b_doc2.add_blank_page(612.0, 792.0);
         add_bookmark(&mut b_doc2, "Chapter 2", 0).expect("bm2");
 
-        let b_merged = merge_documents_with_options(&[b_doc1, b_doc2], true).expect("merge with bm");
+        let b_merged =
+            merge_documents_with_options(&[b_doc1, b_doc2], true).expect("merge with bm");
         assert_eq!(b_merged.page_count(), 3);
         let bms = get_document_bookmarks(&b_merged).expect("get bms");
         assert_eq!(bms.len(), 2);
@@ -349,19 +344,28 @@ mod tests {
     #[test]
     fn test_merge_and_extract_preserve_resources_boxes_and_rotate() {
         let mut doc1 = PdfDocument::new();
-        doc1.add_page_with_content(612.0, 792.0, b"BT /F1 12 Tf 72 720 Td (Hello) Tj ET".to_vec());
+        doc1.add_page_with_content(
+            612.0,
+            792.0,
+            b"BT /F1 12 Tf 72 720 Td (Hello) Tj ET".to_vec(),
+        );
         let p0 = doc1.page_ids()[0];
         let mut font = ravpdf_core::object::PdfDictionary::new();
         font.insert("Type", ravpdf_core::object::PdfName::new("Font"));
         font.insert("Subtype", ravpdf_core::object::PdfName::new("Type1"));
         font.insert("BaseFont", ravpdf_core::object::PdfName::new("Helvetica"));
         let font_id = doc1.next_object_id();
-        doc1.objects.insert(font_id, ravpdf_core::object::Object::Dictionary(font));
+        doc1.objects
+            .insert(font_id, ravpdf_core::object::Object::Dictionary(font));
         let mut fonts = ravpdf_core::object::PdfDictionary::new();
         fonts.insert("F1", font_id);
         let mut res = ravpdf_core::object::PdfDictionary::new();
         res.insert("Font", ravpdf_core::object::Object::Dictionary(fonts));
-        if let Some(pd) = doc1.objects.get_mut(&p0).and_then(ravpdf_core::object::Object::as_dict_mut) {
+        if let Some(pd) = doc1
+            .objects
+            .get_mut(&p0)
+            .and_then(ravpdf_core::object::Object::as_dict_mut)
+        {
             pd.insert("Resources", ravpdf_core::object::Object::Dictionary(res));
             pd.insert("Rotate", 90i64);
             pd.insert(
@@ -379,10 +383,22 @@ mod tests {
         let mp0 = merged.get_page(0).expect("page 0");
         assert_eq!(mp0.rotate, 90);
         assert_eq!(mp0.crop_box, [10.0, 20.0, 600.0, 780.0]);
-        let mp0_dict = merged.objects.get(&merged.page_ids()[0]).unwrap().as_dict().unwrap();
+        let mp0_dict = merged
+            .objects
+            .get(&merged.page_ids()[0])
+            .unwrap()
+            .as_dict()
+            .unwrap();
         let mres = mp0_dict.get_dict("Resources").expect("resources preserved");
-        let mfont_ref = mres.get_dict("Font").expect("font dict").get_ref("F1").expect("remapped F1 ref");
-        assert!(merged.objects.contains_key(&mfont_ref), "indirect font object must be cloned");
+        let mfont_ref = mres
+            .get_dict("Font")
+            .expect("font dict")
+            .get_ref("F1")
+            .expect("remapped F1 ref");
+        assert!(
+            merged.objects.contains_key(&mfont_ref),
+            "indirect font object must be cloned"
+        );
 
         let extracted = extract_pages(&merged, &[0]).expect("extract");
         let ep0 = extracted.get_page(0).expect("extracted page 0");
@@ -399,10 +415,16 @@ mod tests {
         let mut ch1 = Bookmark::new("Part 1", Some(0));
         ch1.is_bold = true;
         let mut sec1 = Bookmark::new("Section 1.1", Some(1));
-        sec1.children.push(Bookmark::new("Subsection 1.1.1", Some(1)));
+        sec1.children
+            .push(Bookmark::new("Subsection 1.1.1", Some(1)));
         ch1.children.push(sec1);
         let count1 = insert_bookmark_tree(&mut doc1, ol1, &ch1).expect("insert ch1");
-        doc1.objects.get_mut(&ol1).unwrap().as_dict_mut().unwrap().insert("Count", count1 as i64);
+        doc1.objects
+            .get_mut(&ol1)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .insert("Count", count1 as i64);
 
         let mut doc2 = PdfDocument::new();
         doc2.add_blank_page(612.0, 792.0);
@@ -411,7 +433,12 @@ mod tests {
         let mut ch2 = Bookmark::new("Part 2", Some(0));
         ch2.children.push(Bookmark::new("Section 2.1", Some(1)));
         let count2 = insert_bookmark_tree(&mut doc2, ol2, &ch2).expect("insert ch2");
-        doc2.objects.get_mut(&ol2).unwrap().as_dict_mut().unwrap().insert("Count", count2 as i64);
+        doc2.objects
+            .get_mut(&ol2)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .insert("Count", count2 as i64);
 
         let merged = merge_documents_with_options(&[doc1, doc2], true).expect("merge");
         let bms = get_document_bookmarks(&merged).expect("bookmarks");

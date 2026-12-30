@@ -44,7 +44,9 @@ impl DocMdpPermission {
         match self {
             Self::NoChanges => "P=1: No changes allowed",
             Self::FormFilling => "P=2: Form filling and signing only",
-            Self::AnnotationsAndFormFilling => "P=3: Annotations, form filling, and signing allowed",
+            Self::AnnotationsAndFormFilling => {
+                "P=3: Annotations, form filling, and signing allowed"
+            }
         }
     }
 }
@@ -245,7 +247,8 @@ fn collect_signatures_from_field(
                     if let Some(dict) = r.as_dict() {
                         if dict.get_name("TransformMethod") == Some("DocMDP") {
                             is_certification = true;
-                            if let Some(tp) = dict.get("TransformParams").and_then(Object::as_dict) {
+                            if let Some(tp) = dict.get("TransformParams").and_then(Object::as_dict)
+                            {
                                 if let Some(p) = tp.get_i64("P") {
                                     doc_mdp_permission = DocMdpPermission::from_i64(p);
                                 }
@@ -261,7 +264,9 @@ fn collect_signatures_from_field(
                 if let (Some(catalog), Some(this_sig_id)) = (doc.catalog(), sig_val_ref) {
                     let perms_dict = match catalog.get("Perms") {
                         Some(Object::Dictionary(d)) => Some(d),
-                        Some(Object::Reference(id)) => doc.objects.get(id).and_then(Object::as_dict),
+                        Some(Object::Reference(id)) => {
+                            doc.objects.get(id).and_then(Object::as_dict)
+                        }
                         _ => None,
                     };
                     if let Some(perms) = perms_dict {
@@ -276,7 +281,10 @@ fn collect_signatures_from_field(
             }
 
             // Check if catalog has /DSS (LTV)
-            let has_ltv = doc.catalog().map(|c| c.contains_key("DSS")).unwrap_or(false);
+            let has_ltv = doc
+                .catalog()
+                .map(|c| c.contains_key("DSS"))
+                .unwrap_or(false);
 
             // Validate status
             let status = validate_signature(byte_range, contents_bytes.as_deref(), file_bytes);
@@ -334,7 +342,9 @@ fn validate_signature(
 ) -> SignatureStatus {
     let raw_cms = match contents {
         Some(c) if !c.is_empty() => c,
-        _ => return SignatureStatus::Indeterminate("Signature has no cryptographic contents".into()),
+        _ => {
+            return SignatureStatus::Indeterminate("Signature has no cryptographic contents".into())
+        }
     };
 
     let br = match byte_range {
@@ -391,7 +401,8 @@ fn validate_signature(
                     SignatureStatus::Valid(format!(
                         "Signed by '{}' on {}. Cryptographic integrity verified.",
                         res.signer_name,
-                        res.signing_time.unwrap_or_else(|| "unspecified time".into())
+                        res.signing_time
+                            .unwrap_or_else(|| "unspecified time".into())
                     ))
                 } else {
                     SignatureStatus::Invalid(res.message)
@@ -506,7 +517,11 @@ pub fn create_signature_field(
             let mut af_dict = PdfDictionary::new();
             af_dict.insert("Fields", Object::Array(Vec::new()));
             doc.objects.insert(new_af_id, Object::Dictionary(af_dict));
-            if let Some(catalog) = doc.objects.get_mut(&catalog_id).and_then(Object::as_dict_mut) {
+            if let Some(catalog) = doc
+                .objects
+                .get_mut(&catalog_id)
+                .and_then(Object::as_dict_mut)
+            {
                 catalog.insert("AcroForm", new_af_id);
             }
             new_af_id
@@ -599,7 +614,11 @@ pub fn embed_document_security_store(
     doc.objects.insert(dss_id, Object::Dictionary(dss_dict));
 
     let catalog_id = doc.root_id;
-    if let Some(catalog) = doc.objects.get_mut(&catalog_id).and_then(Object::as_dict_mut) {
+    if let Some(catalog) = doc
+        .objects
+        .get_mut(&catalog_id)
+        .and_then(Object::as_dict_mut)
+    {
         catalog.insert("DSS", dss_id);
     }
 
@@ -649,7 +668,9 @@ pub fn sign_pdf_document_advanced(
 
     // Handle Certification Signature (DocMDP - FR-13.3)
     if options.is_certification {
-        let perm = options.certification_permission.unwrap_or(DocMdpPermission::NoChanges);
+        let perm = options
+            .certification_permission
+            .unwrap_or(DocMdpPermission::NoChanges);
         let mut sig_ref = PdfDictionary::new();
         sig_ref.insert("Type", PdfName::new("SigRef"));
         sig_ref.insert("TransformMethod", PdfName::new("DocMDP"));
@@ -660,7 +681,10 @@ pub fn sign_pdf_document_advanced(
         sig_ref.insert("TransformParams", Object::Dictionary(transform_params));
         sig_ref.insert("Data", doc.root_id);
 
-        sig_dict.insert("Reference", Object::Array(vec![Object::Dictionary(sig_ref)]));
+        sig_dict.insert(
+            "Reference",
+            Object::Array(vec![Object::Dictionary(sig_ref)]),
+        );
     }
 
     // Allocate placeholder 2048 bytes (4096 hex chars)
@@ -738,7 +762,11 @@ pub fn sign_pdf_document_advanced(
             let mut af_dict = PdfDictionary::new();
             af_dict.insert("Fields", Object::Array(Vec::new()));
             doc.objects.insert(new_af_id, Object::Dictionary(af_dict));
-            if let Some(catalog) = doc.objects.get_mut(&catalog_id).and_then(Object::as_dict_mut) {
+            if let Some(catalog) = doc
+                .objects
+                .get_mut(&catalog_id)
+                .and_then(Object::as_dict_mut)
+            {
                 catalog.insert("AcroForm", new_af_id);
             }
             doc.mark_dirty(catalog_id);
@@ -763,7 +791,11 @@ pub fn sign_pdf_document_advanced(
 
     // If certification signature, register in Catalog /Perms /DocMDP
     if options.is_certification {
-        if let Some(catalog) = doc.objects.get_mut(&catalog_id).and_then(Object::as_dict_mut) {
+        if let Some(catalog) = doc
+            .objects
+            .get_mut(&catalog_id)
+            .and_then(Object::as_dict_mut)
+        {
             let mut perms_dict = catalog
                 .get("Perms")
                 .and_then(Object::as_dict)
@@ -852,8 +884,10 @@ pub fn sign_pdf_document_advanced(
     let doc_hash: [u8; 32] = hasher.finalize().into();
 
     // Build CMS SignedData using matching signing timestamp
-    let cms_der = crate::cms::build_cms_signed_data(&doc_hash, digital_id, Some(now_dt))
-        .map_err(|e| PdfError::InvalidStructure(format!("Failed to build CMS SignedData: {}", e)))?;
+    let cms_der =
+        crate::cms::build_cms_signed_data(&doc_hash, digital_id, Some(now_dt)).map_err(|e| {
+            PdfError::InvalidStructure(format!("Failed to build CMS SignedData: {}", e))
+        })?;
 
     let hex_chars: String = cms_der.iter().map(|b| format!("{:02X}", b)).collect();
     if hex_chars.len() > 4096 {
@@ -950,10 +984,15 @@ mod tests {
         // Tamper test: modify one byte of the document and verify status becomes Invalid
         let mut tampered_bytes = signed_bytes.clone();
         tampered_bytes[10] ^= 0xFF; // Flip bits in header
-        let tampered_doc = PdfDocument::load_from_bytes(&tampered_bytes).expect("parse tampered doc");
-        let tampered_sigs = get_document_signatures(&tampered_doc, Some(&tampered_bytes)).expect("get sigs");
+        let tampered_doc =
+            PdfDocument::load_from_bytes(&tampered_bytes).expect("parse tampered doc");
+        let tampered_sigs =
+            get_document_signatures(&tampered_doc, Some(&tampered_bytes)).expect("get sigs");
         assert_eq!(tampered_sigs.len(), 1);
-        assert!(matches!(tampered_sigs[0].status, SignatureStatus::Invalid(_)));
+        assert!(matches!(
+            tampered_sigs[0].status,
+            SignatureStatus::Invalid(_)
+        ));
     }
 
     #[test]
@@ -1004,20 +1043,15 @@ mod tests {
         doc.add_blank_page(612.0, 792.0);
 
         let did = DigitalId::generate("Alice", "Acme", "alice@acme.test", 365).expect("did");
-        let mut signed = sign_pdf_document(
-            doc,
-            0,
-            "Sig1",
-            &did,
-            "Approve",
-            "HQ",
-            None,
-        )
-        .expect("sign");
+        let mut signed =
+            sign_pdf_document(doc, 0, "Sig1", &did, "Approve", "HQ", None).expect("sign");
 
         // Replace hex contents payload with invalid ASN.1 bytes without modifying ByteRange
         let marker = b"/Contents <";
-        let pos = signed.windows(marker.len()).rposition(|w| w == marker).unwrap();
+        let pos = signed
+            .windows(marker.len())
+            .rposition(|w| w == marker)
+            .unwrap();
         signed[pos + marker.len()..pos + marker.len() + 8].copy_from_slice(b"DEADBEEF");
 
         let reloaded = PdfDocument::load_from_bytes(&signed).expect("reload");

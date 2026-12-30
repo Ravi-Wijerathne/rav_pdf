@@ -7,7 +7,9 @@
 use anyhow::{anyhow, Result};
 use chrono::{Duration, Utc};
 use rand::RngCore;
-use rsa::pkcs1::{DecodeRsaPrivateKey, DecodeRsaPublicKey, EncodeRsaPrivateKey, EncodeRsaPublicKey};
+use rsa::pkcs1::{
+    DecodeRsaPrivateKey, DecodeRsaPublicKey, EncodeRsaPrivateKey, EncodeRsaPublicKey,
+};
 use rsa::pkcs1v15::SigningKey;
 use rsa::signature::hazmat::PrehashSigner;
 use rsa::signature::{SignatureEncoding, Signer};
@@ -69,26 +71,18 @@ impl DigitalId {
             encode_oid("1.2.840.113549.1.1.1")?, // rsaEncryption
             encode_null(),
         ]);
-        let spki = encode_sequence(&[
-            alg_id_rsa,
-            encode_bit_string(&rsa_pub_key, 0),
-        ]);
+        let spki = encode_sequence(&[alg_id_rsa, encode_bit_string(&rsa_pub_key, 0)]);
 
         // Build Distinguished Name (DN)
         let mut rdn_seq = Vec::new();
         // Common Name (2.5.4.3)
-        let cn_atv = encode_sequence(&[
-            encode_oid("2.5.4.3")?,
-            encode_utf8_string(common_name),
-        ]);
+        let cn_atv = encode_sequence(&[encode_oid("2.5.4.3")?, encode_utf8_string(common_name)]);
         rdn_seq.push(encode_set(&[cn_atv]));
 
         // Organization (2.5.4.10)
         if !organization.is_empty() {
-            let o_atv = encode_sequence(&[
-                encode_oid("2.5.4.10")?,
-                encode_utf8_string(organization),
-            ]);
+            let o_atv =
+                encode_sequence(&[encode_oid("2.5.4.10")?, encode_utf8_string(organization)]);
             rdn_seq.push(encode_set(&[o_atv]));
         }
 
@@ -105,16 +99,11 @@ impl DigitalId {
         let issuer_dn = subject_dn.clone(); // Self-signed
 
         // Validity ::= SEQUENCE { notBefore UTCTime, notAfter UTCTime }
-        let validity = encode_sequence(&[
-            encode_utc_time(&not_before),
-            encode_utc_time(&not_after),
-        ]);
+        let validity =
+            encode_sequence(&[encode_utc_time(&not_before), encode_utc_time(&not_after)]);
 
         // Signature Algorithm: sha256WithRSAEncryption (1.2.840.113549.1.1.11)
-        let sig_alg = encode_sequence(&[
-            encode_oid("1.2.840.113549.1.1.11")?,
-            encode_null(),
-        ]);
+        let sig_alg = encode_sequence(&[encode_oid("1.2.840.113549.1.1.11")?, encode_null()]);
 
         // TBSCertificate ::= SEQUENCE
         let tbs_cert = encode_sequence(&[
@@ -132,11 +121,8 @@ impl DigitalId {
         let sig_value = signing_key.sign(&tbs_cert).to_vec();
 
         // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue BIT STRING }
-        let certificate_der = encode_sequence(&[
-            tbs_cert,
-            sig_alg,
-            encode_bit_string(&sig_value, 0),
-        ]);
+        let certificate_der =
+            encode_sequence(&[tbs_cert, sig_alg, encode_bit_string(&sig_value, 0)]);
 
         Ok(Self {
             common_name: common_name.to_string(),
@@ -248,7 +234,9 @@ fn parse_tbs_from_serial(tbs_children: &[u8]) -> Result<(&[u8], &[u8])> {
     } else if first_tag == TAG_INTEGER {
         Ok((first_val, first_rem))
     } else {
-        Err(anyhow!("Invalid X.509 TBSCertificate: expected version or serial"))
+        Err(anyhow!(
+            "Invalid X.509 TBSCertificate: expected version or serial"
+        ))
     }
 }
 
@@ -294,7 +282,9 @@ pub fn extract_rsa_public_key_from_cert(cert_der: &[u8]) -> Result<RsaPublicKey>
         return Err(anyhow!("Invalid SubjectPublicKeyInfo: expected BIT STRING"));
     }
     if bit_string_val[0] != 0 {
-        return Err(anyhow!("Invalid SubjectPublicKeyInfo BIT STRING unused bits"));
+        return Err(anyhow!(
+            "Invalid SubjectPublicKeyInfo BIT STRING unused bits"
+        ));
     }
 
     // Skip the first byte of BIT STRING (number of unused bits, verified 0)
@@ -349,13 +339,8 @@ mod tests {
 
     #[test]
     fn test_digital_id_generation_and_export() {
-        let did = DigitalId::generate(
-            "Alice Smith",
-            "Acme Legal Corp",
-            "alice@acme.com",
-            365,
-        )
-        .expect("generate digital id");
+        let did = DigitalId::generate("Alice Smith", "Acme Legal Corp", "alice@acme.com", 365)
+            .expect("generate digital id");
 
         assert_eq!(did.common_name, "Alice Smith");
         assert_eq!(did.organization, "Acme Legal Corp");
@@ -370,8 +355,8 @@ mod tests {
         let p12_bytes = did.to_pkcs12_bytes("SecretPassword123!");
         assert!(!p12_bytes.is_empty());
 
-        let imported = DigitalId::from_pkcs12_bytes(&p12_bytes, "SecretPassword123!")
-            .expect("import pkcs12");
+        let imported =
+            DigitalId::from_pkcs12_bytes(&p12_bytes, "SecretPassword123!").expect("import pkcs12");
         assert_eq!(imported.common_name, "Alice Smith");
 
         // Wrong password check

@@ -982,8 +982,16 @@ mod tests {
         let rect = annot.get_array("Rect").unwrap();
         let w = rect[2].as_f64().unwrap() - rect[0].as_f64().unwrap();
         let h = rect[3].as_f64().unwrap() - rect[1].as_f64().unwrap();
-        assert!((w - 60.0).abs() < 0.01, "expected expanded width 60, got {}", w);
-        assert!((h - 180.0).abs() < 0.01, "expected expanded height 180, got {}", h);
+        assert!(
+            (w - 60.0).abs() < 0.01,
+            "expected expanded width 60, got {}",
+            w
+        );
+        assert!(
+            (h - 180.0).abs() < 0.01,
+            "expected expanded height 180, got {}",
+            h
+        );
 
         let ap_id = annot.get_dict("AP").unwrap().get_ref("N").unwrap();
         let ap_stream = doc.objects.get(&ap_id).unwrap().as_stream().unwrap();
@@ -1004,6 +1012,10 @@ mod tests {
 
         let decoded = String::from_utf8_lossy(&ap_stream.decode().unwrap()).into_owned();
         assert!(decoded.contains("/GS0 gs"));
-        assert!(decoded.contains("By: QA | "), "dynamic date should auto-populate: {}", decoded);
+        assert!(
+            decoded.contains("By: QA | "),
+            "dynamic date should auto-populate: {}",
+            decoded
+        );
     }
 }

@@ -3,7 +3,7 @@
 //! Traceability: FR-01.1, FR-02.1, FR-02.3, FR-06, DR-01, DR-02.
 
 use crate::error::{PdfError, Result};
-use crate::object::{ObjectId, Object, PdfDictionary, PdfName, PdfStream};
+use crate::object::{Object, ObjectId, PdfDictionary, PdfName, PdfStream};
 use crate::parser::{Parser, XRefEntry};
 use crate::writer::PdfWriter;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -128,7 +128,9 @@ impl PdfDocument {
                         }
                     }
                 }
-                XRefEntry::Compressed { container_obj_num, .. } => {
+                XRefEntry::Compressed {
+                    container_obj_num, ..
+                } => {
                     obj_stm_ids.insert(*container_obj_num);
                 }
             }
@@ -146,7 +148,10 @@ impl PdfDocument {
                     if let Ok(compressed_objs) = Parser::parse_object_stream(stream) {
                         for (nested_id, nested_obj) in compressed_objs {
                             // Precedence check: only insert if xref_map indicates this object is in this container
-                            if let Some(XRefEntry::Compressed { container_obj_num, .. }) = xref_map.get(&nested_id) {
+                            if let Some(XRefEntry::Compressed {
+                                container_obj_num, ..
+                            }) = xref_map.get(&nested_id)
+                            {
                                 if *container_obj_num == container_id {
                                     objects.insert(nested_id, nested_obj);
                                 }
@@ -271,13 +276,14 @@ impl PdfDocument {
         let page_id = *page_ids.get(index)?;
         let page_dict = self.get_object(page_id)?.as_dict()?;
 
-        let media_box = self
-            .resolve_box(page_dict, "MediaBox")
-            .unwrap_or([0.0, 0.0, paper_sizes::LETTER.0, paper_sizes::LETTER.1]);
+        let media_box = self.resolve_box(page_dict, "MediaBox").unwrap_or([
+            0.0,
+            0.0,
+            paper_sizes::LETTER.0,
+            paper_sizes::LETTER.1,
+        ]);
 
-        let crop_box = self
-            .resolve_box(page_dict, "CropBox")
-            .unwrap_or(media_box);
+        let crop_box = self.resolve_box(page_dict, "CropBox").unwrap_or(media_box);
 
         let rotate = self.resolve_i64(page_dict, "Rotate").unwrap_or(0);
 
@@ -408,9 +414,9 @@ impl PdfDocument {
 
     /// Extracts and decodes the complete concatenated content stream for a page.
     pub fn get_page_content(&self, index: usize) -> Result<Vec<u8>> {
-        let page = self
-            .get_page(index)
-            .ok_or_else(|| PdfError::InvalidStructure(format!("Page index {} out of bounds", index)))?;
+        let page = self.get_page(index).ok_or_else(|| {
+            PdfError::InvalidStructure(format!("Page index {} out of bounds", index))
+        })?;
 
         let mut full_content = Vec::new();
 
@@ -503,9 +509,10 @@ impl PdfDocument {
                     count += 1;
                     dict.insert("Count", count);
 
-                    let kids = dict.map.entry(PdfName::new("Kids")).or_insert_with(|| {
-                        Object::Array(Vec::new())
-                    });
+                    let kids = dict
+                        .map
+                        .entry(PdfName::new("Kids"))
+                        .or_insert_with(|| Object::Array(Vec::new()));
 
                     if let Object::Array(arr) = kids {
                         arr.push(Object::Reference(page_id));
@@ -612,7 +619,10 @@ mod tests {
 
         assert_eq!(reloaded.page_count(), 2);
         let p1 = reloaded.get_page(0).expect("page 0");
-        assert_eq!(p1.media_box, [0.0, 0.0, paper_sizes::A4.0, paper_sizes::A4.1]);
+        assert_eq!(
+            p1.media_box,
+            [0.0, 0.0, paper_sizes::A4.0, paper_sizes::A4.1]
+        );
     }
 
     #[test]
@@ -677,7 +687,10 @@ mod tests {
         // Obj 2: << /Type /Pages /Count 1 /Kids [4 0 R] >>
         let objstm_payload = b"1 0 2 34\n<< /Type /Catalog /Pages 2 0 R >>\n<< /Type /Pages /Count 1 /Kids [4 0 R] >>\n";
         let obj3_offset = buf.len();
-        let obj3_header = format!("3 0 obj\n<< /Type /ObjStm /N 2 /First 9 /Length {} >>\nstream\n", objstm_payload.len());
+        let obj3_header = format!(
+            "3 0 obj\n<< /Type /ObjStm /N 2 /First 9 /Length {} >>\nstream\n",
+            objstm_payload.len()
+        );
         buf.extend_from_slice(obj3_header.as_bytes());
         buf.extend_from_slice(objstm_payload);
         buf.extend_from_slice(b"\nendstream\nendobj\n");
@@ -698,8 +711,8 @@ mod tests {
         let o5_lo = (obj5_offset & 0xFF) as u8;
 
         let xref_data = vec![
-            2, 0, 3, 0,         // Obj 1: in ObjStm 3 at index 0
-            2, 0, 3, 1,         // Obj 2: in ObjStm 3 at index 1
+            2, 0, 3, 0, // Obj 1: in ObjStm 3 at index 0
+            2, 0, 3, 1, // Obj 2: in ObjStm 3 at index 1
             1, o3_hi, o3_lo, 0, // Obj 3: uncompressed
             1, o4_hi, o4_lo, 0, // Obj 4: uncompressed
             1, o5_hi, o5_lo, 0, // Obj 5: uncompressed
@@ -734,7 +747,10 @@ mod tests {
         let mut root_pages = PdfDictionary::new();
         root_pages.insert("Type", PdfName::new("Pages"));
         root_pages.insert("Count", 1);
-        root_pages.insert("Kids", vec![Object::Reference(sub_pages_id), Object::Reference(page_id)]);
+        root_pages.insert(
+            "Kids",
+            vec![Object::Reference(sub_pages_id), Object::Reference(page_id)],
+        );
         root_pages.insert("Parent", sub_pages_id);
         doc.objects.insert(pages_id, Object::Dictionary(root_pages));
 
@@ -743,7 +759,8 @@ mod tests {
         sub_pages.insert("Count", 0);
         sub_pages.insert("Kids", vec![Object::Reference(pages_id)]);
         sub_pages.insert("Parent", pages_id);
-        doc.objects.insert(sub_pages_id, Object::Dictionary(sub_pages));
+        doc.objects
+            .insert(sub_pages_id, Object::Dictionary(sub_pages));
 
         let mut page = PdfDictionary::new();
         page.insert("Type", PdfName::new("Page"));

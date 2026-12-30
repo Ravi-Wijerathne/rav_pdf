@@ -11,9 +11,7 @@
 
 use ravpdf_core::document::PdfDocument;
 use ravpdf_core::error::{PdfError, Result};
-use ravpdf_core::object::{
-    Object, ObjectId, PdfDictionary, PdfName, PdfStream, PdfString,
-};
+use ravpdf_core::object::{Object, ObjectId, PdfDictionary, PdfName, PdfStream, PdfString};
 use serde::{Deserialize, Serialize};
 
 /// 3D Model Stream format (FR-28.1, ISO 32000-1 Clause 13.6.2).

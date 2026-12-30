@@ -106,7 +106,10 @@ pub fn render_page(
 
     let raw_w = (box_width * options.zoom as f64).round().max(1.0);
     let raw_h = (box_height * options.zoom as f64).round().max(1.0);
-    if !raw_w.is_finite() || !raw_h.is_finite() || raw_w > u32::MAX as f64 || raw_h > u32::MAX as f64
+    if !raw_w.is_finite()
+        || !raw_h.is_finite()
+        || raw_w > u32::MAX as f64
+        || raw_h > u32::MAX as f64
     {
         return Err(PdfError::InvalidStructure(
             "Requested page render dimensions overflow u32".into(),
@@ -367,7 +370,8 @@ mod tests {
         let mut src = Pixmap::new(10, 20).unwrap();
         src.fill(Color::WHITE);
         // Paint pixel at x: 2, y: 4 with red
-        src.pixels_mut()[4 * 10 + 2] = tiny_skia::PremultipliedColorU8::from_rgba(255, 0, 0, 255).unwrap();
+        src.pixels_mut()[4 * 10 + 2] =
+            tiny_skia::PremultipliedColorU8::from_rgba(255, 0, 0, 255).unwrap();
 
         // 90 deg clockwise: dimensions swap to 20x10.
         // Formula: x' = h - 1 - y = 20 - 1 - 4 = 15; y' = x = 2
@@ -462,7 +466,8 @@ mod tests {
         use ravpdf_core::object::{Object, PdfDictionary, PdfName, PdfString};
 
         let mut doc = PdfDocument::new();
-        let content = b"/CS_CAL cs\n 1 0 0 scn\n 0 0 50 50 re\n f\n /CS_IDX cs\n 1 scn\n 50 0 50 50 re\n f\n";
+        let content =
+            b"/CS_CAL cs\n 1 0 0 scn\n 0 0 50 50 re\n f\n /CS_IDX cs\n 1 scn\n 50 0 50 50 re\n f\n";
         doc.add_page_with_content(100.0, 50.0, content.to_vec());
 
         let page_id = doc.page_ids()[0];
@@ -559,11 +564,19 @@ mod tests {
         );
         func.insert(
             "C0",
-            Object::Array(vec![Object::Real(1.0), Object::Real(0.0), Object::Real(0.0)]),
+            Object::Array(vec![
+                Object::Real(1.0),
+                Object::Real(0.0),
+                Object::Real(0.0),
+            ]),
         );
         func.insert(
             "C1",
-            Object::Array(vec![Object::Real(0.0), Object::Real(0.0), Object::Real(1.0)]),
+            Object::Array(vec![
+                Object::Real(0.0),
+                Object::Real(0.0),
+                Object::Real(1.0),
+            ]),
         );
         func.insert("N", Object::Real(1.0));
 
@@ -593,14 +606,23 @@ mod tests {
         let pixmap = render_page(&doc, 0, &RenderOptions::default()).expect("render axial shading");
         let left = pixmap.pixel(2, 25).unwrap();
         let right = pixmap.pixel(98, 25).unwrap();
-        assert!(left.red() > left.blue(), "left stop should be reddish: {:?}", left);
-        assert!(right.blue() > right.red(), "right stop should be bluish: {:?}", right);
+        assert!(
+            left.red() > left.blue(),
+            "left stop should be reddish: {:?}",
+            left
+        );
+        assert!(
+            right.blue() > right.red(),
+            "right stop should be bluish: {:?}",
+            right
+        );
     }
 
     #[test]
     fn test_render_ocg_nested_bmc_emc_stays_hidden() {
         let mut doc = PdfDocument::new();
-        let content = b"/OC /HiddenLayer BDC\n /Span BMC\n EMC\n 0 1 0 rg\n 0 0 100 100 re\n f\n EMC\n";
+        let content =
+            b"/OC /HiddenLayer BDC\n /Span BMC\n EMC\n 0 1 0 rg\n 0 0 100 100 re\n f\n EMC\n";
         doc.add_page_with_content(100.0, 100.0, content.to_vec());
 
         let mut hidden = std::collections::HashSet::new();
@@ -786,6 +808,9 @@ mod tests {
         assert_eq!((inside.red(), inside.green(), inside.blue()), (255, 0, 0));
         // Outside Rect should stay white (clipped by /BBox)
         let outside = pixmap.pixel(70, 70).unwrap();
-        assert_eq!((outside.red(), outside.green(), outside.blue()), (255, 255, 255));
+        assert_eq!(
+            (outside.red(), outside.green(), outside.blue()),
+            (255, 255, 255)
+        );
     }
 }

@@ -76,11 +76,7 @@ pub struct SanitizeReport {
 
 /// Redacts occurrences matching `pattern` regex across all page content streams,
 /// replacing sensitive characters with redaction markers.
-pub fn redact_pattern(
-    doc: &mut PdfDocument,
-    pattern: &str,
-    replacement: &str,
-) -> Result<usize> {
+pub fn redact_pattern(doc: &mut PdfDocument, pattern: &str, replacement: &str) -> Result<usize> {
     let regex = Regex::new(pattern)
         .map_err(|e| PdfError::ParseError(format!("Invalid redaction regex: {}", e)))?;
 
@@ -176,16 +172,28 @@ pub fn redact_page_area_with_appearance(
         }
     }
 
+    // Mask pixels of any Image XObject overlapping the redaction rectangle (FR-15.3)
+    mask_overlapping_images(doc, page_index, redact_box, appearance.fill_color);
+
     let [fr, fg, fb] = appearance.fill_color;
-    let mut instructions = if (fr - 0.0).abs() < 1e-4 && (fg - 0.0).abs() < 1e-4 && (fb - 0.0).abs() < 1e-4 {
-        format!("\nq\n0.0 0.0 0.0 rg\n{:.2} {:.2} {:.2} {:.2} re\nf\n", x, y, w, h)
-    } else {
-        format!("\nq\n{:.3} {:.3} {:.3} rg\n{:.2} {:.2} {:.2} {:.2} re\nf\n", fr, fg, fb, x, y, w, h)
-    };
+    let mut instructions =
+        if (fr - 0.0).abs() < 1e-4 && (fg - 0.0).abs() < 1e-4 && (fb - 0.0).abs() < 1e-4 {
+            format!(
+                "\nq\n0.0 0.0 0.0 rg\n{:.2} {:.2} {:.2} {:.2} re\nf\n",
+                x, y, w, h
+            )
+        } else {
+            format!(
+                "\nq\n{:.3} {:.3} {:.3} rg\n{:.2} {:.2} {:.2} {:.2} re\nf\n",
+                fr, fg, fb, x, y, w, h
+            )
+        };
 
     if let Some(ref text) = appearance.overlay_text {
         if !text.is_empty() {
-            let font_size = appearance.font_size.unwrap_or_else(|| (h * 0.5).clamp(8.0, 14.0));
+            let font_size = appearance
+                .font_size
+                .unwrap_or_else(|| (h * 0.5).clamp(8.0, 14.0));
             let approx_char_w = font_size * 0.55;
             let text_w = text.len() as f64 * approx_char_w;
             let text_x = (x + (w - text_w) / 2.0).max(x + 2.0);
@@ -231,7 +239,10 @@ pub fn redact_page_area_with_appearance(
         }
         Some(Object::Reference(orig_id)) => {
             let orig = *orig_id;
-            page_dict.insert("Contents", vec![Object::Reference(orig), Object::Reference(stream_id)]);
+            page_dict.insert(
+                "Contents",
+                vec![Object::Reference(orig), Object::Reference(stream_id)],
+            );
         }
         _ => {
             page_dict.insert("Contents", stream_id);
@@ -398,6 +409,128 @@ pub fn sanitize_document(
     Ok(report)
 }
 
+/// Permanently overwrites pixel data inside any Image XObject region overlapping `redact_box`
+/// (supports 8-bpc `DeviceRGB`, `DeviceGray`, and `DeviceCMYK` images; FR-15.3).
+fn mask_overlapping_images(
+    doc: &mut PdfDocument,
+    page_index: usize,
+    redact_box: [f64; 4],
+    fill_color: [f32; 3],
+) {
+    let images = match ravpdf_edit::extract_page_images(doc, page_index) {
+        Ok(list) => list,
+        Err(_) => return,
+    };
+
+    let fr_u8 = (fill_color[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+    let fg_u8 = (fill_color[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+    let fb_u8 = (fill_color[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+
+    for img in images {
+        if img.bits_per_component != 8
+            || img.pixel_width == 0
+            || img.pixel_height == 0
+            || img.display_width <= 0.0
+            || img.display_height <= 0.0
+        {
+            continue;
+        }
+        let img_x0 = img.display_x;
+        let img_y0 = img.display_y;
+        let img_x1 = img.display_x + img.display_width;
+        let img_y1 = img.display_y + img.display_height;
+
+        let ix0 = redact_box[0].max(img_x0);
+        let iy0 = redact_box[1].max(img_y0);
+        let ix1 = redact_box[2].min(img_x1);
+        let iy1 = redact_box[3].min(img_y1);
+        if ix1 <= ix0 || iy1 <= iy0 {
+            continue;
+        }
+
+        let channels: usize = match img.color_space.as_str() {
+            "DeviceRGB" => 3,
+            "DeviceGray" => 1,
+            "DeviceCMYK" => 4,
+            _ => continue,
+        };
+        let pw = img.pixel_width as usize;
+        let ph = img.pixel_height as usize;
+        let expected_len = match pw.checked_mul(ph).and_then(|v| v.checked_mul(channels)) {
+            Some(n) => n,
+            None => continue,
+        };
+
+        // PDF image rows are stored top-to-bottom while user space Y grows bottom-to-top.
+        let px0 = (((ix0 - img_x0) / img.display_width) * pw as f64)
+            .floor()
+            .clamp(0.0, pw as f64) as usize;
+        let px1 = (((ix1 - img_x0) / img.display_width) * pw as f64)
+            .ceil()
+            .clamp(0.0, pw as f64) as usize;
+        let py0 = (((img_y1 - iy1) / img.display_height) * ph as f64)
+            .floor()
+            .clamp(0.0, ph as f64) as usize;
+        let py1 = (((img_y1 - iy0) / img.display_height) * ph as f64)
+            .ceil()
+            .clamp(0.0, ph as f64) as usize;
+
+        if let Some(Object::Stream(ref mut stream)) = doc.objects.get_mut(&img.obj_id) {
+            if let Ok(mut pixels) = stream.decode() {
+                if pixels.len() != expected_len {
+                    continue;
+                }
+                for row in py0..py1 {
+                    for col in px0..px1 {
+                        let base = (row * pw + col) * channels;
+                        match channels {
+                            3 => {
+                                pixels[base] = fr_u8;
+                                pixels[base + 1] = fg_u8;
+                                pixels[base + 2] = fb_u8;
+                            }
+                            1 => {
+                                let lum = ((0.299 * fill_color[0]
+                                    + 0.587 * fill_color[1]
+                                    + 0.114 * fill_color[2])
+                                    .clamp(0.0, 1.0)
+                                    * 255.0)
+                                    .round() as u8;
+                                pixels[base] = lum;
+                            }
+                            4 => {
+                                let r = fill_color[0].clamp(0.0, 1.0);
+                                let g = fill_color[1].clamp(0.0, 1.0);
+                                let b = fill_color[2].clamp(0.0, 1.0);
+                                let k = 1.0 - r.max(g).max(b);
+                                let (c, m, y) = if k < 1.0 - 1e-6 {
+                                    (
+                                        (1.0 - r - k) / (1.0 - k),
+                                        (1.0 - g - k) / (1.0 - k),
+                                        (1.0 - b - k) / (1.0 - k),
+                                    )
+                                } else {
+                                    (0.0, 0.0, 0.0)
+                                };
+                                pixels[base] = (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+                                pixels[base + 1] = (m.clamp(0.0, 1.0) * 255.0).round() as u8;
+                                pixels[base + 2] = (y.clamp(0.0, 1.0) * 255.0).round() as u8;
+                                pixels[base + 3] = (k.clamp(0.0, 1.0) * 255.0).round() as u8;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                stream.dict.map.remove(&PdfName::new("Filter"));
+                stream.dict.map.remove(&PdfName::new("DecodeParms"));
+                stream.raw_data = pixels;
+                let _ = stream.compress_flate();
+                stream.update_length();
+            }
+        }
+    }
+}
+
 /// Removes text-showing operators (`Tj`, `TJ`, `'`, `"`) whose tracked position intersects `rect`
 /// from a decoded PDF content stream so redacted text cannot be recovered (FR-15.3).
 fn scrub_text_in_rect(data: &[u8], rect: [f64; 4]) -> (Vec<u8>, usize) {
@@ -525,7 +658,10 @@ fn scrub_text_in_rect(data: &[u8], rect: [f64; 4]) -> (Vec<u8>, usize) {
         } else {
             while i < data.len()
                 && !data[i].is_ascii_whitespace()
-                && !matches!(data[i], b'/' | b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'%')
+                && !matches!(
+                    data[i],
+                    b'/' | b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'%'
+                )
             {
                 i += 1;
             }
@@ -587,7 +723,14 @@ fn scrub_text_in_rect(data: &[u8], rect: [f64; 4]) -> (Vec<u8>, usize) {
             }
             "Tm" if nums.len() >= 6 => {
                 let n = nums.len();
-                tm = [nums[n - 6], nums[n - 5], nums[n - 4], nums[n - 3], nums[n - 2], nums[n - 1]];
+                tm = [
+                    nums[n - 6],
+                    nums[n - 5],
+                    nums[n - 4],
+                    nums[n - 3],
+                    nums[n - 2],
+                    nums[n - 1],
+                ];
                 tlm = tm;
             }
             "Tj" | "TJ" | "'" | "\"" => {
@@ -679,8 +822,13 @@ mod tests {
         let mut doc = PdfDocument::new();
         doc.add_blank_page(612.0, 792.0);
 
-        redact_page_area(&mut doc, 0, [100.0, 200.0, 300.0, 250.0], Some("[REDACTED]"))
-            .expect("redact page area");
+        redact_page_area(
+            &mut doc,
+            0,
+            [100.0, 200.0, 300.0, 250.0],
+            Some("[REDACTED]"),
+        )
+        .expect("redact page area");
 
         let content = doc.get_page_content(0).unwrap_or_default();
         let content_str = String::from_utf8_lossy(&content);
@@ -765,7 +913,40 @@ mod tests {
             .expect("redact area");
 
         let content_str = String::from_utf8_lossy(&doc.get_page_content(0).unwrap()).into_owned();
-        assert!(!content_str.contains("123-45-6789"), "redacted text must be removed from stream: {}", content_str);
-        assert!(content_str.contains("Public Header"), "non-overlapping text must remain: {}", content_str);
+        assert!(
+            !content_str.contains("123-45-6789"),
+            "redacted text must be removed from stream: {}",
+            content_str
+        );
+        assert!(
+            content_str.contains("Public Header"),
+            "non-overlapping text must remain: {}",
+            content_str
+        );
+    }
+
+    #[test]
+    fn test_redact_area_masks_overlapping_image_pixels() {
+        let mut doc = PdfDocument::new();
+        doc.add_blank_page(612.0, 792.0);
+        // White 10x10 RGB image placed at [100, 100, 200, 200]
+        let white_rgb = vec![255u8; 10 * 10 * 3];
+        ravpdf_edit::insert_raw_image(&mut doc, 0, white_rgb, 10, 10, 100.0, 100.0, 100.0, 100.0)
+            .expect("insert image");
+
+        // Redact the top-left quadrant [100, 150, 150, 200] in solid black
+        redact_page_area(&mut doc, 0, [100.0, 150.0, 150.0, 200.0], None).expect("redact image");
+
+        let images = ravpdf_edit::extract_page_images(&doc, 0).expect("extract images");
+        assert_eq!(images.len(), 1);
+        let pixels = match doc.objects.get(&images[0].obj_id) {
+            Some(Object::Stream(s)) => s.decode().expect("decode masked image"),
+            _ => panic!("missing image stream"),
+        };
+        // Top-left pixel (row 0, col 0) must be black (0, 0, 0)
+        assert_eq!(&pixels[0..3], &[0, 0, 0]);
+        // Bottom-right pixel (row 9, col 9) must remain white (255, 255, 255)
+        let br = (9 * 10 + 9) * 3;
+        assert_eq!(&pixels[br..br + 3], &[255, 255, 255]);
     }
 }

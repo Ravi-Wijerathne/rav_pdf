@@ -4,7 +4,7 @@
 
 use ravpdf_core::document::PdfDocument;
 use ravpdf_core::error::{PdfError, Result};
-use ravpdf_core::object::{ObjectId, Object, PdfDictionary, PdfName};
+use ravpdf_core::object::{Object, ObjectId, PdfDictionary, PdfName};
 use serde::{Deserialize, Serialize};
 
 /// Inserts a new blank page at `index` (0-based). If `index >= page_count()`, it appends.
@@ -177,7 +177,10 @@ pub fn delete_page(doc: &mut PdfDocument, index: usize) -> Result<()> {
     let pages_obj = doc
         .objects
         .get_mut(&pages_id)
-        .ok_or(PdfError::ObjectNotFound(pages_id.number, pages_id.generation))?;
+        .ok_or(PdfError::ObjectNotFound(
+            pages_id.number,
+            pages_id.generation,
+        ))?;
 
     let dict = pages_obj
         .as_dict_mut()
@@ -226,7 +229,10 @@ pub fn reorder_pages(doc: &mut PdfDocument, new_order: &[usize]) -> Result<()> {
     let pages_obj = doc
         .objects
         .get_mut(&pages_id)
-        .ok_or(PdfError::ObjectNotFound(pages_id.number, pages_id.generation))?;
+        .ok_or(PdfError::ObjectNotFound(
+            pages_id.number,
+            pages_id.generation,
+        ))?;
 
     let dict = pages_obj
         .as_dict_mut()
@@ -378,7 +384,8 @@ pub fn duplicate_page(doc: &mut PdfDocument, index: usize) -> Result<ObjectId> {
         new_page_dict.insert("Annots", Object::Array(cloned_annots));
     }
 
-    doc.objects.insert(new_page_id, Object::Dictionary(new_page_dict));
+    doc.objects
+        .insert(new_page_id, Object::Dictionary(new_page_dict));
 
     insert_page_id_at(doc, index + 1, new_page_id)?;
 
@@ -393,7 +400,10 @@ fn insert_page_id_at(doc: &mut PdfDocument, index: usize, page_id: ObjectId) -> 
     let pages_obj = doc
         .objects
         .get_mut(&pages_id)
-        .ok_or(PdfError::ObjectNotFound(pages_id.number, pages_id.generation))?;
+        .ok_or(PdfError::ObjectNotFound(
+            pages_id.number,
+            pages_id.generation,
+        ))?;
 
     let dict = pages_obj
         .as_dict_mut()
@@ -438,14 +448,17 @@ pub fn insert_pages_from_document(
     let mut id_map = std::collections::HashMap::new();
 
     for (offset, &src_idx) in source_indices.iter().enumerate() {
-        let src_page_id = *src_page_ids
-            .get(src_idx)
-            .ok_or_else(|| PdfError::InvalidStructure(format!("Source page {} out of range", src_idx)))?;
+        let src_page_id = *src_page_ids.get(src_idx).ok_or_else(|| {
+            PdfError::InvalidStructure(format!("Source page {} out of range", src_idx))
+        })?;
 
         let src_obj = source_doc
             .objects
             .get(&src_page_id)
-            .ok_or(PdfError::ObjectNotFound(src_page_id.number, src_page_id.generation))?;
+            .ok_or(PdfError::ObjectNotFound(
+                src_page_id.number,
+                src_page_id.generation,
+            ))?;
 
         let src_dict = src_obj
             .as_dict()
@@ -465,14 +478,24 @@ pub fn insert_pages_from_document(
                 let cloned_annots = match v {
                     Object::Array(arr) => Object::Array(
                         arr.iter()
-                            .map(|item| clone_object_graph(source_doc, target_doc, item, &mut id_map, true))
+                            .map(|item| {
+                                clone_object_graph(source_doc, target_doc, item, &mut id_map, true)
+                            })
                             .collect(),
                     ),
                     Object::Reference(rid) => {
                         if let Some(Object::Array(arr)) = source_doc.objects.get(rid) {
                             Object::Array(
                                 arr.iter()
-                                    .map(|item| clone_object_graph(source_doc, target_doc, item, &mut id_map, true))
+                                    .map(|item| {
+                                        clone_object_graph(
+                                            source_doc,
+                                            target_doc,
+                                            item,
+                                            &mut id_map,
+                                            true,
+                                        )
+                                    })
                                     .collect(),
                             )
                         } else {
@@ -484,7 +507,11 @@ pub fn insert_pages_from_document(
                 if let Object::Array(ref arr) = cloned_annots {
                     for item in arr {
                         if let Some(aid) = item.as_reference() {
-                            if let Some(ad) = target_doc.objects.get_mut(&aid).and_then(Object::as_dict_mut) {
+                            if let Some(ad) = target_doc
+                                .objects
+                                .get_mut(&aid)
+                                .and_then(Object::as_dict_mut)
+                            {
                                 ad.insert("P", new_page_id);
                             }
                         }
@@ -503,7 +530,11 @@ pub fn insert_pages_from_document(
             if !new_page_dict.contains_key("MediaBox") {
                 new_page_dict.insert(
                     "MediaBox",
-                    src_page_meta.media_box.iter().map(|&x| Object::Real(x)).collect::<Vec<_>>(),
+                    src_page_meta
+                        .media_box
+                        .iter()
+                        .map(|&x| Object::Real(x))
+                        .collect::<Vec<_>>(),
                 );
             }
             if !new_page_dict.contains_key("Rotate") && src_page_meta.rotate != 0 {
@@ -511,7 +542,9 @@ pub fn insert_pages_from_document(
             }
         }
 
-        target_doc.objects.insert(new_page_id, Object::Dictionary(new_page_dict));
+        target_doc
+            .objects
+            .insert(new_page_id, Object::Dictionary(new_page_dict));
 
         insert_page_id_at(target_doc, target_index + offset, new_page_id)?;
         inserted_ids.push(new_page_id);
@@ -573,9 +606,17 @@ mod tests {
         assert_eq!(doc.page_count(), 2);
 
         // Test all 5 Page Boundary Boxes (FR-06.8)
-        set_page_box(&mut doc, 0, PageBoxType::BleedBox, [5.0, 5.0, 607.0, 787.0]).expect("bleed box");
-        set_page_box(&mut doc, 0, PageBoxType::TrimBox, [15.0, 15.0, 597.0, 777.0]).expect("trim box");
-        set_page_box(&mut doc, 0, PageBoxType::ArtBox, [25.0, 25.0, 587.0, 767.0]).expect("art box");
+        set_page_box(&mut doc, 0, PageBoxType::BleedBox, [5.0, 5.0, 607.0, 787.0])
+            .expect("bleed box");
+        set_page_box(
+            &mut doc,
+            0,
+            PageBoxType::TrimBox,
+            [15.0, 15.0, 597.0, 777.0],
+        )
+        .expect("trim box");
+        set_page_box(&mut doc, 0, PageBoxType::ArtBox, [25.0, 25.0, 587.0, 767.0])
+            .expect("art box");
 
         let boxes = get_page_boxes(&doc, 0).expect("get boxes");
         assert_eq!(boxes.media_box, [0.0, 0.0, 612.0, 792.0]);
@@ -588,7 +629,8 @@ mod tests {
         let mut doc2 = PdfDocument::new();
         doc2.add_blank_page(500.0, 500.0);
         doc2.add_blank_page(400.0, 400.0);
-        let inserted = insert_pages_from_document(&mut doc, 1, &doc2, &[0, 1]).expect("insert pages");
+        let inserted =
+            insert_pages_from_document(&mut doc, 1, &doc2, &[0, 1]).expect("insert pages");
         assert_eq!(inserted.len(), 2);
         assert_eq!(doc.page_count(), 4);
 
@@ -604,4 +646,3 @@ mod tests {
         assert!(reorder_pages(&mut doc, &[0, 0, 1, 2]).is_err());
     }
 }
-

@@ -370,14 +370,8 @@ impl PluginRegistry {
 
 /// Helper function to validate semver compatibility (FR-36.5).
 fn is_version_compatible(required: &str, current: &str) -> bool {
-    let req_parts: Vec<u32> = required
-        .split('.')
-        .filter_map(|s| s.parse().ok())
-        .collect();
-    let cur_parts: Vec<u32> = current
-        .split('.')
-        .filter_map(|s| s.parse().ok())
-        .collect();
+    let req_parts: Vec<u32> = required.split('.').filter_map(|s| s.parse().ok()).collect();
+    let cur_parts: Vec<u32> = current.split('.').filter_map(|s| s.parse().ok()).collect();
 
     if req_parts.len() < 2 || cur_parts.len() < 2 {
         return true;
@@ -546,6 +540,8 @@ mod tests {
             .expect("dispatch action");
 
         assert!(res.is_some());
-        assert!(res.unwrap().contains("Applied sample draft watermark across 1 pages"));
+        assert!(res
+            .unwrap()
+            .contains("Applied sample draft watermark across 1 pages"));
     }
 }

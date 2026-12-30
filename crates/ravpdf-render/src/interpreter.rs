@@ -283,8 +283,8 @@ impl PdfFunction {
                             if (*n - 1.0).abs() > 1e-3 {
                                 const SUB_STEPS: usize = 8;
                                 for i in 1..SUB_STEPS {
-                                    let t =
-                                        pair[0] + (i as f32 / SUB_STEPS as f32) * (pair[1] - pair[0]);
+                                    let t = pair[0]
+                                        + (i as f32 / SUB_STEPS as f32) * (pair[1] - pair[0]);
                                     out.push(((t - d0) / span).clamp(0.0, 1.0));
                                 }
                             }
@@ -384,9 +384,7 @@ impl ActiveColorSpace {
 
     fn eval(&self, comps: &[f32]) -> PdfColor {
         match self {
-            ActiveColorSpace::DeviceGray => {
-                PdfColor::Gray(comps.first().copied().unwrap_or(0.0))
-            }
+            ActiveColorSpace::DeviceGray => PdfColor::Gray(comps.first().copied().unwrap_or(0.0)),
             ActiveColorSpace::DeviceRGB => PdfColor::Rgb(
                 comps.first().copied().unwrap_or(0.0),
                 comps.get(1).copied().unwrap_or(0.0),
@@ -520,18 +518,31 @@ impl ActiveColorSpace {
                     "DeviceRGB" | "RGB" => Some(ActiveColorSpace::DeviceRGB),
                     "DeviceCMYK" | "CMYK" => Some(ActiveColorSpace::DeviceCMYK),
                     "CalGray" => {
-                        let dict = arr.get(1).and_then(|o| resolve_obj(doc, o)).and_then(Object::as_dict)?;
+                        let dict = arr
+                            .get(1)
+                            .and_then(|o| resolve_obj(doc, o))
+                            .and_then(Object::as_dict)?;
                         let gamma = dict.get_f64("Gamma").unwrap_or(1.0) as f32;
-                        let wp = parse_f32_array3(doc, dict.get("WhitePoint")).unwrap_or(D65_WHITE_POINT);
+                        let wp = parse_f32_array3(doc, dict.get("WhitePoint"))
+                            .unwrap_or(D65_WHITE_POINT);
                         Some(ActiveColorSpace::CalGray {
-                            gamma: if gamma.is_finite() && gamma > 0.0 { gamma } else { 1.0 },
+                            gamma: if gamma.is_finite() && gamma > 0.0 {
+                                gamma
+                            } else {
+                                1.0
+                            },
                             white_point: wp,
                         })
                     }
                     "CalRGB" => {
-                        let dict = arr.get(1).and_then(|o| resolve_obj(doc, o)).and_then(Object::as_dict)?;
-                        let gamma = parse_f32_array3(doc, dict.get("Gamma")).unwrap_or([1.0, 1.0, 1.0]);
-                        let wp = parse_f32_array3(doc, dict.get("WhitePoint")).unwrap_or(D65_WHITE_POINT);
+                        let dict = arr
+                            .get(1)
+                            .and_then(|o| resolve_obj(doc, o))
+                            .and_then(Object::as_dict)?;
+                        let gamma =
+                            parse_f32_array3(doc, dict.get("Gamma")).unwrap_or([1.0, 1.0, 1.0]);
+                        let wp = parse_f32_array3(doc, dict.get("WhitePoint"))
+                            .unwrap_or(D65_WHITE_POINT);
                         let matrix = parse_f32_array9(doc, dict.get("Matrix"))
                             .unwrap_or([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
                         Some(ActiveColorSpace::CalRGB {
@@ -541,8 +552,12 @@ impl ActiveColorSpace {
                         })
                     }
                     "Lab" => {
-                        let dict = arr.get(1).and_then(|o| resolve_obj(doc, o)).and_then(Object::as_dict)?;
-                        let wp = parse_f32_array3(doc, dict.get("WhitePoint")).unwrap_or(D65_WHITE_POINT);
+                        let dict = arr
+                            .get(1)
+                            .and_then(|o| resolve_obj(doc, o))
+                            .and_then(Object::as_dict)?;
+                        let wp = parse_f32_array3(doc, dict.get("WhitePoint"))
+                            .unwrap_or(D65_WHITE_POINT);
                         let range = dict
                             .get("Range")
                             .and_then(|o| resolve_obj(doc, o))
@@ -576,8 +591,7 @@ impl ActiveColorSpace {
                             .get(2)
                             .and_then(|o| Self::resolve(doc, resources, o, depth + 1))
                             .unwrap_or(ActiveColorSpace::DeviceRGB);
-                        let tint_transform =
-                            arr.get(3).and_then(|o| PdfFunction::parse(doc, o, 0));
+                        let tint_transform = arr.get(3).and_then(|o| PdfFunction::parse(doc, o, 0));
                         Some(ActiveColorSpace::Separation {
                             name: sep_name,
                             alternate: Box::new(alternate),
@@ -611,8 +625,7 @@ impl ActiveColorSpace {
                             .and_then(|o| resolve_obj(doc, o))
                             .and_then(Object::as_dict)?;
                         if let Some(alt_obj) = stream_dict.get("Alternate") {
-                            if let Some(alt_cs) =
-                                Self::resolve(doc, resources, alt_obj, depth + 1)
+                            if let Some(alt_cs) = Self::resolve(doc, resources, alt_obj, depth + 1)
                             {
                                 return Some(alt_cs);
                             }
@@ -1270,8 +1283,7 @@ impl<'a> ContentInterpreter<'a> {
             // General Color Space & Color Setting Operators (ISO 32000-1 Section 8.6.8)
             "cs" => {
                 if let Some(cs_obj) = args.first() {
-                    if let Some(cs) =
-                        ActiveColorSpace::resolve(self.doc, self.resources, cs_obj, 0)
+                    if let Some(cs) = ActiveColorSpace::resolve(self.doc, self.resources, cs_obj, 0)
                     {
                         self.color_spaces.fill_cs = cs;
                         self.color_spaces.fill_explicit = true;
@@ -1280,8 +1292,7 @@ impl<'a> ContentInterpreter<'a> {
             }
             "CS" => {
                 if let Some(cs_obj) = args.first() {
-                    if let Some(cs) =
-                        ActiveColorSpace::resolve(self.doc, self.resources, cs_obj, 0)
+                    if let Some(cs) = ActiveColorSpace::resolve(self.doc, self.resources, cs_obj, 0)
                     {
                         self.color_spaces.stroke_cs = cs;
                         self.color_spaces.stroke_explicit = true;
@@ -1639,8 +1650,13 @@ impl<'a> ContentInterpreter<'a> {
                     paint.set_color(self.state.fill_color.to_skia_color(self.state.fill_alpha));
                     paint.blend_mode = self.state.blend_mode;
                     paint.anti_alias = true;
-                    self.pixmap
-                        .fill_path(&path, &paint, rule, self.state.ctm, self.current_mask.as_ref());
+                    self.pixmap.fill_path(
+                        &path,
+                        &paint,
+                        rule,
+                        self.state.ctm,
+                        self.current_mask.as_ref(),
+                    );
                 }
                 if stroke {
                     let mut paint = Paint::default();
@@ -1671,8 +1687,13 @@ impl<'a> ContentInterpreter<'a> {
                         dash,
                     };
 
-                    self.pixmap
-                        .stroke_path(&path, &paint, &skia_stroke, self.state.ctm, self.current_mask.as_ref());
+                    self.pixmap.stroke_path(
+                        &path,
+                        &paint,
+                        &skia_stroke,
+                        self.state.ctm,
+                        self.current_mask.as_ref(),
+                    );
                 }
             }
         }
@@ -1780,7 +1801,11 @@ impl<'a> ContentInterpreter<'a> {
 
         let mut rgba_pixels = Vec::new();
         if rgba_pixels.try_reserve_exact(rgba_len).is_err() {
-            tracing::warn!(width, height, "Failed to allocate RGBA buffer for image XObject");
+            tracing::warn!(
+                width,
+                height,
+                "Failed to allocate RGBA buffer for image XObject"
+            );
             return Ok(());
         }
 
@@ -1924,8 +1949,14 @@ impl<'a> ContentInterpreter<'a> {
             blend_mode: self.state.blend_mode,
         };
 
-        self.pixmap
-            .draw_pixmap(0, 0, img_pixmap.as_ref(), &paint, final_transform, self.current_mask.as_ref());
+        self.pixmap.draw_pixmap(
+            0,
+            0,
+            img_pixmap.as_ref(),
+            &paint,
+            final_transform,
+            self.current_mask.as_ref(),
+        );
 
         Ok(())
     }
@@ -1955,9 +1986,10 @@ impl<'a> ContentInterpreter<'a> {
         let form_res = resources_override
             .or_else(|| match stream.dict.get("Resources") {
                 Some(Object::Dictionary(d)) => Some(d),
-                Some(Object::Reference(id)) => {
-                    self.doc.and_then(|d| d.objects.get(id)).and_then(Object::as_dict)
-                }
+                Some(Object::Reference(id)) => self
+                    .doc
+                    .and_then(|d| d.objects.get(id))
+                    .and_then(Object::as_dict),
                 _ => None,
             })
             .or(self.resources);
@@ -2557,22 +2589,22 @@ impl<'a> ContentInterpreter<'a> {
                                 if eff_a > 0.005 {
                                     let existing = pixels[idx];
                                     let inv_a = 1.0 - eff_a;
-                                    let new_r = ((r * eff_a
-                                        + (existing.red() as f32 / 255.0) * inv_a)
-                                        * 255.0)
-                                        .round() as u8;
-                                    let new_g = ((g * eff_a
-                                        + (existing.green() as f32 / 255.0) * inv_a)
-                                        * 255.0)
-                                        .round() as u8;
-                                    let new_b = ((b * eff_a
-                                        + (existing.blue() as f32 / 255.0) * inv_a)
-                                        * 255.0)
-                                        .round() as u8;
-                                    let new_a = ((eff_a
-                                        + (existing.alpha() as f32 / 255.0) * inv_a)
-                                        * 255.0)
-                                        .round() as u8;
+                                    let new_r =
+                                        ((r * eff_a + (existing.red() as f32 / 255.0) * inv_a)
+                                            * 255.0)
+                                            .round() as u8;
+                                    let new_g =
+                                        ((g * eff_a + (existing.green() as f32 / 255.0) * inv_a)
+                                            * 255.0)
+                                            .round() as u8;
+                                    let new_b =
+                                        ((b * eff_a + (existing.blue() as f32 / 255.0) * inv_a)
+                                            * 255.0)
+                                            .round() as u8;
+                                    let new_a =
+                                        ((eff_a + (existing.alpha() as f32 / 255.0) * inv_a)
+                                            * 255.0)
+                                            .round() as u8;
                                     if let Some(c) = tiny_skia::PremultipliedColorU8::from_rgba(
                                         new_r, new_g, new_b, new_a,
                                     ) {
@@ -2764,9 +2796,7 @@ fn get_system_font(
                 })
                 .as_deref(),
             (false, false, false, false) => SANS_REG
-                .get_or_init(|| {
-                    load_first_font(&["/System/Library/Fonts/Supplemental/Arial.ttf"])
-                })
+                .get_or_init(|| load_first_font(&["/System/Library/Fonts/Supplemental/Arial.ttf"]))
                 .as_deref(),
         }
     }
@@ -2798,18 +2828,12 @@ fn get_system_font(
                 .as_deref(),
             (true, _, true, false) => MONO_BOLD
                 .get_or_init(|| {
-                    load_first_font(&[
-                        r"C:\Windows\Fonts\courbd.ttf",
-                        r"C:\Windows\Fonts\cour.ttf",
-                    ])
+                    load_first_font(&[r"C:\Windows\Fonts\courbd.ttf", r"C:\Windows\Fonts\cour.ttf"])
                 })
                 .as_deref(),
             (true, _, false, true) => MONO_ITAL
                 .get_or_init(|| {
-                    load_first_font(&[
-                        r"C:\Windows\Fonts\couri.ttf",
-                        r"C:\Windows\Fonts\cour.ttf",
-                    ])
+                    load_first_font(&[r"C:\Windows\Fonts\couri.ttf", r"C:\Windows\Fonts\cour.ttf"])
                 })
                 .as_deref(),
             (true, _, false, false) => MONO_REG

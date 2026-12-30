@@ -91,7 +91,11 @@ pub struct ActionSequence {
 }
 
 impl ActionSequence {
-    pub fn new(name: impl Into<String>, description: impl Into<String>, actions: Vec<BatchAction>) -> Self {
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        actions: Vec<BatchAction>,
+    ) -> Self {
         Self {
             name: name.into(),
             description: description.into(),
@@ -103,7 +107,9 @@ impl ActionSequence {
     pub fn template_prepare_for_distribution() -> Self {
         Self {
             name: "Prepare for Distribution".to_string(),
-            description: "Sanitizes metadata, flattens interactive form fields, and optimizes file size.".to_string(),
+            description:
+                "Sanitizes metadata, flattens interactive form fields, and optimizes file size."
+                    .to_string(),
             actions: vec![
                 BatchAction::SanitizeMetadata,
                 BatchAction::FlattenForms,

@@ -94,11 +94,7 @@ pub fn flatten_form(doc: &mut PdfDocument) -> Result<()> {
                 let _ = stream.compress_flate();
                 doc.objects.insert(stream_id, Object::Stream(stream));
 
-                if let Some(p_dict) = doc
-                    .objects
-                    .get_mut(&page_id)
-                    .and_then(Object::as_dict_mut)
-                {
+                if let Some(p_dict) = doc.objects.get_mut(&page_id).and_then(Object::as_dict_mut) {
                     match p_dict.get_mut("Contents") {
                         Some(Object::Array(arr)) => {
                             arr.push(Object::Reference(stream_id));
@@ -120,11 +116,7 @@ pub fn flatten_form(doc: &mut PdfDocument) -> Result<()> {
 
             // Always remove widget reference from page /Annots to prevent dangling refs
             if let Some(field_id) = field.id {
-                if let Some(p_dict) = doc
-                    .objects
-                    .get_mut(&page_id)
-                    .and_then(Object::as_dict_mut)
-                {
+                if let Some(p_dict) = doc.objects.get_mut(&page_id).and_then(Object::as_dict_mut) {
                     if let Some(annots) = p_dict.get_array_mut("Annots") {
                         annots.retain(|a| a.as_reference() != Some(field_id));
                     }
@@ -140,11 +132,7 @@ pub fn flatten_form(doc: &mut PdfDocument) -> Result<()> {
 
     // Remove /AcroForm from catalog
     let root_id = doc.root_id;
-    if let Some(catalog) = doc
-        .objects
-        .get_mut(&root_id)
-        .and_then(Object::as_dict_mut)
-    {
+    if let Some(catalog) = doc.objects.get_mut(&root_id).and_then(Object::as_dict_mut) {
         catalog.remove("AcroForm");
     }
 
@@ -171,7 +159,11 @@ mod tests {
         flatten_form(&mut doc).expect("flatten form");
 
         let content = String::from_utf8_lossy(&doc.get_page_content(0).unwrap()).into_owned();
-        assert!(content.contains("(A\\(B\\)\\\\C) Tj"), "must escape PDF literal: {}", content);
+        assert!(
+            content.contains("(A\\(B\\)\\\\C) Tj"),
+            "must escape PDF literal: {}",
+            content
+        );
 
         let page_id = doc.page_ids()[0];
         let page_dict = doc.objects.get(&page_id).unwrap().as_dict().unwrap();

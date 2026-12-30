@@ -112,10 +112,26 @@ impl PdfColor {
                 white_point,
             } => {
                 let l_clamped = l.clamp(0.0, 100.0);
-                let a_min = if range[0].is_finite() { range[0] } else { -100.0 };
-                let a_max = if range[1].is_finite() { range[1] } else { 100.0 };
-                let b_min = if range[2].is_finite() { range[2] } else { -100.0 };
-                let b_max = if range[3].is_finite() { range[3] } else { 100.0 };
+                let a_min = if range[0].is_finite() {
+                    range[0]
+                } else {
+                    -100.0
+                };
+                let a_max = if range[1].is_finite() {
+                    range[1]
+                } else {
+                    100.0
+                };
+                let b_min = if range[2].is_finite() {
+                    range[2]
+                } else {
+                    -100.0
+                };
+                let b_max = if range[3].is_finite() {
+                    range[3]
+                } else {
+                    100.0
+                };
                 let a_clamped = a.clamp(a_min.min(a_max), a_min.max(a_max));
                 let b_clamped = b.clamp(b_min.min(b_max), b_min.max(b_max));
                 let fy = (l_clamped + 16.0) / 116.0;
@@ -214,7 +230,10 @@ mod tests {
             white_point: d65,
         };
         let (r, g, b) = lab_white.to_rgb();
-        assert!(r > 0.95 && g > 0.95 && b > 0.95, "L*=100 Lab should be white");
+        assert!(
+            r > 0.95 && g > 0.95 && b > 0.95,
+            "L*=100 Lab should be white"
+        );
 
         let separation = PdfColor::Separation {
             name: "PANTONE 185 C".into(),

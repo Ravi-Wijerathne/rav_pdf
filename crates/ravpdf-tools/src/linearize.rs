@@ -127,16 +127,24 @@ pub fn linearize_document(doc: &PdfDocument) -> Result<Vec<u8>> {
     let hint_stream_start = output.len();
     let mut hint_dict = PdfDictionary::new();
     hint_dict.insert("S", Object::Integer(100)); // Shared object hint table offset
-    let hint_stream_data = format!("PrimaryPageHintTable:Pages={},Root={}", page_count, doc.root_id.number);
+    let hint_stream_data = format!(
+        "PrimaryPageHintTable:Pages={},Root={}",
+        page_count, doc.root_id.number
+    );
     let hint_stream = PdfStream::with_plain_data(hint_dict, hint_stream_data.into_bytes());
 
     let mut hint_bytes = Vec::new();
-    write_object_to_bytes(&mut hint_bytes, ObjectId::new(hint_stream_id, 0), &Object::Stream(hint_stream))?;
+    write_object_to_bytes(
+        &mut hint_bytes,
+        ObjectId::new(hint_stream_id, 0),
+        &Object::Stream(hint_stream),
+    )?;
     output.write_all(&hint_bytes)?;
     let hint_stream_len = output.len() - hint_stream_start;
 
     // First page objects & xref tracking
-    let mut obj_offsets: std::collections::BTreeMap<ObjectId, usize> = std::collections::BTreeMap::new();
+    let mut obj_offsets: std::collections::BTreeMap<ObjectId, usize> =
+        std::collections::BTreeMap::new();
     obj_offsets.insert(ObjectId::new(lin_dict_id, 0), lin_dict_start);
     obj_offsets.insert(ObjectId::new(hint_stream_id, 0), hint_stream_start);
 
@@ -287,10 +295,7 @@ fn write_xref_section(
         if num == 0 {
             out.write_all(b"0000000000 65535 f \r\n")?;
         } else {
-            let offset = offsets
-                .get(&ObjectId::new(num, 0))
-                .copied()
-                .unwrap_or(0);
+            let offset = offsets.get(&ObjectId::new(num, 0)).copied().unwrap_or(0);
             write!(out, "{:010} 00000 n \r\n", offset)?;
         }
     }
@@ -305,10 +310,7 @@ fn write_full_xref(
     writeln!(out, "xref\n0 {}", max_id + 1)?;
     out.write_all(b"0000000000 65535 f \r\n")?;
     for num in 1..=max_id {
-        let offset = offsets
-            .get(&ObjectId::new(num, 0))
-            .copied()
-            .unwrap_or(0);
+        let offset = offsets.get(&ObjectId::new(num, 0)).copied().unwrap_or(0);
         write!(out, "{:010} 00000 n \r\n", offset)?;
     }
     Ok(())

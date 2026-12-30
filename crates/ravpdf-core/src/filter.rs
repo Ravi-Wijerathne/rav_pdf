@@ -834,9 +834,13 @@ pub fn encode_lzw(data: &[u8], early_change: bool) -> Result<Vec<u8>> {
                 let target = if early_change { 511 } else { 512 };
                 if code_just_added == target && code_size < 10 {
                     code_size = 10;
-                } else if code_just_added == (if early_change { 1023 } else { 1024 }) && code_size < 11 {
+                } else if code_just_added == (if early_change { 1023 } else { 1024 })
+                    && code_size < 11
+                {
                     code_size = 11;
-                } else if code_just_added == (if early_change { 2047 } else { 2048 }) && code_size < 12 {
+                } else if code_just_added == (if early_change { 2047 } else { 2048 })
+                    && code_size < 12
+                {
                     code_size = 12;
                 }
             } else {
@@ -890,7 +894,10 @@ pub fn encode_dct(rgb_data: &[u8], width: u32, height: u32, quality: u8) -> Resu
     if rgb_data.len() != expected_len {
         return Err(PdfError::FilterError(format!(
             "DCTEncode error: expected RGB buffer size {} for {}x{} image, got {}",
-            expected_len, width, height, rgb_data.len()
+            expected_len,
+            width,
+            height,
+            rgb_data.len()
         )));
     }
 
@@ -899,9 +906,15 @@ pub fn encode_dct(rgb_data: &[u8], width: u32, height: u32, quality: u8) -> Resu
 
     let mut output = Vec::new();
     let mut cursor = Cursor::new(&mut output);
-    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, quality.clamp(1, 100));
+    let mut encoder =
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, quality.clamp(1, 100));
     encoder
-        .encode(rgb_img.as_raw(), width, height, image::ExtendedColorType::Rgb8)
+        .encode(
+            rgb_img.as_raw(),
+            width,
+            height,
+            image::ExtendedColorType::Rgb8,
+        )
         .map_err(|e| PdfError::FilterError(format!("DCTEncode error: {}", e)))?;
     drop(encoder);
     Ok(output)
@@ -1007,7 +1020,11 @@ fn decode_ccitt_fax_limited(
     max_size: usize,
 ) -> Result<Vec<u8>> {
     let width = params.columns.max(1);
-    let height = if params.rows > 0 { Some(params.rows) } else { None };
+    let height = if params.rows > 0 {
+        Some(params.rows)
+    } else {
+        None
+    };
     let width_usize = usize::try_from(width)
         .map_err(|_| PdfError::FilterError("CCITTFaxDecode width exceeds usize".into()))?;
     let bytes_per_row = width_usize.div_ceil(8);
@@ -1025,7 +1042,10 @@ fn decode_ccitt_fax_limited(
 
     if params.k < 0 {
         // Group 4 (2D MMR)
-        let reader = data.iter().copied().map(std::result::Result::<u8, Infallible>::Ok);
+        let reader = data
+            .iter()
+            .copied()
+            .map(std::result::Result::<u8, Infallible>::Ok);
         let mut decoder = fax::decoder::Group4Decoder::new(reader, width)
             .map_err(|e| PdfError::FilterError(format!("CCITTFax G4 init error: {:?}", e)))?;
 
@@ -1065,7 +1085,10 @@ fn decode_ccitt_fax_limited(
         }
     } else {
         // Group 3 (1D)
-        let reader = data.iter().copied().map(std::result::Result::<u8, Infallible>::Ok);
+        let reader = data
+            .iter()
+            .copied()
+            .map(std::result::Result::<u8, Infallible>::Ok);
         let mut decoder = fax::decoder::Group3Decoder::new(reader)
             .map_err(|e| PdfError::FilterError(format!("CCITTFax G3 init error: {:?}", e)))?;
 
@@ -1200,7 +1223,8 @@ mod tests {
 
     #[test]
     fn test_flate_roundtrip() {
-        let original = b"The quick brown fox jumps over the lazy dog. ISO 32000-1 specification test.";
+        let original =
+            b"The quick brown fox jumps over the lazy dog. ISO 32000-1 specification test.";
         let compressed = encode_flate(original).expect("encode flate");
         let decompressed = decode_flate(&compressed).expect("decode flate");
         assert_eq!(original.to_vec(), decompressed);
@@ -1375,7 +1399,8 @@ mod tests {
         assert!(jpeg_bytes.ends_with(&[0xFF, 0xD9])); // JPEG EOI
 
         // Decode with dimensions
-        let (decoded_rgb, w, h) = decode_dct_with_dimensions(&jpeg_bytes).expect("decode dct with dims");
+        let (decoded_rgb, w, h) =
+            decode_dct_with_dimensions(&jpeg_bytes).expect("decode dct with dims");
         assert_eq!(w, width);
         assert_eq!(h, height);
         assert_eq!(decoded_rgb.len(), (width * height * 3) as usize);
@@ -1454,11 +1479,17 @@ mod tests {
 
         let enc_early = encode_lzw(&large_data, true).expect("encode lzw EarlyChange=true");
         let dec_early = decode_lzw(&enc_early, true).expect("decode lzw EarlyChange=true");
-        assert_eq!(large_data, dec_early, "EarlyChange=true roundtrip must match");
+        assert_eq!(
+            large_data, dec_early,
+            "EarlyChange=true roundtrip must match"
+        );
 
         let enc_late = encode_lzw(&large_data, false).expect("encode lzw EarlyChange=false");
         let dec_late = decode_lzw(&enc_late, false).expect("decode lzw EarlyChange=false");
-        assert_eq!(large_data, dec_late, "EarlyChange=false roundtrip must match");
+        assert_eq!(
+            large_data, dec_late,
+            "EarlyChange=false roundtrip must match"
+        );
     }
 
     #[test]
@@ -1494,7 +1525,10 @@ mod tests {
         }
 
         let encoded = encode_ccitt_fax(&bitmap, width, height, false).expect("encode CCITT G4");
-        assert!(!encoded.is_empty(), "Encoded CCITT stream should not be empty");
+        assert!(
+            !encoded.is_empty(),
+            "Encoded CCITT stream should not be empty"
+        );
 
         let params = CcittFaxParams {
             k: -1, // Group 4
@@ -1504,7 +1538,10 @@ mod tests {
             ..Default::default()
         };
         let decoded = decode_ccitt_fax(&encoded, &params).expect("decode CCITT G4");
-        assert_eq!(bitmap, decoded, "CCITT G4 decoded bitmap must match original bitmap");
+        assert_eq!(
+            bitmap, decoded,
+            "CCITT G4 decoded bitmap must match original bitmap"
+        );
     }
 
     #[test]

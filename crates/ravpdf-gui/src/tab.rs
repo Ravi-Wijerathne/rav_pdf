@@ -84,7 +84,11 @@ impl DocumentTab {
 
     /// Fast O(1) dimension lookup for any page in points, taking view display rotation into account.
     pub fn get_page_dim(&self, page_idx: usize) -> (f32, f32) {
-        let (mut w, mut h) = self.page_dimensions.get(page_idx).copied().unwrap_or((612.0, 792.0));
+        let (mut w, mut h) = self
+            .page_dimensions
+            .get(page_idx)
+            .copied()
+            .unwrap_or((612.0, 792.0));
         let view_rot = self.rotation.rem_euclid(360);
         if view_rot == 90 || view_rot == 270 {
             std::mem::swap(&mut w, &mut h);
@@ -168,7 +172,11 @@ impl DocumentTab {
         }
 
         if let Some(tex) = self.continuous_page_textures.get(&page_idx) {
-            if let Some(pos) = self.continuous_page_order.iter().position(|&p| p == page_idx) {
+            if let Some(pos) = self
+                .continuous_page_order
+                .iter()
+                .position(|&p| p == page_idx)
+            {
                 self.continuous_page_order.remove(pos);
             }
             self.continuous_page_order.push_back(page_idx);
@@ -339,7 +347,10 @@ impl DocumentTab {
                 };
 
                 let tex = ctx.load_texture(
-                    format!("page_view_tab_{}_{}_p{:.1}", self.id, self.current_page, ppp),
+                    format!(
+                        "page_view_tab_{}_{}_p{:.1}",
+                        self.id, self.current_page, ppp
+                    ),
                     color_image,
                     TextureOptions::LINEAR,
                 );
@@ -404,14 +415,12 @@ impl DocumentTab {
             None => return Vec::new(),
         };
 
-        let oc_props = match catalog.get("OCProperties").and_then(|obj| {
-            match obj {
-                ravpdf_core::object::Object::Dictionary(d) => Some(d.clone()),
-                ravpdf_core::object::Object::Reference(id) => {
-                    self.doc.get_object(*id).and_then(|o| o.as_dict().cloned())
-                }
-                _ => None,
+        let oc_props = match catalog.get("OCProperties").and_then(|obj| match obj {
+            ravpdf_core::object::Object::Dictionary(d) => Some(d.clone()),
+            ravpdf_core::object::Object::Reference(id) => {
+                self.doc.get_object(*id).and_then(|o| o.as_dict().cloned())
             }
+            _ => None,
         }) {
             Some(p) => p,
             None => return Vec::new(),
@@ -422,7 +431,9 @@ impl DocumentTab {
         if let Some(d_obj) = oc_props.get("D") {
             let d_dict = match d_obj {
                 ravpdf_core::object::Object::Dictionary(d) => Some(d),
-                ravpdf_core::object::Object::Reference(id) => self.doc.get_object(*id).and_then(|o| o.as_dict()),
+                ravpdf_core::object::Object::Reference(id) => {
+                    self.doc.get_object(*id).and_then(|o| o.as_dict())
+                }
                 _ => None,
             };
             if let Some(d) = d_dict {
@@ -452,7 +463,9 @@ impl DocumentTab {
                 };
 
                 if let Some(dict) = ocg_dict {
-                    let name = dict.get_str("Name").unwrap_or_else(|| "Unnamed Layer".to_string());
+                    let name = dict
+                        .get_str("Name")
+                        .unwrap_or_else(|| "Unnamed Layer".to_string());
                     let is_default_off = default_off_ids.contains(&ocg_id_str);
                     let is_hidden_by_user =
                         self.hidden_ocgs.contains(&ocg_id_str) || self.hidden_ocgs.contains(&name);
@@ -523,10 +536,7 @@ mod tests {
         let mut oc_props = PdfDictionary::new();
         oc_props.insert(
             "OCGs",
-            Object::Array(vec![
-                Object::Reference(ocg1_id),
-                Object::Reference(ocg2_id),
-            ]),
+            Object::Array(vec![Object::Reference(ocg1_id), Object::Reference(ocg2_id)]),
         );
 
         let mut d_dict = PdfDictionary::new();

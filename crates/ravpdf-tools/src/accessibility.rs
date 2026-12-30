@@ -89,7 +89,11 @@ impl AccessibilityReport {
             self.passed_count,
             self.failed_count,
             self.manual_check_count,
-            if self.is_compliant { "COMPLIANT" } else { "NON-COMPLIANT" }
+            if self.is_compliant {
+                "COMPLIANT"
+            } else {
+                "NON-COMPLIANT"
+            }
         )
     }
 }
@@ -99,19 +103,32 @@ pub fn audit_accessibility(doc: &PdfDocument) -> Result<AccessibilityReport> {
     let mut rules = Vec::new();
 
     let catalog = doc.catalog().cloned().unwrap_or_default();
-    let info_dict = doc.info_id.and_then(|id| doc.get_object(id)).and_then(Object::as_dict);
+    let info_dict = doc
+        .info_id
+        .and_then(|id| doc.get_object(id))
+        .and_then(Object::as_dict);
 
     // 1. FR-21.9: Document Title in Metadata
     let title_opt = info_dict.and_then(|d| d.get_str("Title"));
-    let has_valid_title = title_opt.as_ref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+    let has_valid_title = title_opt
+        .as_ref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
     rules.push(AccessibilityRule {
         id: "PDF-UA-DocTitle".into(),
         standard: "PDF/UA 7.1 & WCAG 2.4.2".into(),
         category: AccessibilityCategory::Document,
         title: "Document Title Specified in Metadata".into(),
-        status: if has_valid_title { AccessibilityStatus::Passed } else { AccessibilityStatus::Failed },
+        status: if has_valid_title {
+            AccessibilityStatus::Passed
+        } else {
+            AccessibilityStatus::Failed
+        },
         description: if has_valid_title {
-            format!("Document title is defined: \"{}\"", title_opt.unwrap_or_default())
+            format!(
+                "Document title is defined: \"{}\"",
+                title_opt.unwrap_or_default()
+            )
         } else {
             "Document lacks a non-empty /Title entry in the /Info metadata dictionary.".into()
         },
@@ -151,15 +168,25 @@ pub fn audit_accessibility(doc: &PdfDocument) -> Result<AccessibilityReport> {
 
     // 3. FR-21.6: Document Natural Language
     let lang_opt = catalog.get_str("Lang");
-    let has_lang = lang_opt.as_ref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+    let has_lang = lang_opt
+        .as_ref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
     rules.push(AccessibilityRule {
         id: "PDF-UA-Lang".into(),
         standard: "PDF/UA 7.2 & WCAG 3.1.1".into(),
         category: AccessibilityCategory::Document,
         title: "Document Primary Natural Language".into(),
-        status: if has_lang { AccessibilityStatus::Passed } else { AccessibilityStatus::Failed },
+        status: if has_lang {
+            AccessibilityStatus::Passed
+        } else {
+            AccessibilityStatus::Failed
+        },
         description: if has_lang {
-            format!("Primary language is set to '{}'.", lang_opt.unwrap_or_default())
+            format!(
+                "Primary language is set to '{}'.",
+                lang_opt.unwrap_or_default()
+            )
         } else {
             "Document Catalog lacks a /Lang entry (RFC 3066 / BCP 47 language code).".into()
         },
@@ -187,11 +214,16 @@ pub fn audit_accessibility(doc: &PdfDocument) -> Result<AccessibilityReport> {
         standard: "ISO 32000-1 Clause 14.8 & PDF/UA 7.1".into(),
         category: AccessibilityCategory::HeadingsAndStructure,
         title: "Tagged PDF Conformance (MarkInfo)".into(),
-        status: if is_marked { AccessibilityStatus::Passed } else { AccessibilityStatus::Failed },
+        status: if is_marked {
+            AccessibilityStatus::Passed
+        } else {
+            AccessibilityStatus::Failed
+        },
         description: if is_marked {
             "Document catalog contains /MarkInfo << /Marked true >>.".into()
         } else {
-            "Document is not tagged. Screen readers cannot reliably ascertain reading structure.".into()
+            "Document is not tagged. Screen readers cannot reliably ascertain reading structure."
+                .into()
         },
         remediation_hint: "Tag document structure and enable Marked flag in MarkInfo.".into(),
         can_auto_fix: true,
@@ -204,7 +236,11 @@ pub fn audit_accessibility(doc: &PdfDocument) -> Result<AccessibilityReport> {
         standard: "ISO 32000-1 Clause 14.7.2".into(),
         category: AccessibilityCategory::HeadingsAndStructure,
         title: "Document Structure Tree Root".into(),
-        status: if has_struct_tree { AccessibilityStatus::Passed } else { AccessibilityStatus::Failed },
+        status: if has_struct_tree {
+            AccessibilityStatus::Passed
+        } else {
+            AccessibilityStatus::Failed
+        },
         description: if has_struct_tree {
             "Document contains a /StructTreeRoot structure hierarchy.".into()
         } else {
@@ -233,9 +269,14 @@ pub fn audit_accessibility(doc: &PdfDocument) -> Result<AccessibilityReport> {
         standard: "PDF/UA 7.1 & WCAG 2.4.3".into(),
         category: AccessibilityCategory::PageOrder,
         title: "Page Tab Order Set to Structure (/Tabs /S)".into(),
-        status: if tab_order_passed { AccessibilityStatus::Passed } else { AccessibilityStatus::Failed },
+        status: if tab_order_passed {
+            AccessibilityStatus::Passed
+        } else {
+            AccessibilityStatus::Failed
+        },
         description: if tab_order_passed {
-            "All pages specify /Tabs /S ensuring keyboard navigation matches document structure.".into()
+            "All pages specify /Tabs /S ensuring keyboard navigation matches document structure."
+                .into()
         } else {
             format!(
                 "Pages {:?} do not have /Tabs set to Structure (/S).",
@@ -257,8 +298,12 @@ pub fn audit_accessibility(doc: &PdfDocument) -> Result<AccessibilityReport> {
                     for xobj_ref in xobj_dict.map.values() {
                         if let Some(obj) = doc.resolve(xobj_ref) {
                             let (subtype, has_alt) = match obj {
-                                Object::Stream(s) => (s.dict.get_name("Subtype"), s.dict.get("Alt").is_some()),
-                                Object::Dictionary(d) => (d.get_name("Subtype"), d.get("Alt").is_some()),
+                                Object::Stream(s) => {
+                                    (s.dict.get_name("Subtype"), s.dict.get("Alt").is_some())
+                                }
+                                Object::Dictionary(d) => {
+                                    (d.get_name("Subtype"), d.get("Alt").is_some())
+                                }
                                 _ => (None, false),
                             };
                             if subtype == Some("Image") {
@@ -316,7 +361,9 @@ pub fn audit_accessibility(doc: &PdfDocument) -> Result<AccessibilityReport> {
         category: AccessibilityCategory::Tables,
         title: "Table Header & Cell Association".into(),
         status: AccessibilityStatus::NeedsManualCheck,
-        description: "Verify that tabular content uses /Table, /TR, /TH header cells, and /TD data cells.".into(),
+        description:
+            "Verify that tabular content uses /Table, /TR, /TH header cells, and /TD data cells."
+                .into(),
         remediation_hint: "Ensure data tables designate column/row header cells (/TH).".into(),
         can_auto_fix: false,
     });
@@ -404,7 +451,9 @@ pub fn fix_document_title(doc: &mut PdfDocument, title: &str) -> Result<()> {
 pub fn fix_document_language(doc: &mut PdfDocument, lang: &str) -> Result<()> {
     let clean_lang = lang.trim();
     if clean_lang.is_empty() {
-        return Err(PdfError::InvalidStructure("Language code cannot be empty".into()));
+        return Err(PdfError::InvalidStructure(
+            "Language code cannot be empty".into(),
+        ));
     }
 
     let root_id = doc.root_id;
@@ -414,7 +463,9 @@ pub fn fix_document_language(doc: &mut PdfDocument, lang: &str) -> Result<()> {
             return Ok(());
         }
     }
-    Err(PdfError::InvalidStructure("Missing document root catalog".into()))
+    Err(PdfError::InvalidStructure(
+        "Missing document root catalog".into(),
+    ))
 }
 
 /// Sets /Tabs /S (Structure order) on all pages in the document (FR-21.10).
@@ -474,7 +525,8 @@ pub fn fix_ensure_tagged_pdf(doc: &mut PdfDocument) -> Result<()> {
         struct_tree.insert("RoleMap", role_map);
         struct_tree.insert("K", vec![]);
 
-        doc.objects.insert(struct_tree_id, Object::Dictionary(struct_tree));
+        doc.objects
+            .insert(struct_tree_id, Object::Dictionary(struct_tree));
 
         if let Some(obj) = doc.get_object_mut(root_id) {
             if let Some(catalog) = obj.as_dict_mut() {
@@ -493,7 +545,10 @@ pub fn remediate_all_automatic(
     default_lang: &str,
 ) -> Result<AccessibilityReport> {
     // 1. Ensure title and display preference
-    let current_info = doc.info_id.and_then(|id| doc.get_object(id)).and_then(Object::as_dict);
+    let current_info = doc
+        .info_id
+        .and_then(|id| doc.get_object(id))
+        .and_then(Object::as_dict);
     let title_to_use = current_info
         .and_then(|d| d.get_str("Title"))
         .filter(|s| !s.trim().is_empty())
@@ -550,7 +605,10 @@ mod tests {
 
         // Verify page tabs
         let page_id = doc.page_ids()[0];
-        let page_dict = doc.get_object(page_id).and_then(Object::as_dict).expect("page dict");
+        let page_dict = doc
+            .get_object(page_id)
+            .and_then(Object::as_dict)
+            .expect("page dict");
         assert_eq!(page_dict.get_name("Tabs"), Some("S"));
     }
 }

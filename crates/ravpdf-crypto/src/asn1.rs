@@ -150,7 +150,10 @@ pub fn encode_ia5_string(s: &str) -> Vec<u8> {
 pub fn encode_oid(oid_str: &str) -> Result<Vec<u8>> {
     let parts: Vec<u64> = oid_str
         .split('.')
-        .map(|p| p.parse::<u64>().map_err(|e| anyhow!("Invalid OID segment '{}': {}", p, e)))
+        .map(|p| {
+            p.parse::<u64>()
+                .map_err(|e| anyhow!("Invalid OID segment '{}': {}", p, e))
+        })
         .collect::<Result<Vec<u64>>>()?;
 
     if parts.len() < 2 {
@@ -214,11 +217,16 @@ pub fn parse_tlv(data: &[u8]) -> Result<(u8, &[u8], &[u8])> {
     let len: usize = if first_len < 128 {
         first_len as usize
     } else if first_len == 0x80 {
-        return Err(anyhow!("BER indefinite length encoding is not permitted in DER"));
+        return Err(anyhow!(
+            "BER indefinite length encoding is not permitted in DER"
+        ));
     } else {
         let num_bytes = (first_len & 0x7F) as usize;
         if num_bytes > std::mem::size_of::<usize>() {
-            return Err(anyhow!("ASN.1 length prefix too large ({} bytes)", num_bytes));
+            return Err(anyhow!(
+                "ASN.1 length prefix too large ({} bytes)",
+                num_bytes
+            ));
         }
         let len_end = idx
             .checked_add(num_bytes)
@@ -260,15 +268,15 @@ mod tests {
         let der = encode_oid("1.2.840.113549.1.7.2").expect("encode oid");
         assert_eq!(der[0], TAG_OID);
         // 1*40 + 2 = 42 (0x2A), 840 = 0x86 0x48, 113549 = 0x86 0xF7 0x0D, 1 = 0x01, 7 = 0x07, 2 = 0x02
-        assert_eq!(&der[2..], &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02]);
+        assert_eq!(
+            &der[2..],
+            &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02]
+        );
     }
 
     #[test]
     fn test_asn1_tlv_roundtrip() {
-        let seq = encode_sequence(&[
-            encode_integer_u64(42),
-            encode_utf8_string("RavPDF Engine"),
-        ]);
+        let seq = encode_sequence(&[encode_integer_u64(42), encode_utf8_string("RavPDF Engine")]);
         let (tag, val, rem) = parse_tlv(&seq).expect("parse tlv");
         assert_eq!(tag, TAG_SEQUENCE);
         assert!(rem.is_empty());

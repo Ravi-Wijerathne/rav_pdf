@@ -277,11 +277,7 @@ pub fn find_and_replace(
     Ok(grand_total)
 }
 
-fn replace_in_content_stream(
-    data: &[u8],
-    regex: &Regex,
-    replacement: &str,
-) -> (Vec<u8>, usize) {
+fn replace_in_content_stream(data: &[u8], regex: &Regex, replacement: &str) -> (Vec<u8>, usize) {
     let mut out = Vec::with_capacity(data.len());
     let mut count = 0;
     let mut i = 0;
@@ -481,15 +477,8 @@ mod tests {
         let initial_text = extract_page_text(&doc, 0).expect("extract");
         assert_eq!(initial_text, "Hello World");
 
-        let replaced = find_and_replace(
-            &mut doc,
-            "World",
-            "RavPDF Developer",
-            true,
-            false,
-            false,
-        )
-        .expect("replace");
+        let replaced = find_and_replace(&mut doc, "World", "RavPDF Developer", true, false, false)
+            .expect("replace");
 
         assert_eq!(replaced, 1);
         let updated_text = extract_page_text(&doc, 0).expect("extract updated");
@@ -511,7 +500,8 @@ mod tests {
     #[test]
     fn test_tj_kerning_numbers_do_not_insert_spaces() {
         let mut doc = PdfDocument::new();
-        let content = b"BT /F1 12 Tf 72 720 Td [(He) -20 (ll) 15.5 (o)] TJ 100 0 Td (World) Tj ET".to_vec();
+        let content =
+            b"BT /F1 12 Tf 72 720 Td [(He) -20 (ll) 15.5 (o)] TJ 100 0 Td (World) Tj ET".to_vec();
         doc.add_page_with_content(612.0, 792.0, content);
 
         let text = extract_page_text(&doc, 0).expect("extract TJ text");
@@ -533,4 +523,3 @@ mod tests {
         assert_eq!(whole_word_matches[0].match_text, "cat");
     }
 }
-

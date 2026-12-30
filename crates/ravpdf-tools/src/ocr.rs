@@ -68,7 +68,22 @@ pub const SUPPORTED_LANGUAGES: &[(&str, &str)] = &[
 pub fn is_supported_language(lang: &str) -> bool {
     let lower = lang.to_ascii_lowercase();
     SUPPORTED_LANGUAGES.iter().any(|(code, _)| *code == lower)
-        || matches!(lower.as_str(), "en" | "es" | "fr" | "de" | "it" | "pt" | "nl" | "ru" | "el" | "ar" | "zh" | "ja" | "ko" | "hi")
+        || matches!(
+            lower.as_str(),
+            "en" | "es"
+                | "fr"
+                | "de"
+                | "it"
+                | "pt"
+                | "nl"
+                | "ru"
+                | "el"
+                | "ar"
+                | "zh"
+                | "ja"
+                | "ko"
+                | "hi"
+        )
 }
 
 /// Normalizes language code to standard ISO 639-2/3 identifier.
@@ -360,7 +375,9 @@ pub fn recognize_image_text(
 ) -> Result<OcrPageResult> {
     // Tier 1: Try system Tesseract CLI if available
     if let Some(tess_bin) = find_tesseract_binary() {
-        if let Ok(tess_res) = run_tesseract_ocr(&tess_bin, img, crop_box, box_width, box_height, config) {
+        if let Ok(tess_res) =
+            run_tesseract_ocr(&tess_bin, img, crop_box, box_width, box_height, config)
+        {
             if !tess_res.lines.is_empty() {
                 return Ok(tess_res);
             }
@@ -417,7 +434,8 @@ fn run_tesseract_ocr(
     let scale_x = box_width / width;
     let scale_y = box_height / height;
 
-    let mut lines_map: std::collections::BTreeMap<(i32, i32, i32), Vec<OcrWord>> = std::collections::BTreeMap::new();
+    let mut lines_map: std::collections::BTreeMap<(i32, i32, i32), Vec<OcrWord>> =
+        std::collections::BTreeMap::new();
     let mut total_words = 0;
     let mut total_confidence = 0.0;
     let mut uncertain_words_count = 0;
@@ -467,7 +485,10 @@ fn run_tesseract_ocr(
             font_size,
         };
 
-        lines_map.entry((block_num, par_num, line_num)).or_default().push(word);
+        lines_map
+            .entry((block_num, par_num, line_num))
+            .or_default()
+            .push(word);
     }
 
     let mut lines = Vec::new();
@@ -479,9 +500,19 @@ fn run_tesseract_ocr(
         }
         let line_x1 = words.first().map(|w| w.rect[0]).unwrap_or(0.0);
         let line_x2 = words.last().map(|w| w.rect[2]).unwrap_or(0.0);
-        let line_y1 = words.iter().map(|w| w.rect[1]).fold(f64::INFINITY, f64::min);
-        let line_y2 = words.iter().map(|w| w.rect[3]).fold(f64::NEG_INFINITY, f64::max);
-        let line_text = words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+        let line_y1 = words
+            .iter()
+            .map(|w| w.rect[1])
+            .fold(f64::INFINITY, f64::min);
+        let line_y2 = words
+            .iter()
+            .map(|w| w.rect[3])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let line_text = words
+            .iter()
+            .map(|w| w.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
         let line_conf = words.iter().map(|w| w.confidence).sum::<f32>() / (words.len() as f32);
 
         full_text_lines.push(line_text.clone());
@@ -647,7 +678,11 @@ fn recognize_image_text_fallback(
             let line_y1 = crop_box[1] + ((height - bottom_y) as f64) * scale_y;
             let line_y2 = crop_box[1] + ((height - top_y) as f64) * scale_y;
 
-            let line_text = words.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
+            let line_text = words
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
             full_text_lines.push(line_text.clone());
             let line_conf = words.iter().map(|w| w.confidence).sum::<f32>() / (words.len() as f32);
 
@@ -834,7 +869,8 @@ fn to_grayscale(img: &RgbaImage) -> GrayImage {
     for y in 0..height {
         for x in 0..width {
             let p = img.get_pixel(x, y);
-            let luma = (0.299 * (p[0] as f32) + 0.587 * (p[1] as f32) + 0.114 * (p[2] as f32)).round() as u8;
+            let luma = (0.299 * (p[0] as f32) + 0.587 * (p[1] as f32) + 0.114 * (p[2] as f32))
+                .round() as u8;
             gray.put_pixel(x, y, Luma([luma]));
         }
     }
@@ -1220,9 +1256,30 @@ fn classify_word_glyph_features(
         // Boost confidence if word matches standard common vocabulary
         let upper = word_str.to_ascii_uppercase();
         let common_words = [
-            "THE", "AND", "FOR", "ARE", "BUT", "NOT", "YOU", "ALL", "ANY", "CAN",
-            "REPORT", "INVOICE", "DATE", "PAGE", "TOTAL", "CONFIDENTIAL", "NAME",
-            "DOCUMENT", "STANDARD", "SYSTEM", "TEST", "FILE", "TABLE", "USER",
+            "THE",
+            "AND",
+            "FOR",
+            "ARE",
+            "BUT",
+            "NOT",
+            "YOU",
+            "ALL",
+            "ANY",
+            "CAN",
+            "REPORT",
+            "INVOICE",
+            "DATE",
+            "PAGE",
+            "TOTAL",
+            "CONFIDENTIAL",
+            "NAME",
+            "DOCUMENT",
+            "STANDARD",
+            "SYSTEM",
+            "TEST",
+            "FILE",
+            "TABLE",
+            "USER",
         ];
         if common_words.iter().any(|&w| w == upper) {
             avg_conf = (avg_conf * 1.1).min(0.98);
@@ -1353,7 +1410,10 @@ mod tests {
 
         let page = doc.get_page(0).expect("get page");
         let res = page.resources.as_ref().expect("page resources");
-        let fonts = res.get("Font").and_then(|f| f.as_dict()).expect("font dictionary");
+        let fonts = res
+            .get("Font")
+            .and_then(|f| f.as_dict())
+            .expect("font dictionary");
         assert!(fonts.contains_key("F1"));
     }
 
@@ -1367,7 +1427,8 @@ mod tests {
         }
 
         let config = OcrConfig::default();
-        let (doc, ocr_res) = create_pdf_from_image_with_ocr(&img, &config).expect("create pdf from image with OCR");
+        let (doc, ocr_res) =
+            create_pdf_from_image_with_ocr(&img, &config).expect("create pdf from image with OCR");
 
         assert_eq!(doc.page_count(), 1);
         assert!(!ocr_res.lines.is_empty());
@@ -1388,7 +1449,8 @@ mod tests {
             ..Default::default()
         };
         let crop_box = [0.0, 0.0, 100.0, 50.0];
-        let res = recognize_image_text(&img, crop_box, 100.0, 50.0, &config).expect("cyrillic recognition");
+        let res = recognize_image_text(&img, crop_box, 100.0, 50.0, &config)
+            .expect("cyrillic recognition");
         assert!(!res.lines.is_empty());
         // Verify Cyrillic character recognition occurred
         let text = &res.full_text;
@@ -1410,7 +1472,8 @@ mod tests {
             dpi: 2400,
             ..Default::default()
         };
-        let (high_doc, _) = create_pdf_from_image_with_ocr(&img, &high_cfg).expect("high dpi clamped");
+        let (high_doc, _) =
+            create_pdf_from_image_with_ocr(&img, &high_cfg).expect("high dpi clamped");
         let high_page = high_doc.get_page(0).expect("high page");
         let expected_w = 144.0 * 72.0 / 600.0;
         assert!((high_page.media_box[2] - expected_w).abs() < 1e-4);
@@ -1448,8 +1511,12 @@ mod tests {
         };
         inject_ocr_content_layer(&mut doc_exact, pid_exact, &result, &exact_cfg).expect("exact");
         inject_ocr_content_layer(&mut doc_std, pid_std, &result, &std_cfg).expect("std");
-        let exact_stream = String::from_utf8_lossy(&doc_exact.get_page_content(0).expect("exact content")).into_owned();
-        let std_stream = String::from_utf8_lossy(&doc_std.get_page_content(0).expect("std content")).into_owned();
+        let exact_stream =
+            String::from_utf8_lossy(&doc_exact.get_page_content(0).expect("exact content"))
+                .into_owned();
+        let std_stream =
+            String::from_utf8_lossy(&doc_std.get_page_content(0).expect("std content"))
+                .into_owned();
         assert!(exact_stream.contains(" Tz\n"));
         assert!(exact_stream.contains("100 Tz\n"));
         assert!(!std_stream.contains(" Tz\n"));

@@ -212,7 +212,9 @@ pub fn extract_page_images(doc: &PdfDocument, page_index: usize) -> Result<Vec<P
                 // Preceding token is ExtGState resource name
                 if token_idx >= 1 {
                     if let Token::Name(gs_name) = &tokens[token_idx - 1] {
-                        if let Some(alpha) = resolve_extgstate_opacity(page.resources.as_ref(), gs_name, doc) {
+                        if let Some(alpha) =
+                            resolve_extgstate_opacity(page.resources.as_ref(), gs_name, doc)
+                        {
                             cur_state.opacity = alpha;
                         }
                     }
@@ -230,67 +232,72 @@ pub fn extract_page_images(doc: &PdfDocument, page_index: usize) -> Result<Vec<P
             }
             Token::Keyword(op) if op == "Do" && token_idx >= 1 => {
                 if let Token::Name(name) = &tokens[token_idx - 1] {
-                        if let Some(&obj_id) = xobjects_map.get(name) {
-                            if let Some(Object::Stream(stream)) = doc.objects.get(&obj_id) {
-                                let subtype = stream.dict.get_name("Subtype").unwrap_or("");
-                                if subtype == "Image" {
-                                    let pixel_w = stream.dict.get_i64("Width").unwrap_or(0).max(0) as u32;
-                                    let pixel_h = stream.dict.get_i64("Height").unwrap_or(0).max(0) as u32;
-                                    let cs = stream
-                                        .dict
-                                        .get_name("ColorSpace")
-                                        .unwrap_or("DeviceRGB")
-                                        .to_string();
-                                    let bpc = stream.dict.get_i64("BitsPerComponent").unwrap_or(8) as u8;
-                                    let filter = stream.dict.get_name("Filter").map(|s| s.to_string());
+                    if let Some(&obj_id) = xobjects_map.get(name) {
+                        if let Some(Object::Stream(stream)) = doc.objects.get(&obj_id) {
+                            let subtype = stream.dict.get_name("Subtype").unwrap_or("");
+                            if subtype == "Image" {
+                                let pixel_w =
+                                    stream.dict.get_i64("Width").unwrap_or(0).max(0) as u32;
+                                let pixel_h =
+                                    stream.dict.get_i64("Height").unwrap_or(0).max(0) as u32;
+                                let cs = stream
+                                    .dict
+                                    .get_name("ColorSpace")
+                                    .unwrap_or("DeviceRGB")
+                                    .to_string();
+                                let bpc =
+                                    stream.dict.get_i64("BitsPerComponent").unwrap_or(8) as u8;
+                                let filter = stream.dict.get_name("Filter").map(|s| s.to_string());
 
-                                    let m = cur_state.ctm;
-                                    let a = m[0];
-                                    let b = m[1];
-                                    let c = m[2];
-                                    let d = m[3];
-                                    let e = m[4];
-                                    let f = m[5];
+                                let m = cur_state.ctm;
+                                let a = m[0];
+                                let b = m[1];
+                                let c = m[2];
+                                let d = m[3];
+                                let e = m[4];
+                                let f = m[5];
 
-                                    let sx = (a * a + b * b).sqrt();
-                                    let sy = (c * c + d * d).sqrt();
-                                    let det = a * d - b * c;
-                                    let flipped_h = det < 0.0 && (a < 0.0 || (a.abs() < 1e-6 && b < 0.0));
-                                    let flipped_v = det < 0.0 && (d < 0.0 || (d.abs() < 1e-6 && c < 0.0));
+                                let sx = (a * a + b * b).sqrt();
+                                let sy = (c * c + d * d).sqrt();
+                                let det = a * d - b * c;
+                                let flipped_h =
+                                    det < 0.0 && (a < 0.0 || (a.abs() < 1e-6 && b < 0.0));
+                                let flipped_v =
+                                    det < 0.0 && (d < 0.0 || (d.abs() < 1e-6 && c < 0.0));
 
-                                    let (base_a, base_b) = if flipped_h { (-a, -b) } else { (a, b) };
-                                    let rot_rad = base_b.atan2(base_a);
-                                    let rot_deg = rot_rad.to_degrees().rem_euclid(360.0);
+                                let (base_a, base_b) = if flipped_h { (-a, -b) } else { (a, b) };
+                                let rot_rad = base_b.atan2(base_a);
+                                let rot_deg = rot_rad.to_degrees().rem_euclid(360.0);
 
-                                    let cx = e + 0.5 * (a + c);
-                                    let cy = f + 0.5 * (b + d);
-                                    let display_x = cx - 0.5 * sx;
-                                    let display_y = cy - 0.5 * sy;
+                                let cx = e + 0.5 * (a + c);
+                                let cy = f + 0.5 * (b + d);
+                                let display_x = cx - 0.5 * sx;
+                                let display_y = cy - 0.5 * sy;
 
-                                    images.push(PageImage {
-                                        name: name.clone(),
-                                        obj_id,
-                                        pixel_width: pixel_w,
-                                        pixel_height: pixel_h,
-                                        color_space: cs,
-                                        bits_per_component: bpc,
-                                        filter,
-                                        matrix: m,
-                                        display_x,
-                                        display_y,
-                                        display_width: sx,
-                                        display_height: sy,
-                                        rotation_deg: rot_deg,
-                                        flipped_h,
-                                        flipped_v,
-                                        opacity: cur_state.opacity,
-                                        clip_rect: cur_state.clip_rect,
-                                    });
-                                }
+                                images.push(PageImage {
+                                    name: name.clone(),
+                                    obj_id,
+                                    pixel_width: pixel_w,
+                                    pixel_height: pixel_h,
+                                    color_space: cs,
+                                    bits_per_component: bpc,
+                                    filter,
+                                    matrix: m,
+                                    display_x,
+                                    display_y,
+                                    display_width: sx,
+                                    display_height: sy,
+                                    rotation_deg: rot_deg,
+                                    flipped_h,
+                                    flipped_v,
+                                    opacity: cur_state.opacity,
+                                    clip_rect: cur_state.clip_rect,
+                                });
                             }
                         }
                     }
                 }
+            }
             _ => {}
         }
         token_idx += 1;
@@ -322,7 +329,11 @@ pub fn replace_page_image(
 
     let xobjs = match res_dict.get("XObject") {
         Some(Object::Dictionary(d)) => d,
-        _ => return Err(PdfError::InvalidStructure("Page has no XObject resources".into())),
+        _ => {
+            return Err(PdfError::InvalidStructure(
+                "Page has no XObject resources".into(),
+            ))
+        }
     };
 
     let obj_id = match xobjs.get(image_name) {
@@ -416,8 +427,7 @@ pub fn extract_image_to_file(
     if filter == Some("DCTDecode") {
         // Raw stream data is JPEG
         let data = &stream.raw_data;
-        std::fs::write(output_path, data)
-            .map_err(PdfError::Io)?;
+        std::fs::write(output_path, data).map_err(PdfError::Io)?;
         return Ok(output_path.to_path_buf());
     }
 
@@ -425,13 +435,23 @@ pub fn extract_image_to_file(
 
     if width > 0 && height > 0 {
         if color_space == "DeviceRGB" && decoded.len() >= (width * height * 3) as usize {
-            if let Some(img) = image::RgbImage::from_raw(width, height, decoded[..(width * height * 3) as usize].to_vec()) {
-                img.save(output_path).map_err(|e| PdfError::InvalidStructure(format!("Save image failed: {}", e)))?;
+            if let Some(img) = image::RgbImage::from_raw(
+                width,
+                height,
+                decoded[..(width * height * 3) as usize].to_vec(),
+            ) {
+                img.save(output_path)
+                    .map_err(|e| PdfError::InvalidStructure(format!("Save image failed: {}", e)))?;
                 return Ok(output_path.to_path_buf());
             }
         } else if color_space == "DeviceGray" && decoded.len() >= (width * height) as usize {
-            if let Some(img) = image::GrayImage::from_raw(width, height, decoded[..(width * height) as usize].to_vec()) {
-                img.save(output_path).map_err(|e| PdfError::InvalidStructure(format!("Save image failed: {}", e)))?;
+            if let Some(img) = image::GrayImage::from_raw(
+                width,
+                height,
+                decoded[..(width * height) as usize].to_vec(),
+            ) {
+                img.save(output_path)
+                    .map_err(|e| PdfError::InvalidStructure(format!("Save image failed: {}", e)))?;
                 return Ok(output_path.to_path_buf());
             }
         } else if color_space == "DeviceCMYK" && decoded.len() >= (width * height * 4) as usize {
@@ -450,15 +470,15 @@ pub fn extract_image_to_file(
                 rgb_bytes.push(b);
             }
             if let Some(img) = image::RgbImage::from_raw(width, height, rgb_bytes) {
-                img.save(output_path).map_err(|e| PdfError::InvalidStructure(format!("Save image failed: {}", e)))?;
+                img.save(output_path)
+                    .map_err(|e| PdfError::InvalidStructure(format!("Save image failed: {}", e)))?;
                 return Ok(output_path.to_path_buf());
             }
         }
     }
 
     // Fallback: write decoded raw bytes
-    std::fs::write(output_path, &decoded)
-        .map_err(PdfError::Io)?;
+    std::fs::write(output_path, &decoded).map_err(PdfError::Io)?;
     Ok(output_path.to_path_buf())
 }
 
@@ -470,8 +490,7 @@ pub fn extract_all_images_to_dir(
     page_index: Option<usize>,
     output_dir: &Path,
 ) -> Result<Vec<PathBuf>> {
-    std::fs::create_dir_all(output_dir)
-        .map_err(PdfError::Io)?;
+    std::fs::create_dir_all(output_dir).map_err(PdfError::Io)?;
 
     let pages: Vec<usize> = if let Some(p) = page_index {
         vec![p]
@@ -486,7 +505,11 @@ pub fn extract_all_images_to_dir(
         if let Ok(images) = extract_page_images(doc, p) {
             for (idx, im) in images.iter().enumerate() {
                 if seen_ids.insert(im.obj_id) {
-                    let ext = if im.filter.as_deref() == Some("DCTDecode") { "jpg" } else { "png" };
+                    let ext = if im.filter.as_deref() == Some("DCTDecode") {
+                        "jpg"
+                    } else {
+                        "png"
+                    };
                     let clean_name = im.name.trim_start_matches('/').replace('/', "_");
                     let filename = format!("page_{}_img_{}_{}.{}", p + 1, idx + 1, clean_name, ext);
                     let out_path = output_dir.join(filename);
@@ -504,11 +527,7 @@ pub fn extract_all_images_to_dir(
 /// Deletes an image invocation from the page's content stream and optionally removes it from `/Resources`.
 ///
 /// Conforms to ISO 32000-1 Clause 8.9. Traceability: FR-05.3.
-pub fn delete_page_image(
-    doc: &mut PdfDocument,
-    page_index: usize,
-    image_name: &str,
-) -> Result<()> {
+pub fn delete_page_image(doc: &mut PdfDocument, page_index: usize, image_name: &str) -> Result<()> {
     let page_ids = doc.page_ids();
     let page_id = *page_ids
         .get(page_index)
@@ -559,8 +578,12 @@ pub fn transform_page_image(
             PdfError::InvalidStructure(format!("Image '{}' not found on page", image_name))
         })?;
 
-    let new_pos = options.position.unwrap_or((target.display_x, target.display_y));
-    let mut new_size = options.size.unwrap_or((target.display_width, target.display_height));
+    let new_pos = options
+        .position
+        .unwrap_or((target.display_x, target.display_y));
+    let mut new_size = options
+        .size
+        .unwrap_or((target.display_width, target.display_height));
 
     if options.lock_aspect_ratio && target.display_width > 0.0 && target.display_height > 0.0 {
         let orig_aspect = target.display_width / target.display_height;
@@ -576,8 +599,16 @@ pub fn transform_page_image(
     let cos_r = rot_rad.cos();
     let sin_r = rot_rad.sin();
 
-    let sx = if options.flip_h { -new_size.0 } else { new_size.0 };
-    let sy = if options.flip_v { -new_size.1 } else { new_size.1 };
+    let sx = if options.flip_h {
+        -new_size.0
+    } else {
+        new_size.0
+    };
+    let sy = if options.flip_v {
+        -new_size.1
+    } else {
+        new_size.1
+    };
 
     let a = sx * cos_r;
     let b = sx * sin_r;
@@ -800,7 +831,8 @@ pub fn reorder_page_image(
         let mut new_stream =
             ravpdf_core::object::PdfStream::with_plain_data(PdfDictionary::new(), reassembled);
         let _ = new_stream.compress_flate();
-        doc.objects.insert(new_stream_id, Object::Stream(new_stream));
+        doc.objects
+            .insert(new_stream_id, Object::Stream(new_stream));
 
         if let Some(page_dict) = doc.objects.get_mut(&page_id).and_then(Object::as_dict_mut) {
             page_dict.insert("Contents", new_stream_id);
@@ -984,7 +1016,10 @@ fn resolve_extgstate_opacity(
         _ => None,
     }?;
 
-    gs_dict.get_f64("ca").or_else(|| gs_dict.get_f64("CA")).map(|v| v as f32)
+    gs_dict
+        .get_f64("ca")
+        .or_else(|| gs_dict.get_f64("CA"))
+        .map(|v| v as f32)
 }
 
 fn split_into_drawing_blocks(data: &[u8]) -> Vec<String> {
@@ -1259,18 +1294,8 @@ mod tests {
 
         // Insert a 2x2 test image at (100, 200) with size (300, 150)
         let raw_pixels = vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0];
-        insert_raw_image(
-            &mut doc,
-            0,
-            raw_pixels,
-            2,
-            2,
-            100.0,
-            200.0,
-            300.0,
-            150.0,
-        )
-        .expect("insert image");
+        insert_raw_image(&mut doc, 0, raw_pixels, 2, 2, 100.0, 200.0, 300.0, 150.0)
+            .expect("insert image");
 
         // 1. Extract and inspect metadata
         let images = extract_page_images(&doc, 0).expect("extract images");
@@ -1359,7 +1384,8 @@ mod tests {
         doc.objects.insert(id10, Object::Stream(s10));
 
         let c_id = doc.next_object_id();
-        let content = b"q\n100 0 0 100 10 10 cm\n/Im1 Do\nQ\nq\n50 0 0 50 200 200 cm\n/Im10 Do\nQ\n";
+        let content =
+            b"q\n100 0 0 100 10 10 cm\n/Im1 Do\nQ\nq\n50 0 0 50 200 200 cm\n/Im10 Do\nQ\n";
         doc.objects.insert(
             c_id,
             Object::Stream(ravpdf_core::object::PdfStream::with_plain_data(
@@ -1373,7 +1399,12 @@ mod tests {
         xobjs.insert("Im10", id10);
         let mut res = PdfDictionary::new();
         res.insert("XObject", xobjs);
-        let page_dict = doc.objects.get_mut(&page_id).unwrap().as_dict_mut().unwrap();
+        let page_dict = doc
+            .objects
+            .get_mut(&page_id)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap();
         page_dict.insert("Contents", c_id);
         page_dict.insert("Resources", res);
 
@@ -1434,7 +1465,15 @@ mod tests {
         let cy = m[5] + 0.5 * (m[1] + m[3]);
         assert!((cx - 200.0).abs() < 0.01, "expected cx=200, got {}", cx);
         assert!((cy - 250.0).abs() < 0.01, "expected cy=250, got {}", cy);
-        assert!((m[4] - 250.0).abs() < 0.01, "expected rotated e=250, got {}", m[4]);
-        assert!((m[5] - 150.0).abs() < 0.01, "expected rotated f=150, got {}", m[5]);
+        assert!(
+            (m[4] - 250.0).abs() < 0.01,
+            "expected rotated e=250, got {}",
+            m[4]
+        );
+        assert!(
+            (m[5] - 150.0).abs() < 0.01,
+            "expected rotated f=150, got {}",
+            m[5]
+        );
     }
 }

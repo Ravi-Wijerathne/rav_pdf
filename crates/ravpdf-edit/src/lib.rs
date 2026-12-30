@@ -20,8 +20,8 @@ pub use combine::{
 };
 pub use content::{
     append_text_block, extract_page_text_spans, insert_formatted_text_block, insert_image_file,
-    insert_raw_image, replace_text_span_in_page, suggest_font_substitute,
-    FontSubstitute, FormattedTextBlockOptions, TextAlignment, TextSpan,
+    insert_raw_image, replace_text_span_in_page, suggest_font_substitute, FontSubstitute,
+    FormattedTextBlockOptions, TextAlignment, TextSpan,
 };
 pub use create::{
     create_pdf_from_images, create_pdf_from_markdown, create_pdf_from_raw_images,
@@ -42,4 +42,3 @@ pub use pages::{
     insert_pages_from_document, reorder_pages, replace_page, rotate_page, set_page_box,
     PageBoxType, PageBoxes,
 };
-

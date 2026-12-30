@@ -68,7 +68,11 @@ pub fn render_page_annotations_with_ocgs(
     }
 }
 
-fn is_annotation_hidden(doc: &PdfDocument, dict: &PdfDictionary, hidden_ocgs: &HashSet<String>) -> bool {
+fn is_annotation_hidden(
+    doc: &PdfDocument,
+    dict: &PdfDictionary,
+    hidden_ocgs: &HashSet<String>,
+) -> bool {
     // ISO 32000-1 Table 165: Bit 2 (Hidden = 2), Bit 6 (NoView = 32)
     let flags = dict.get_i64("F").unwrap_or(0);
     if (flags & (2 | 32)) != 0 {
@@ -152,8 +156,7 @@ fn render_single_annotation(
                     .and_then(Object::as_dict);
                 let mut interpreter = ContentInterpreter::with_doc(pixmap, doc, crop_box, zoom);
                 interpreter.hidden_ocgs = hidden_ocgs.clone();
-                if let Err(err) =
-                    interpreter.render_appearance_stream(s, annot_rect, ap_resources)
+                if let Err(err) = interpreter.render_appearance_stream(s, annot_rect, ap_resources)
                 {
                     tracing::warn!(error = %err, "Failed to render annotation appearance stream");
                 }
@@ -248,7 +251,11 @@ fn render_single_annotation(
             pb.move_to(cur_x, base_y);
             while cur_x < rx + rw {
                 let next_x = (cur_x + step).min(rx + rw);
-                let next_y = if up { base_y - 2.0 * zoom } else { base_y + 2.0 * zoom };
+                let next_y = if up {
+                    base_y - 2.0 * zoom
+                } else {
+                    base_y + 2.0 * zoom
+                };
                 pb.line_to(next_x, next_y);
                 cur_x = next_x;
                 up = !up;

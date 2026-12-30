@@ -13,10 +13,10 @@ pub enum Token {
     StringLiteral(Vec<u8>),
     HexString(Vec<u8>),
     Name(String),
-    ArrayOpen,     // [
-    ArrayClose,    // ]
-    DictOpen,      // <<
-    DictClose,     // >>
+    ArrayOpen,  // [
+    ArrayClose, // ]
+    DictOpen,   // <<
+    DictClose,  // >>
     Eof,
 }
 
@@ -390,7 +390,12 @@ mod tests {
 
     #[test]
     fn test_lexer_rejects_non_finite_reals() {
-        for raw in [b"inf".as_slice(), b"-inf".as_slice(), b"infinity".as_slice(), b"NaN".as_slice()] {
+        for raw in [
+            b"inf".as_slice(),
+            b"-inf".as_slice(),
+            b"infinity".as_slice(),
+            b"NaN".as_slice(),
+        ] {
             let mut lexer = Lexer::new(raw);
             assert!(matches!(lexer.next_token(), Err(PdfError::ParseError(_))));
         }

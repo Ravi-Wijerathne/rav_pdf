@@ -51,7 +51,11 @@ pub fn export_form_data(doc: &PdfDocument, format: FormDataFormat) -> Result<Str
 /// Imports form data into the document's interactive fields (FR-11.3.2).
 ///
 /// Returns the number of fields whose values were successfully updated.
-pub fn import_form_data(doc: &mut PdfDocument, data: &str, format: FormDataFormat) -> Result<usize> {
+pub fn import_form_data(
+    doc: &mut PdfDocument,
+    data: &str,
+    format: FormDataFormat,
+) -> Result<usize> {
     let incoming_map = match format {
         FormDataFormat::Fdf => parse_fdf(data)?,
         FormDataFormat::Xfdf => parse_xfdf(data)?,
@@ -198,7 +202,8 @@ fn parse_xfdf(data: &str) -> Result<HashMap<String, String>> {
                     if let Some(val_start_tag) = block.find("<value>") {
                         let val_start = val_start_tag + 7;
                         if let Some(val_end_tag) = block[val_start..].find("</value>") {
-                            let field_val = unescape_xml(&block[val_start..val_start + val_end_tag]);
+                            let field_val =
+                                unescape_xml(&block[val_start..val_start + val_end_tag]);
                             map.insert(field_name, field_val);
                         }
                     }
@@ -558,14 +563,21 @@ mod tests {
   </fields>
 </xfdf>"#;
 
-        let updated = import_form_data(&mut doc, new_xfdf, FormDataFormat::Xfdf).expect("import xfdf");
+        let updated =
+            import_form_data(&mut doc, new_xfdf, FormDataFormat::Xfdf).expect("import xfdf");
         assert_eq!(updated, 2);
 
         let fields_after = get_form_fields(&doc).expect("get fields");
-        let name_field = fields_after.iter().find(|f| f.name == "ApplicantName").unwrap();
+        let name_field = fields_after
+            .iter()
+            .find(|f| f.name == "ApplicantName")
+            .unwrap();
         assert_eq!(name_field.value.as_deref(), Some("Robert Smith"));
 
-        let check_field = fields_after.iter().find(|f| f.name == "AgreeTerms").unwrap();
+        let check_field = fields_after
+            .iter()
+            .find(|f| f.name == "AgreeTerms")
+            .unwrap();
         assert_eq!(check_field.value.as_deref(), Some("Off"));
     }
 
@@ -584,7 +596,8 @@ mod tests {
 
         // Import modified JSON
         let modified_json = r#"{ "City": "New York" }"#;
-        let count = import_form_data(&mut doc, modified_json, FormDataFormat::Json).expect("import json");
+        let count =
+            import_form_data(&mut doc, modified_json, FormDataFormat::Json).expect("import json");
         assert_eq!(count, 1);
 
         let fields = get_form_fields(&doc).expect("get fields");
@@ -600,14 +613,26 @@ mod tests {
     fn test_parse_fdf_escapes_and_csv_multirow_quoted() {
         let fdf = "%FDF-1.2\n1 0 obj\n<<\n/FDF <<\n/Fields [\n<< /T (Note) /V (a\\)b\\\\c\\(d\\)>>end) >>\n<< /T (Trail) /V (slash\\\\) >>\n]\n>>\n>>\nendobj\n%%EOF\n";
         let fdf_map = parse_fdf(fdf).expect("parse fdf");
-        assert_eq!(fdf_map.get("Note").map(String::as_str), Some("a)b\\c(d)>>end"));
+        assert_eq!(
+            fdf_map.get("Note").map(String::as_str),
+            Some("a)b\\c(d)>>end")
+        );
         assert_eq!(fdf_map.get("Trail").map(String::as_str), Some("slash\\"));
 
         let csv = "\"Name\",\"Address\",\"Note\",\"Quote\"\n\"Alice\",\"123 Main, Apt 4\",\"She said \"\"hi\"\"\",\"first\"\n\"Bob\",\"\",\"\",\"Line 1\nLine 2\"\n";
         let csv_map = parse_csv(csv).expect("parse csv");
         assert_eq!(csv_map.get("Name").map(String::as_str), Some("Bob"));
-        assert_eq!(csv_map.get("Address").map(String::as_str), Some("123 Main, Apt 4"));
-        assert_eq!(csv_map.get("Note").map(String::as_str), Some("She said \"hi\""));
-        assert_eq!(csv_map.get("Quote").map(String::as_str), Some("Line 1\nLine 2"));
+        assert_eq!(
+            csv_map.get("Address").map(String::as_str),
+            Some("123 Main, Apt 4")
+        );
+        assert_eq!(
+            csv_map.get("Note").map(String::as_str),
+            Some("She said \"hi\"")
+        );
+        assert_eq!(
+            csv_map.get("Quote").map(String::as_str),
+            Some("Line 1\nLine 2")
+        );
     }
 }

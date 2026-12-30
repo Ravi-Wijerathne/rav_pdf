@@ -6,7 +6,7 @@
 use crate::field::{add_form_field, FormField};
 use ravpdf_core::document::PdfDocument;
 use ravpdf_core::error::{PdfError, Result};
-use ravpdf_core::object::{ObjectId, Object};
+use ravpdf_core::object::{Object, ObjectId};
 
 /// Auto-detected form field suggestion (FR-11.3.1).
 #[derive(Debug, Clone)]
@@ -47,7 +47,10 @@ pub fn auto_detect_form_fields(
         let lower = trimmed.to_lowercase();
 
         // 1. Signature fields
-        if lower.contains("signature") || lower.contains("sign here") || lower.starts_with("signed:") {
+        if lower.contains("signature")
+            || lower.contains("sign here")
+            || lower.starts_with("signed:")
+        {
             let rect = [x + width + 10.0, y - 5.0, x + width + 180.0, y + 30.0];
             let name = format!("Signature_{}", field_idx);
             let field = FormField::new_signature(name, rect);
@@ -61,7 +64,12 @@ pub fn auto_detect_form_fields(
         }
 
         // 2. Checkbox markers ([ ], ( ), Checkbox)
-        if trimmed == "[ ]" || trimmed == "[]" || trimmed == "( )" || lower.starts_with("agree") || lower.starts_with("i accept") {
+        if trimmed == "[ ]"
+            || trimmed == "[]"
+            || trimmed == "( )"
+            || lower.starts_with("agree")
+            || lower.starts_with("i accept")
+        {
             let rect = [x, y, x + 16.0, y + 16.0];
             let name = format!("Checkbox_{}", field_idx);
             let field = FormField::new_checkbox(name, rect, false);
@@ -75,7 +83,11 @@ pub fn auto_detect_form_fields(
         }
 
         // 3. Multi-line text (Notes, Comments, Description, Remarks)
-        if lower.starts_with("notes:") || lower.starts_with("comments:") || lower.starts_with("description:") || lower.starts_with("remarks:") {
+        if lower.starts_with("notes:")
+            || lower.starts_with("comments:")
+            || lower.starts_with("description:")
+            || lower.starts_with("remarks:")
+        {
             let rect = [x, y - 60.0, x + 400.0, y - 5.0];
             let clean_name = clean_field_name(trimmed);
             let field = FormField::new_multiline_text(clean_name, rect);
@@ -89,7 +101,11 @@ pub fn auto_detect_form_fields(
         }
 
         // 4. Standard single-line text fields with colon (e.g., "Name:", "Date:", "Email:", "Address:")
-        if trimmed.ends_with(':') || lower.ends_with("date") || lower.ends_with("phone") || lower.ends_with("email") {
+        if trimmed.ends_with(':')
+            || lower.ends_with("date")
+            || lower.ends_with("phone")
+            || lower.ends_with("email")
+        {
             let field_width = if lower.contains("date") || lower.contains("zip") {
                 90.0
             } else if lower.contains("address") || lower.contains("company") {
@@ -98,7 +114,12 @@ pub fn auto_detect_form_fields(
                 160.0
             };
 
-            let rect = [x + width + 8.0, y - 2.0, x + width + 8.0 + field_width, y + 16.0];
+            let rect = [
+                x + width + 8.0,
+                y - 2.0,
+                x + width + 8.0 + field_width,
+                y + 16.0,
+            ];
             let clean_name = clean_field_name(trimmed);
             let field = FormField::new_text(clean_name, rect);
             detected.push(AutoDetectedField {
@@ -131,7 +152,13 @@ fn clean_field_name(label: &str) -> String {
     let stripped = label.trim_end_matches(':').trim();
     let safe: String = stripped
         .chars()
-        .map(|c| if c.is_alphanumeric() || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     if safe.is_empty() {
         "Field".to_string()
@@ -140,7 +167,10 @@ fn clean_field_name(label: &str) -> String {
     }
 }
 
-fn extract_page_contents(doc: &PdfDocument, page_dict: &ravpdf_core::object::PdfDictionary) -> Result<Vec<u8>> {
+fn extract_page_contents(
+    doc: &PdfDocument,
+    page_dict: &ravpdf_core::object::PdfDictionary,
+) -> Result<Vec<u8>> {
     if let Some(contents_obj) = page_dict.get("Contents") {
         match contents_obj {
             Object::Reference(ref_id) => {

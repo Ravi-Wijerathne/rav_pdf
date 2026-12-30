@@ -81,8 +81,14 @@ pub fn set_document_info(doc: &mut PdfDocument, info: &DocumentInfo) -> Result<(
     } else {
         dict.remove("Keywords");
     }
-    dict.insert("Creator", PdfString::from_str(info.creator.as_deref().unwrap_or("RavPDF")));
-    dict.insert("Producer", PdfString::from_str(info.producer.as_deref().unwrap_or("RavPDF 1.0 (Rust)")));
+    dict.insert(
+        "Creator",
+        PdfString::from_str(info.creator.as_deref().unwrap_or("RavPDF")),
+    );
+    dict.insert(
+        "Producer",
+        PdfString::from_str(info.producer.as_deref().unwrap_or("RavPDF 1.0 (Rust)")),
+    );
 
     let now_str = Utc::now().format("D:%Y%m%d%H%M%SZ").to_string();
     dict.insert(
@@ -132,7 +138,10 @@ mod tests {
         assert_eq!(dict.get_str("Title").as_deref(), Some("New Title"));
         assert_eq!(dict.get_str("CustomKey").as_deref(), Some("Preserve Me"));
         assert_eq!(dict.get_name("Trapped"), Some("False"));
-        assert_eq!(dict.get_str("ModDate").as_deref(), Some("D:20250102030405Z"));
+        assert_eq!(
+            dict.get_str("ModDate").as_deref(),
+            Some("D:20250102030405Z")
+        );
         assert_eq!(
             dict.get_str("CreationDate").as_deref(),
             Some("D:20240101000000Z")

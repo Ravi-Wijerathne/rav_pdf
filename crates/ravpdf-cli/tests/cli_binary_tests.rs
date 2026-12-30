@@ -1,0 +1,261 @@
+//! Binary-level integration tests invoking the compiled `ravpdf` CLI executable (FR-37.*).
+
+use ravpdf_core::document::PdfDocument;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+fn ravpdf_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_ravpdf")
+}
+
+fn make_temp_dir(label: &str) -> PathBuf {
+    let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "ravpdf_bin_test_{}_{}_{}",
+        label,
+        std::process::id(),
+        n
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn create_sample_pdf(path: &Path, pages: usize) {
+    let mut doc = PdfDocument::new();
+    for i in 0..pages {
+        let content = format!("BT /F1 12 Tf 72 720 Td (Sample Page {}) Tj ET", i + 1);
+        doc.add_page_with_content(612.0, 792.0, content.into_bytes());
+    }
+    doc.save_to_file(path).expect("save sample pdf");
+}
+
+fn run_cli(args: &[&str]) -> Output {
+    Command::new(ravpdf_bin())
+        .args(args)
+        .output()
+        .expect("execute ravpdf binary")
+}
+
+#[test]
+fn test_cli_info_json_and_quiet() {
+    let dir = make_temp_dir("info_json");
+    let pdf = dir.join("sample.pdf");
+    create_sample_pdf(&pdf, 3);
+
+    let out = run_cli(&["--json", "info", pdf.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("info --json must emit valid JSON");
+    assert_eq!(parsed["page_count"], 3);
+
+    let opt_out = dir.join("opt.pdf");
+    let opt = run_cli(&[
+        "--json",
+        "optimize",
+        pdf.to_str().unwrap(),
+        "-o",
+        opt_out.to_str().unwrap(),
+    ]);
+    assert!(
+        opt.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&opt.stderr)
+    );
+    let opt_json: serde_json::Value =
+        serde_json::from_slice(&opt.stdout).expect("optimize --json must emit clean JSON");
+    assert!(opt_json.is_object());
+
+    let quiet_out = dir.join("opt_q.pdf");
+    let quiet = run_cli(&[
+        "--quiet",
+        "optimize",
+        pdf.to_str().unwrap(),
+        "-o",
+        quiet_out.to_str().unwrap(),
+    ]);
+    assert!(quiet.status.success());
+    assert!(
+        quiet.stdout.is_empty(),
+        "--quiet must suppress informational stdout"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cli_encrypt_permissions_and_decrypt_validation() {
+    let dir = make_temp_dir("encrypt");
+    let input = dir.join("plain.pdf");
+    let encrypted = dir.join("enc.pdf");
+    let decrypted = dir.join("dec.pdf");
+    create_sample_pdf(&input, 1);
+
+    let enc = run_cli(&[
+        "encrypt",
+        input.to_str().unwrap(),
+        "-o",
+        encrypted.to_str().unwrap(),
+        "--password",
+        "userSecret",
+        "--owner-password",
+        "ownerSecret",
+        "--permissions",
+        "print,copy",
+    ]);
+    assert!(
+        enc.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&enc.stderr)
+    );
+
+    // Wrong password must fail with non-zero exit code
+    let bad_dec = run_cli(&[
+        "decrypt",
+        encrypted.to_str().unwrap(),
+        "-o",
+        decrypted.to_str().unwrap(),
+        "--password",
+        "wrongPass",
+    ]);
+    assert!(!bad_dec.status.success());
+
+    // Right password succeeds
+    let good_dec = run_cli(&[
+        "decrypt",
+        encrypted.to_str().unwrap(),
+        "-o",
+        decrypted.to_str().unwrap(),
+        "--password",
+        "ownerSecret",
+    ]);
+    assert!(
+        good_dec.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&good_dec.stderr)
+    );
+    assert!(decrypted.exists());
+
+    // Unknown permission token fails
+    let bad_perm = run_cli(&[
+        "encrypt",
+        input.to_str().unwrap(),
+        "-o",
+        encrypted.to_str().unwrap(),
+        "--password",
+        "pw",
+        "--permissions",
+        "bogus-perm",
+    ]);
+    assert!(!bad_perm.status.success());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cli_validation_errors_and_bates_multi_file() {
+    let dir = make_temp_dir("errors_bates");
+    let pdf1 = dir.join("doc1.pdf");
+    let pdf2 = dir.join("doc2.pdf");
+    create_sample_pdf(&pdf1, 2);
+    create_sample_pdf(&pdf2, 1);
+
+    // Unknown standard must fail (no silent PdfA1b fallback)
+    let bad_std = run_cli(&[
+        "validate",
+        pdf1.to_str().unwrap(),
+        "--standard",
+        "not-a-real-standard",
+    ]);
+    assert!(!bad_std.status.success());
+
+    // Unknown preflight profile must fail
+    let bad_pf = run_cli(&[
+        "preflight",
+        pdf1.to_str().unwrap(),
+        "--profile",
+        "unknown-profile",
+    ]);
+    assert!(!bad_pf.status.success());
+
+    // HTML conversion must fail honestly rather than rendering raw tags as text
+    let html_in = dir.join("index.html");
+    std::fs::write(&html_in, "<h1>Hello</h1>").expect("write html");
+    let html_out = dir.join("html.pdf");
+    let html_res = run_cli(&[
+        "convert",
+        html_in.to_str().unwrap(),
+        "-o",
+        html_out.to_str().unwrap(),
+    ]);
+    assert!(!html_res.status.success());
+
+    // Compare unsupported output extension must fail
+    let cmp_bad = run_cli(&[
+        "compare",
+        pdf1.to_str().unwrap(),
+        pdf2.to_str().unwrap(),
+        "-o",
+        dir.join("report.txt").to_str().unwrap(),
+    ]);
+    assert!(!cmp_bad.status.success());
+
+    // Malformed split --pages must fail
+    let split_bad = run_cli(&[
+        "split",
+        pdf1.to_str().unwrap(),
+        "--pages",
+        "1-abc",
+        "-o",
+        dir.join("split_out").to_str().unwrap(),
+    ]);
+    assert!(!split_bad.status.success());
+
+    // Audit --auto-fix without --output must fail
+    let audit_bad = run_cli(&["audit", pdf1.to_str().unwrap(), "--auto-fix"]);
+    assert!(!audit_bad.status.success());
+
+    // Multi-file continuous Bates numbering outputs both files with sequential numbers
+    let bates_dir = dir.join("bates_out");
+    let bates_res = run_cli(&[
+        "bates",
+        pdf1.to_str().unwrap(),
+        pdf2.to_str().unwrap(),
+        "--prefix",
+        "EX-",
+        "--start",
+        "1",
+        "--digits",
+        "4",
+        "-o",
+        bates_dir.to_str().unwrap(),
+    ]);
+    assert!(
+        bates_res.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&bates_res.stderr)
+    );
+    let out1 = PdfDocument::load_from_file(bates_dir.join("doc1.pdf")).expect("load bates 1");
+    let out2 = PdfDocument::load_from_file(bates_dir.join("doc2.pdf")).expect("load bates 2");
+    let c1 = String::from_utf8_lossy(&out1.get_page_content(1).unwrap()).into_owned();
+    let c2 = String::from_utf8_lossy(&out2.get_page_content(0).unwrap()).into_owned();
+    assert!(
+        c1.contains("EX-0002"),
+        "expected EX-0002 on doc1 page 2: {}",
+        c1
+    );
+    assert!(
+        c2.contains("EX-0003"),
+        "expected EX-0003 on doc2 page 1: {}",
+        c2
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -145,7 +145,9 @@ impl StandardIccProfile {
         buf.extend_from_slice(b"XYZ ");
 
         // 24..36: Creation date/time (2026-10-24 12:00:00)
-        buf.extend_from_slice(&[0x07, 0xEA, 0x00, 0x0A, 0x00, 0x18, 0x00, 0x0C, 0x00, 0x00, 0x00, 0x00]);
+        buf.extend_from_slice(&[
+            0x07, 0xEA, 0x00, 0x0A, 0x00, 0x18, 0x00, 0x0C, 0x00, 0x00, 0x00, 0x00,
+        ]);
 
         // 36..40: File signature 'acsp'
         buf.extend_from_slice(b"acsp");
@@ -191,7 +193,8 @@ impl StandardIccProfile {
         buf.extend_from_slice(&tag_count.to_be_bytes());
 
         let name_bytes = self.display_name().as_bytes();
-        let copyright_bytes = b"Copyright (C) RavPDF Standards Project. Conforms to ISO 32000-1 / ICC.1:2010.";
+        let copyright_bytes =
+            b"Copyright (C) RavPDF Standards Project. Conforms to ISO 32000-1 / ICC.1:2010.";
 
         // Calculate offsets
         let header_and_table_size = 128 + 4 + (tag_count as usize * 12);
@@ -296,20 +299,13 @@ pub fn embed_output_intent(
     );
     oi_dict.insert("RegistryName", PdfString::from_str(registry_name));
     oi_dict.insert("Info", PdfString::from_str(profile.display_name()));
-    oi_dict.insert(
-        "DestOutputProfile",
-        Object::Reference(icc_stream_id),
-    );
+    oi_dict.insert("DestOutputProfile", Object::Reference(icc_stream_id));
 
     doc.objects.insert(oi_id, Object::Dictionary(oi_dict));
 
     // 3. Attach OutputIntent to Document Catalog
     let cat_id = doc.root_id;
-    if let Some(cat) = doc
-        .objects
-        .get_mut(&cat_id)
-        .and_then(Object::as_dict_mut)
-    {
+    if let Some(cat) = doc.objects.get_mut(&cat_id).and_then(Object::as_dict_mut) {
         let arr = cat
             .map
             .entry(PdfName::new("OutputIntents"))
@@ -395,9 +391,9 @@ pub fn convert_rgb_to_cmyk_profile(
     let min_cmy = c.min(m).min(y);
 
     let k_factor = match profile {
-        StandardIccProfile::FOGRA39 => 0.85,          // Heavy black generation for sheetfed
-        StandardIccProfile::USWebCoatedSWOP => 0.75,  // Moderate black generation for web
-        StandardIccProfile::GRACoL2006 => 0.80,       // Balanced GCR
+        StandardIccProfile::FOGRA39 => 0.85, // Heavy black generation for sheetfed
+        StandardIccProfile::USWebCoatedSWOP => 0.75, // Moderate black generation for web
+        StandardIccProfile::GRACoL2006 => 0.80, // Balanced GCR
         _ => 0.70,
     };
 
@@ -525,12 +521,28 @@ pub fn apply_soft_proof(
     }
 
     // Commercial paper white stock tint: 98% L*, slight warm yellow tint
-    let paper_tint_r = if config.simulate_paper_white { 0.985f32 } else { 1.0f32 };
-    let paper_tint_g = if config.simulate_paper_white { 0.980f32 } else { 1.0f32 };
-    let paper_tint_b = if config.simulate_paper_white { 0.965f32 } else { 1.0f32 };
+    let paper_tint_r = if config.simulate_paper_white {
+        0.985f32
+    } else {
+        1.0f32
+    };
+    let paper_tint_g = if config.simulate_paper_white {
+        0.980f32
+    } else {
+        1.0f32
+    };
+    let paper_tint_b = if config.simulate_paper_white {
+        0.965f32
+    } else {
+        1.0f32
+    };
 
     // Maximum black ink density floor (real press ink black is ~0.04-0.08 luminance)
-    let black_floor = if config.simulate_black_ink { 0.05f32 } else { 0.0f32 };
+    let black_floor = if config.simulate_black_ink {
+        0.05f32
+    } else {
+        0.0f32
+    };
 
     for i in 0..pixel_count {
         let idx = i * 4;
@@ -549,14 +561,8 @@ pub fn apply_soft_proof(
         );
 
         // 2. Re-render CMYK through the profile back to display coordinates
-        let (mut pr_r, mut pr_g, mut pr_b) = convert_cmyk_to_rgb_profile(
-            c,
-            m,
-            y,
-            k,
-            config.cmyk_profile,
-            config.rendering_intent,
-        );
+        let (mut pr_r, mut pr_g, mut pr_b) =
+            convert_cmyk_to_rgb_profile(c, m, y, k, config.cmyk_profile, config.rendering_intent);
 
         // 3. Apply soft-proof paper white stock simulation
         pr_r *= paper_tint_r;
@@ -594,95 +600,92 @@ pub fn convert_document_colors(doc: &mut PdfDocument, target_color_space: &str) 
             for cid in content_ids {
                 if let Some(Object::Stream(ref mut s)) = doc.objects.get_mut(&cid) {
                     let original_bytes = s.decode()?;
-                        if let Ok(content_str) = std::str::from_utf8(&original_bytes) {
-                            let mut new_lines = Vec::new();
-                            let mut changed = false;
+                    if let Ok(content_str) = std::str::from_utf8(&original_bytes) {
+                        let mut new_lines = Vec::new();
+                        let mut changed = false;
 
-                            for line in content_str.lines() {
-                                let trimmed = line.trim();
-                                let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+                        for line in content_str.lines() {
+                            let trimmed = line.trim();
+                            let tokens: Vec<&str> = trimmed.split_whitespace().collect();
 
-                                if tokens.len() == 4 && (tokens[3] == "rg" || tokens[3] == "RG") {
-                                    // RGB stroke or fill operator
-                                    if let (Ok(r), Ok(g), Ok(b)) = (
-                                        tokens[0].parse::<f32>(),
-                                        tokens[1].parse::<f32>(),
-                                        tokens[2].parse::<f32>(),
-                                    ) {
-                                        if target == "DEVICECMYK" {
-                                            let (c, m, y, k) = convert_rgb_to_cmyk_profile(
-                                                r,
-                                                g,
-                                                b,
-                                                StandardIccProfile::USWebCoatedSWOP,
-                                                RenderingIntent::RelativeColorimetric,
-                                            );
-                                            let op = if tokens[3] == "rg" { "k" } else { "K" };
-                                            new_lines.push(format!(
-                                                "{:.3} {:.3} {:.3} {:.3} {}",
-                                                c, m, y, k, op
-                                            ));
-                                            changed = true;
-                                            continue;
-                                        } else if target == "DEVICEGRAY" {
-                                            let gray = convert_rgb_to_gray(r, g, b);
-                                            let op = if tokens[3] == "rg" { "g" } else { "G" };
-                                            new_lines.push(format!("{:.3} {}", gray, op));
-                                            changed = true;
-                                            continue;
-                                        }
-                                    }
-                                } else if tokens.len() == 5 && (tokens[4] == "k" || tokens[4] == "K")
-                                {
-                                    // CMYK stroke or fill operator
-                                    if let (Ok(c), Ok(m), Ok(y), Ok(k)) = (
-                                        tokens[0].parse::<f32>(),
-                                        tokens[1].parse::<f32>(),
-                                        tokens[2].parse::<f32>(),
-                                        tokens[3].parse::<f32>(),
-                                    ) {
-                                        if target == "DEVICERGB" {
-                                            let (r, g, b) = convert_cmyk_to_rgb_profile(
-                                                c,
-                                                m,
-                                                y,
-                                                k,
-                                                StandardIccProfile::USWebCoatedSWOP,
-                                                RenderingIntent::RelativeColorimetric,
-                                            );
-                                            let op = if tokens[4] == "k" { "rg" } else { "RG" };
-                                            new_lines.push(format!(
-                                                "{:.3} {:.3} {:.3} {}",
-                                                r, g, b, op
-                                            ));
-                                            changed = true;
-                                            continue;
-                                        } else if target == "DEVICEGRAY" {
-                                            let gray = convert_cmyk_to_gray(c, m, y, k);
-                                            let op = if tokens[4] == "k" { "g" } else { "G" };
-                                            new_lines.push(format!("{:.3} {}", gray, op));
-                                            changed = true;
-                                            continue;
-                                        }
+                            if tokens.len() == 4 && (tokens[3] == "rg" || tokens[3] == "RG") {
+                                // RGB stroke or fill operator
+                                if let (Ok(r), Ok(g), Ok(b)) = (
+                                    tokens[0].parse::<f32>(),
+                                    tokens[1].parse::<f32>(),
+                                    tokens[2].parse::<f32>(),
+                                ) {
+                                    if target == "DEVICECMYK" {
+                                        let (c, m, y, k) = convert_rgb_to_cmyk_profile(
+                                            r,
+                                            g,
+                                            b,
+                                            StandardIccProfile::USWebCoatedSWOP,
+                                            RenderingIntent::RelativeColorimetric,
+                                        );
+                                        let op = if tokens[3] == "rg" { "k" } else { "K" };
+                                        new_lines.push(format!(
+                                            "{:.3} {:.3} {:.3} {:.3} {}",
+                                            c, m, y, k, op
+                                        ));
+                                        changed = true;
+                                        continue;
+                                    } else if target == "DEVICEGRAY" {
+                                        let gray = convert_rgb_to_gray(r, g, b);
+                                        let op = if tokens[3] == "rg" { "g" } else { "G" };
+                                        new_lines.push(format!("{:.3} {}", gray, op));
+                                        changed = true;
+                                        continue;
                                     }
                                 }
-
-                                new_lines.push(line.to_string());
+                            } else if tokens.len() == 5 && (tokens[4] == "k" || tokens[4] == "K") {
+                                // CMYK stroke or fill operator
+                                if let (Ok(c), Ok(m), Ok(y), Ok(k)) = (
+                                    tokens[0].parse::<f32>(),
+                                    tokens[1].parse::<f32>(),
+                                    tokens[2].parse::<f32>(),
+                                    tokens[3].parse::<f32>(),
+                                ) {
+                                    if target == "DEVICERGB" {
+                                        let (r, g, b) = convert_cmyk_to_rgb_profile(
+                                            c,
+                                            m,
+                                            y,
+                                            k,
+                                            StandardIccProfile::USWebCoatedSWOP,
+                                            RenderingIntent::RelativeColorimetric,
+                                        );
+                                        let op = if tokens[4] == "k" { "rg" } else { "RG" };
+                                        new_lines
+                                            .push(format!("{:.3} {:.3} {:.3} {}", r, g, b, op));
+                                        changed = true;
+                                        continue;
+                                    } else if target == "DEVICEGRAY" {
+                                        let gray = convert_cmyk_to_gray(c, m, y, k);
+                                        let op = if tokens[4] == "k" { "g" } else { "G" };
+                                        new_lines.push(format!("{:.3} {}", gray, op));
+                                        changed = true;
+                                        continue;
+                                    }
+                                }
                             }
 
-                            if changed {
-                                let new_content = new_lines.join("\n").into_bytes();
-                                s.raw_data = new_content;
-                                s.dict.remove("Filter");
-                                s.dict.insert("Length", s.raw_data.len() as i64);
-                                let _ = s.compress_flate();
-                                modified_streams += 1;
-                            }
+                            new_lines.push(line.to_string());
+                        }
+
+                        if changed {
+                            let new_content = new_lines.join("\n").into_bytes();
+                            s.raw_data = new_content;
+                            s.dict.remove("Filter");
+                            s.dict.insert("Length", s.raw_data.len() as i64);
+                            let _ = s.compress_flate();
+                            modified_streams += 1;
                         }
                     }
                 }
             }
         }
+    }
 
     Ok(modified_streams)
 }

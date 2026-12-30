@@ -40,16 +40,11 @@ pub fn build_cms_signed_data(
     let now = signing_time.unwrap_or_else(Utc::now);
 
     // 1. DigestAlgorithmIdentifier: SHA-256 (2.16.840.1.101.3.4.2.1)
-    let sha256_alg = encode_sequence(&[
-        encode_oid("2.16.840.1.101.3.4.2.1")?,
-        encode_null(),
-    ]);
+    let sha256_alg = encode_sequence(&[encode_oid("2.16.840.1.101.3.4.2.1")?, encode_null()]);
     let digest_algorithms = encode_set(std::slice::from_ref(&sha256_alg));
 
     // 2. EncapsulatedContentInfo: id-data (1.2.840.113549.1.7.1) without content (detached)
-    let encap_content_info = encode_sequence(&[
-        encode_oid("1.2.840.113549.1.7.1")?,
-    ]);
+    let encap_content_info = encode_sequence(&[encode_oid("1.2.840.113549.1.7.1")?]);
 
     // 3. Certificates: [0] IMPLICIT { certificate_der }
     let certificates = encode_context_tagged(0, &digital_id.certificate_der, true);
@@ -59,7 +54,7 @@ pub fn build_cms_signed_data(
     // - MessageDigest: SHA-256 document hash
     // - SigningTime: UTCTime
     let attr_content_type = encode_sequence(&[
-        encode_oid("1.2.840.113549.1.9.3")?, // contentType
+        encode_oid("1.2.840.113549.1.9.3")?,                // contentType
         encode_set(&[encode_oid("1.2.840.113549.1.7.1")?]), // id-data
     ]);
 
@@ -74,17 +69,15 @@ pub fn build_cms_signed_data(
     ]);
 
     // SignedAttributes must be encoded as SET OF Attribute (ordered for DER hash calculation)
-    let signed_attrs_set = encode_set(&[
-        attr_content_type,
-        attr_signing_time,
-        attr_message_digest,
-    ]);
+    let signed_attrs_set = encode_set(&[attr_content_type, attr_signing_time, attr_message_digest]);
 
     // Compute signature over DER encoding of SignedAttributes (TAG_SET per RFC 5652 §5.4)
     let attr_hash = Sha256::digest(&signed_attrs_set);
     let signature_value = digital_id.sign_sha256(&attr_hash.into());
     if signature_value.is_empty() {
-        return Err(anyhow!("Failed to compute RSA signature over SignedAttributes"));
+        return Err(anyhow!(
+            "Failed to compute RSA signature over SignedAttributes"
+        ));
     }
 
     // 5. SignerInfo:
@@ -97,10 +90,7 @@ pub fn build_cms_signed_data(
     let issuer_dn_tlv = extract_issuer_dn_tlv_from_cert(&digital_id.certificate_der)?;
     let sid = encode_sequence(&[issuer_dn_tlv, encode_integer_u64(digital_id.serial_number)]);
 
-    let sig_alg = encode_sequence(&[
-        encode_oid("1.2.840.113549.1.1.11")?,
-        encode_null(),
-    ]);
+    let sig_alg = encode_sequence(&[encode_oid("1.2.840.113549.1.1.11")?, encode_null()]);
 
     let signed_attrs_tagged = {
         let (_, val, _) = parse_tlv(&signed_attrs_set)?;
@@ -178,7 +168,8 @@ pub fn verify_cms_signed_data(
     let (_, signer_infos_val, _) = parse_tlv(rem_sd3)?; // signerInfos
 
     // Extract certificate signer CN
-    let signer_name = extract_name_from_cert_set(certs_val).unwrap_or_else(|| "Digital Signer".into());
+    let signer_name =
+        extract_name_from_cert_set(certs_val).unwrap_or_else(|| "Digital Signer".into());
 
     // Inspect SignerInfo for SignedAttributes and MessageDigest
     let mut message_digest_found = None;
@@ -188,7 +179,9 @@ pub fn verify_cms_signed_data(
     let si_seq = if let Ok((TAG_SEQUENCE, si_val, _)) = parse_tlv(signer_infos_val) {
         Some(si_val)
     } else if let Ok((TAG_SET, si_set_val, _)) = parse_tlv(signer_infos_val) {
-        parse_tlv(si_set_val).ok().and_then(|(tag, v, _)| if tag == TAG_SEQUENCE { Some(v) } else { None })
+        parse_tlv(si_set_val)
+            .ok()
+            .and_then(|(tag, v, _)| if tag == TAG_SEQUENCE { Some(v) } else { None })
     } else {
         None
     };
@@ -288,7 +281,9 @@ pub fn verify_cms_signed_data(
                 })
             }
         }
-        None => Err(anyhow!("CMS structure does not contain required MessageDigest attribute")),
+        None => Err(anyhow!(
+            "CMS structure does not contain required MessageDigest attribute"
+        )),
     }
 }
 
@@ -331,13 +326,8 @@ mod tests {
 
     #[test]
     fn test_cms_signed_data_roundtrip() {
-        let did = DigitalId::generate(
-            "Bob Jones",
-            "Certify Global",
-            "bob@certify.org",
-            365,
-        )
-        .expect("create did");
+        let did = DigitalId::generate("Bob Jones", "Certify Global", "bob@certify.org", 365)
+            .expect("create did");
 
         let doc_sha = [0x42u8; 32];
         let cms_der = build_cms_signed_data(&doc_sha, &did, None).expect("build cms");
@@ -357,6 +347,9 @@ mod tests {
         let last = forged.len() - 1;
         forged[last] ^= 0xFF;
         let forged_res = verify_cms_signed_data(&forged, &doc_sha).expect("verify forged");
-        assert!(!forged_res.is_valid, "forged RSA signature must fail verification");
+        assert!(
+            !forged_res.is_valid,
+            "forged RSA signature must fail verification"
+        );
     }
 }

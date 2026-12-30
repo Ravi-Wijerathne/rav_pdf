@@ -1755,7 +1755,15 @@ mod tests {
         )
         .into_owned();
         // Reverse open arrow uses "m ... l ... l S" and reverse closed arrow uses "m ... l ... l h B"
-        assert!(decoded.contains(" h B\n"), "RClosedArrow must close and fill+stroke: {}", decoded);
-        assert!(decoded.matches(" l S\n").count() >= 2, "ROpenArrow must stroke two arms plus main line: {}", decoded);
+        assert!(
+            decoded.contains(" h B\n"),
+            "RClosedArrow must close and fill+stroke: {}",
+            decoded
+        );
+        assert!(
+            decoded.matches(" l S\n").count() >= 2,
+            "ROpenArrow must stroke two arms plus main line: {}",
+            decoded
+        );
     }
 }

@@ -46,7 +46,10 @@ pub fn get_document_comments(doc: &PdfDocument) -> Result<Vec<ReviewComment>> {
     for page_idx in 0..total_pages {
         let annots = get_page_annotations(doc, page_idx).unwrap_or_default();
         for annot in annots {
-            let author = annot.author.clone().unwrap_or_else(|| "Anonymous".to_string());
+            let author = annot
+                .author
+                .clone()
+                .unwrap_or_else(|| "Anonymous".to_string());
             let contents = annot.contents.clone().unwrap_or_default();
             let comment_type = annot.annot_type.subtype_name().to_string();
 
@@ -82,7 +85,10 @@ pub fn export_comments_to_csv(comments: &[ReviewComment]) -> String {
     csv.push_str("Page,Author,Type,Status,BoundingBox,Comment\n");
 
     for c in comments {
-        let bbox = format!("[{:.1}, {:.1}, {:.1}, {:.1}]", c.rect[0], c.rect[1], c.rect[2], c.rect[3]);
+        let bbox = format!(
+            "[{:.1}, {:.1}, {:.1}, {:.1}]",
+            c.rect[0], c.rect[1], c.rect[2], c.rect[3]
+        );
         let page_label = (c.page_index + 1).to_string();
         let status = c.status.as_deref().unwrap_or("Unspecified");
 
@@ -229,7 +235,8 @@ mod tests {
         assert_eq!(diff.matching_comments.len(), 0);
 
         // Merge reviewer comments into master
-        let merged_count = merge_reviewer_annotations(&mut master, &reviewer).expect("merge comments");
+        let merged_count =
+            merge_reviewer_annotations(&mut master, &reviewer).expect("merge comments");
         assert_eq!(merged_count, 1);
 
         // Compare after merge
@@ -257,7 +264,10 @@ mod tests {
                 "M",
                 ravpdf_core::object::PdfString::from_str("D:20261229120000Z"),
             );
-            dict.insert("State", ravpdf_core::object::PdfString::from_str("Accepted"));
+            dict.insert(
+                "State",
+                ravpdf_core::object::PdfString::from_str("Accepted"),
+            );
         }
 
         let comments = get_document_comments(&doc).expect("get comments");

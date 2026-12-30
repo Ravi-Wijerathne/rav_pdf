@@ -69,15 +69,16 @@ pub use header_footer::{apply_headers_and_footers, HeaderFooterConfig};
 pub use js::{
     add_document_javascript, eval_expression, execute_all_field_calculations,
     execute_field_formatting, execute_field_validation, execute_script, get_document_javascript,
-    JsAlert, JsEvent, JsExecutionContext, JsFormField, JsMailDocAction, JsSubmitFormAction, JsValue,
+    JsAlert, JsEvent, JsExecutionContext, JsFormField, JsMailDocAction, JsSubmitFormAction,
+    JsValue,
 };
 pub use linearize::{is_linearized, linearize_document, LinearizationParams};
 pub use measure::{
     add_measurement_line_annotation, calculate_area, calculate_distance,
-    calculate_geographic_area_sq_meters, calculate_geographic_distance_meters,
-    calculate_perimeter, embed_geospatial_viewport, get_page_geospatial_viewports, snap_point,
-    AreaResult, AreaUnit, DistanceResult, GeoCoordinate, GeospatialViewport, LinearUnit,
-    PerimeterResult, ScaleRatio, SnapOptions,
+    calculate_geographic_area_sq_meters, calculate_geographic_distance_meters, calculate_perimeter,
+    embed_geospatial_viewport, get_page_geospatial_viewports, snap_point, AreaResult, AreaUnit,
+    DistanceResult, GeoCoordinate, GeospatialViewport, LinearUnit, PerimeterResult, ScaleRatio,
+    SnapOptions,
 };
 pub use metadata::{get_document_info, set_document_info, DocumentInfo};
 pub use ocr::{
@@ -103,24 +104,19 @@ pub use preflight::{
     execute_preflight_fixup, run_preflight, PreflightCheck, PreflightFixup, PreflightProfile,
     PreflightReport, PreflightSeverity,
 };
-pub use print_production::{
-    add_printer_marks, apply_ink_manager, apply_plate_separations, flatten_document_transparency,
-    get_document_inks, get_trap_presets, inspect_page_objects, set_trap_presets,
-    DocumentInkInfo, InkManagerConfig, InkMapping, ObjectInspectionReport, PlateSeparationConfig,
-    PrinterMarksConfig, SeparationAnalysis, TransparencyFlattenConfig, TransparencyFlattenReport,
-    TrapPreset,
-};
-pub use standards::{
-    convert_to_standard, embed_standard_xmp_metadata, generate_standard_xmp,
-    validate_standard_compliance, StandardCheckResult, StandardConversionConfig,
-    StandardConversionReport, StandardFormat, StandardValidationReport,
-};
 pub use print::{
     calculate_booklet_imposition, calculate_nup_imposition, calculate_poster_tiles,
     generate_postscript, generate_print_preview_layout, parse_page_range, BookletBinding,
     BookletSheet, BookletSubset, NUpCellPlacement, NUpCount, NUpOrder, NUpSheet, PosterTile,
     PrintAnnotationMode, PrintDuplex, PrintJobConfig, PrintLayoutMode, PrintOrientation,
     PrintPreviewReport, PrintScaling,
+};
+pub use print_production::{
+    add_printer_marks, apply_ink_manager, apply_plate_separations, flatten_document_transparency,
+    get_document_inks, get_trap_presets, inspect_page_objects, set_trap_presets, DocumentInkInfo,
+    InkManagerConfig, InkMapping, ObjectInspectionReport, PlateSeparationConfig,
+    PrinterMarksConfig, SeparationAnalysis, TransparencyFlattenConfig, TransparencyFlattenReport,
+    TrapPreset,
 };
 pub use redact::{
     apply_batch_redactions, redact_page_area, redact_page_area_with_appearance, redact_pattern,
@@ -140,6 +136,11 @@ pub use scan_cleanup::{
 pub use search::{
     build_search_regex, extract_all_text, extract_page_text, find_and_replace,
     find_and_replace_page, search_document, SearchMatch,
+};
+pub use standards::{
+    convert_to_standard, embed_standard_xmp_metadata, generate_standard_xmp,
+    validate_standard_compliance, StandardCheckResult, StandardConversionConfig,
+    StandardConversionReport, StandardFormat, StandardValidationReport,
 };
 pub use threed::{
     add_3d_annotation, extract_3d_stream, get_3d_annotations, CrossSectionPlane, ThreeDAnnotation,
@@ -167,8 +168,7 @@ mod tests {
         let read_info = get_document_info(&doc).expect("get doc info");
         assert_eq!(read_info.title.as_deref(), Some("Confidential Agreement"));
 
-        apply_text_watermark(&mut doc, "CONFIDENTIAL", 0.3, 45.0, 60.0)
-            .expect("apply watermark");
+        apply_text_watermark(&mut doc, "CONFIDENTIAL", 0.3, 45.0, 60.0).expect("apply watermark");
         apply_bates_numbering(&mut doc, "DOC", 1, 6, "").expect("apply bates");
 
         let serialized = doc.to_bytes().expect("serialize doc");

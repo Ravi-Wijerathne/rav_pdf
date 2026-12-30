@@ -110,11 +110,7 @@ pub struct StandardValidationReport {
 }
 
 /// Generates ISO-conformant XMP metadata XML byte packet (FR-22.6).
-pub fn generate_standard_xmp(
-    standard: StandardFormat,
-    doc_title: &str,
-    producer: &str,
-) -> Vec<u8> {
+pub fn generate_standard_xmp(standard: StandardFormat, doc_title: &str, producer: &str) -> Vec<u8> {
     let now = "2026-10-24T12:00:00Z";
     let (schema_ns, id_tags) = match standard {
         StandardFormat::PdfA1b => (
@@ -173,10 +169,7 @@ xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\"\n        \
 }
 
 /// Embeds an ISO-conformant XMP metadata stream into the document catalog (FR-22.6).
-pub fn embed_standard_xmp_metadata(
-    doc: &mut PdfDocument,
-    standard: StandardFormat,
-) -> Result<()> {
+pub fn embed_standard_xmp_metadata(doc: &mut PdfDocument, standard: StandardFormat) -> Result<()> {
     let cat_id = doc.root_id;
     let doc_title = get_document_info(doc)
         .ok()
@@ -210,7 +203,10 @@ pub fn convert_to_standard(
     // 1. Set PDF Specification Version
     let ver = config.target.pdf_version();
     doc.version = ver;
-    actions.push(format!("Set PDF Specification version to %PDF-{}.{}", ver.0, ver.1));
+    actions.push(format!(
+        "Set PDF Specification version to %PDF-{}.{}",
+        ver.0, ver.1
+    ));
 
     // 2. Reject encrypted documents instead of stripping /Encrypt without decrypting (FR-22.5)
     let is_pdf_a = matches!(
@@ -241,7 +237,11 @@ pub fn convert_to_standard(
     // 4. Convert colors to CMYK if required by PDF/X-1a or requested
     if config.convert_colors_to_cmyk || config.target == StandardFormat::PdfX1a {
         let converted = convert_document_colors(doc, "DeviceCMYK")?;
-        actions.push(format!("Converted {} content streams to DeviceCMYK ({})", converted, StandardIccProfile::USWebCoatedSWOP.display_name()));
+        actions.push(format!(
+            "Converted {} content streams to DeviceCMYK ({})",
+            converted,
+            StandardIccProfile::USWebCoatedSWOP.display_name()
+        ));
     }
 
     // 5. Embed Output Intent conforming to profile
@@ -256,13 +256,19 @@ pub fn convert_to_standard(
             StandardFormat::PdfE1 => ("sRGB IEC61966-2.1", "http://www.color.org"),
         };
         embed_output_intent(doc, config.icc_profile, cond, reg)?;
-        actions.push(format!("Embedded ISO OutputIntent with ICC profile ({})", config.icc_profile.display_name()));
+        actions.push(format!(
+            "Embedded ISO OutputIntent with ICC profile ({})",
+            config.icc_profile.display_name()
+        ));
     }
 
     // 6. Embed XMP Metadata
     if config.embed_xmp_metadata {
         embed_standard_xmp_metadata(doc, config.target)?;
-        actions.push(format!("Embedded ISO XMP metadata package for {}", config.target.display_name()));
+        actions.push(format!(
+            "Embedded ISO XMP metadata package for {}",
+            config.target.display_name()
+        ));
     }
 
     // 7. Ensure Standard Fonts in Page Resources
@@ -294,7 +300,10 @@ pub fn convert_to_standard(
         }
     }
     if font_injected > 0 {
-        actions.push(format!("Resolved Font dictionaries on {} page(s)", font_injected));
+        actions.push(format!(
+            "Resolved Font dictionaries on {} page(s)",
+            font_injected
+        ));
     }
 
     Ok(StandardConversionReport {
@@ -367,10 +376,7 @@ pub fn validate_standard_compliance(
     });
 
     // Check 4: Metadata presence in Catalog
-    let has_metadata = doc
-        .catalog()
-        .and_then(|c| c.get("Metadata"))
-        .is_some();
+    let has_metadata = doc.catalog().and_then(|c| c.get("Metadata")).is_some();
     if !has_metadata {
         is_compliant = false;
     }
@@ -487,7 +493,11 @@ mod tests {
     #[test]
     fn test_convert_to_pdfa_rejects_encrypted_document() {
         let mut doc = PdfDocument::new();
-        doc.add_page_with_content(612.0, 792.0, b"BT /F1 12 Tf 72 720 Td (Secret) Tj ET".to_vec());
+        doc.add_page_with_content(
+            612.0,
+            792.0,
+            b"BT /F1 12 Tf 72 720 Td (Secret) Tj ET".to_vec(),
+        );
         ravpdf_crypto::encrypt_document(
             &mut doc,
             "user",

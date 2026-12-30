@@ -15,6 +15,7 @@ pub mod standard;
 
 pub use digital_id::DigitalId;
 pub use permissions::Permissions;
+use rand::RngCore;
 pub use signatures::{
     create_signature_field, embed_document_security_store, get_document_signatures,
     sign_pdf_document, sign_pdf_document_advanced, DocMdpPermission, SignatureInfo,
@@ -25,12 +26,11 @@ pub use standard::{
     decrypt_aes256, derive_object_key, derive_object_key_aes256, encrypt_aes128, encrypt_aes256,
     pad_password, EncryptionAlgorithm,
 };
-use rand::RngCore;
-use zeroize::Zeroize;
 use standard::{
     constant_time_eq, decrypt_aes256_zero_iv_nopad, encrypt_aes256_ecb_block,
     encrypt_aes256_zero_iv_nopad,
 };
+use zeroize::Zeroize;
 
 use ravpdf_core::document::PdfDocument;
 use ravpdf_core::error::{PdfError, Result};
@@ -45,7 +45,13 @@ pub fn encrypt_document(
     owner_pass: &str,
     permissions: Permissions,
 ) -> Result<()> {
-    encrypt_document_with_algorithm(doc, user_pass, owner_pass, permissions, EncryptionAlgorithm::Aes128)
+    encrypt_document_with_algorithm(
+        doc,
+        user_pass,
+        owner_pass,
+        permissions,
+        EncryptionAlgorithm::Aes128,
+    )
 }
 
 /// Encrypts all stream objects and strings in a PdfDocument using the specified algorithm (AES-128 or AES-256).
@@ -65,7 +71,10 @@ pub fn encrypt_document_with_algorithm(
     let doc_id_str = PdfString::from_hex(id_first.to_vec());
     doc.trailer.insert(
         "ID",
-        vec![Object::String(doc_id_str.clone()), Object::String(doc_id_str)],
+        vec![
+            Object::String(doc_id_str.clone()),
+            Object::String(doc_id_str),
+        ],
     );
 
     match algo {
@@ -274,14 +283,14 @@ pub fn decrypt_document(doc: &mut PdfDocument, password: &str) -> Result<()> {
     let is_aes256 = length == 256 || v_val == 5;
 
     if is_aes256 {
-        let u_bytes = get_bytes("U")
-            .ok_or_else(|| PdfError::DecryptionError("Missing /U entry".into()))?;
-        let o_bytes = get_bytes("O")
-            .ok_or_else(|| PdfError::DecryptionError("Missing /O entry".into()))?;
-        let ue_bytes = get_bytes("UE")
-            .ok_or_else(|| PdfError::DecryptionError("Missing /UE entry".into()))?;
-        let oe_bytes = get_bytes("OE")
-            .ok_or_else(|| PdfError::DecryptionError("Missing /OE entry".into()))?;
+        let u_bytes =
+            get_bytes("U").ok_or_else(|| PdfError::DecryptionError("Missing /U entry".into()))?;
+        let o_bytes =
+            get_bytes("O").ok_or_else(|| PdfError::DecryptionError("Missing /O entry".into()))?;
+        let ue_bytes =
+            get_bytes("UE").ok_or_else(|| PdfError::DecryptionError("Missing /UE entry".into()))?;
+        let oe_bytes =
+            get_bytes("OE").ok_or_else(|| PdfError::DecryptionError("Missing /OE entry".into()))?;
 
         if u_bytes.len() < 48 || o_bytes.len() < 48 || ue_bytes.len() != 32 || oe_bytes.len() != 32
         {
@@ -339,14 +348,14 @@ pub fn decrypt_document(doc: &mut PdfDocument, password: &str) -> Result<()> {
             }
         }
     } else {
-        let u_bytes = get_bytes("U")
-            .ok_or_else(|| PdfError::DecryptionError("Missing /U entry".into()))?;
-        let o_bytes = get_bytes("O")
-            .ok_or_else(|| PdfError::DecryptionError("Missing /O entry".into()))?;
-        let ue_bytes = get_bytes("UE")
-            .ok_or_else(|| PdfError::DecryptionError("Missing /UE entry".into()))?;
-        let oe_bytes = get_bytes("OE")
-            .ok_or_else(|| PdfError::DecryptionError("Missing /OE entry".into()))?;
+        let u_bytes =
+            get_bytes("U").ok_or_else(|| PdfError::DecryptionError("Missing /U entry".into()))?;
+        let o_bytes =
+            get_bytes("O").ok_or_else(|| PdfError::DecryptionError("Missing /O entry".into()))?;
+        let ue_bytes =
+            get_bytes("UE").ok_or_else(|| PdfError::DecryptionError("Missing /UE entry".into()))?;
+        let oe_bytes =
+            get_bytes("OE").ok_or_else(|| PdfError::DecryptionError("Missing /OE entry".into()))?;
 
         if u_bytes.len() != 48 || o_bytes.len() != 48 {
             return Err(PdfError::DecryptionError(
@@ -491,7 +500,12 @@ mod tests {
 
         // Owner password must not appear in plaintext inside /O
         let enc_id = doc.trailer.get_ref("Encrypt").expect("encrypt ref");
-        let o_bytes = match doc.objects.get(&enc_id).and_then(Object::as_dict).and_then(|d| d.get("O")) {
+        let o_bytes = match doc
+            .objects
+            .get(&enc_id)
+            .and_then(Object::as_dict)
+            .and_then(|d| d.get("O"))
+        {
             Some(Object::String(s)) => s.bytes.clone(),
             _ => panic!("missing /O"),
         };

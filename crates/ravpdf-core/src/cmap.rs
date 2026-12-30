@@ -103,7 +103,9 @@ fn hex_to_unicode_string(hex: &str) -> String {
     if !u16_units.is_empty() {
         String::from_utf16_lossy(&u16_units)
     } else if let Ok(val) = u32::from_str_radix(hex, 16) {
-        char::from_u32(val).map(|c| c.to_string()).unwrap_or_default()
+        char::from_u32(val)
+            .map(|c| c.to_string())
+            .unwrap_or_default()
     } else {
         String::new()
     }
@@ -277,8 +279,7 @@ fn insert_bfrange_entries(
             u16::from_str_radix(&dst_start_hex[4..8], 16),
         ) {
             if (0xD800..=0xDBFF).contains(&hi) && (0xDC00..=0xDFFF).contains(&lo) {
-                let base_scalar =
-                    0x10000 + (((hi - 0xD800) as u32) << 10) + ((lo - 0xDC00) as u32);
+                let base_scalar = 0x10000 + (((hi - 0xD800) as u32) << 10) + ((lo - 0xDC00) as u32);
                 for offset in 0..=span {
                     let cur_code = match start_code.checked_add(offset) {
                         Some(c) => c,
@@ -511,7 +512,9 @@ impl FontEncodingInfo {
                 .map(|chunk| ((chunk[0] as u16) << 8) | (chunk[1] as u16))
                 .collect();
             let s = String::from_utf16_lossy(&u16_chars);
-            if s.chars().all(|c| !c.is_control() || c == '\t' || c == '\n' || c == '\r') {
+            if s.chars()
+                .all(|c| !c.is_control() || c == '\t' || c == '\n' || c == '\r')
+            {
                 return s;
             }
         }
@@ -773,10 +776,25 @@ endbfrange
 endcmap
 "#;
         let cmap = CMap::parse(cmap_sample);
-        assert_eq!(cmap.code_to_unicode.get(&0x0010).map(String::as_str), Some("😀"));
-        assert_eq!(cmap.code_to_unicode.get(&0x0011).map(String::as_str), Some("😁"));
-        assert_eq!(cmap.code_to_unicode.get(&0x0012).map(String::as_str), Some("😂"));
-        assert_eq!(cmap.code_to_unicode.get(&0x0020).map(String::as_str), Some("🚀"));
-        assert_eq!(cmap.code_to_unicode.get(&0x0021).map(String::as_str), Some("🚁"));
+        assert_eq!(
+            cmap.code_to_unicode.get(&0x0010).map(String::as_str),
+            Some("😀")
+        );
+        assert_eq!(
+            cmap.code_to_unicode.get(&0x0011).map(String::as_str),
+            Some("😁")
+        );
+        assert_eq!(
+            cmap.code_to_unicode.get(&0x0012).map(String::as_str),
+            Some("😂")
+        );
+        assert_eq!(
+            cmap.code_to_unicode.get(&0x0020).map(String::as_str),
+            Some("🚀")
+        );
+        assert_eq!(
+            cmap.code_to_unicode.get(&0x0021).map(String::as_str),
+            Some("🚁")
+        );
     }
 }

@@ -387,16 +387,24 @@ pub fn execute_script(ctx: &mut JsExecutionContext, script: &str) -> Result<JsVa
 
     // 3. Serialize initial state (JSON-escape all string metadata to prevent injection/syntax breaks)
     let fields_json = serde_json::to_string(&ctx.fields).unwrap_or_else(|_| "{}".to_string());
-    let global_vars_json = serde_json::to_string(&ctx.global_vars).unwrap_or_else(|_| "{}".to_string());
-    let prompt_responses_json = serde_json::to_string(&ctx.prompt_responses).unwrap_or_else(|_| "{}".to_string());
-    let event_val_json = serde_json::to_string(&ctx.event.value).unwrap_or_else(|_| "null".to_string());
-    let target_name_json = serde_json::to_string(&ctx.event.target_name).unwrap_or_else(|_| "\"\"".to_string());
-    let change_json = serde_json::to_string(&ctx.event.change).unwrap_or_else(|_| "\"\"".to_string());
-    let event_name_json = serde_json::to_string(&ctx.event.name).unwrap_or_else(|_| "\"\"".to_string());
-    let event_type_json = serde_json::to_string(&ctx.event.event_type).unwrap_or_else(|_| "\"\"".to_string());
+    let global_vars_json =
+        serde_json::to_string(&ctx.global_vars).unwrap_or_else(|_| "{}".to_string());
+    let prompt_responses_json =
+        serde_json::to_string(&ctx.prompt_responses).unwrap_or_else(|_| "{}".to_string());
+    let event_val_json =
+        serde_json::to_string(&ctx.event.value).unwrap_or_else(|_| "null".to_string());
+    let target_name_json =
+        serde_json::to_string(&ctx.event.target_name).unwrap_or_else(|_| "\"\"".to_string());
+    let change_json =
+        serde_json::to_string(&ctx.event.change).unwrap_or_else(|_| "\"\"".to_string());
+    let event_name_json =
+        serde_json::to_string(&ctx.event.name).unwrap_or_else(|_| "\"\"".to_string());
+    let event_type_json =
+        serde_json::to_string(&ctx.event.event_type).unwrap_or_else(|_| "\"\"".to_string());
     let doc_title_json = serde_json::to_string(&ctx.title).unwrap_or_else(|_| "\"\"".to_string());
     let doc_author_json = serde_json::to_string(&ctx.author).unwrap_or_else(|_| "\"\"".to_string());
-    let doc_subject_json = serde_json::to_string(&ctx.subject).unwrap_or_else(|_| "\"\"".to_string());
+    let doc_subject_json =
+        serde_json::to_string(&ctx.subject).unwrap_or_else(|_| "\"\"".to_string());
 
     let preamble = format!(
         r##"
@@ -734,7 +742,10 @@ pub fn execute_script(ctx: &mut JsExecutionContext, script: &str) -> Result<JsVa
                         .unwrap_or("Alert")
                         .to_string();
                     let icon = alert.get("icon").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                    let dt = alert.get("dialog_type").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                    let dt = alert
+                        .get("dialog_type")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as u32;
                     ctx.alerts.push(JsAlert {
                         message: msg,
                         title,
@@ -992,17 +1003,8 @@ fn split_assignment(stmt: &str) -> Option<(&str, &str)> {
         } else if b == b'=' && !in_single && !in_double && paren_depth == 0 {
             // Ensure not == or === or != or <= or >=
             let prev = if i > 0 { bytes[i - 1] } else { 0 };
-            let next = if i + 1 < bytes.len() {
-                bytes[i + 1]
-            } else {
-                0
-            };
-            if prev != b'='
-                && prev != b'!'
-                && prev != b'<'
-                && prev != b'>'
-                && next != b'='
-            {
+            let next = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
+            if prev != b'=' && prev != b'!' && prev != b'<' && prev != b'>' && next != b'=' {
                 return Some((&stmt[..i], &stmt[i + 1..]));
             }
         }
@@ -1492,7 +1494,11 @@ fn handle_function_call(
     if fn_name == "app.alert" {
         let msg = raw_args
             .first()
-            .map(|a| eval_expression(ctx, locals, a).unwrap_or(JsValue::Undefined).to_string_repr())
+            .map(|a| {
+                eval_expression(ctx, locals, a)
+                    .unwrap_or(JsValue::Undefined)
+                    .to_string_repr()
+            })
             .unwrap_or_default();
         let arg1_val = raw_args
             .get(1)
@@ -1542,11 +1548,19 @@ fn handle_function_call(
     if fn_name == "app.response" {
         let question = raw_args
             .first()
-            .map(|a| eval_expression(ctx, locals, a).unwrap_or(JsValue::Undefined).to_string_repr())
+            .map(|a| {
+                eval_expression(ctx, locals, a)
+                    .unwrap_or(JsValue::Undefined)
+                    .to_string_repr()
+            })
             .unwrap_or_default();
         let default_ans = raw_args
             .get(2)
-            .map(|a| eval_expression(ctx, locals, a).unwrap_or(JsValue::Undefined).to_string_repr())
+            .map(|a| {
+                eval_expression(ctx, locals, a)
+                    .unwrap_or(JsValue::Undefined)
+                    .to_string_repr()
+            })
             .unwrap_or_default();
         let response = ctx
             .prompt_responses
@@ -1560,7 +1574,11 @@ fn handle_function_call(
     if fn_name == "console.println" || fn_name == "console.log" {
         let msg = raw_args
             .first()
-            .map(|a| eval_expression(ctx, locals, a).unwrap_or(JsValue::Undefined).to_string_repr())
+            .map(|a| {
+                eval_expression(ctx, locals, a)
+                    .unwrap_or(JsValue::Undefined)
+                    .to_string_repr()
+            })
             .unwrap_or_default();
         ctx.console_println(msg);
         return Ok(Some(JsValue::Undefined));
@@ -1660,7 +1678,11 @@ fn handle_function_call(
     if fn_name == "AFSimple_Calculate" {
         let func_type = raw_args
             .first()
-            .map(|a| eval_expression(ctx, locals, a).unwrap_or(JsValue::Undefined).to_string_repr())
+            .map(|a| {
+                eval_expression(ctx, locals, a)
+                    .unwrap_or(JsValue::Undefined)
+                    .to_string_repr()
+            })
             .unwrap_or_else(|| "SUM".to_string());
 
         let field_names = if let Some(arg) = raw_args.get(1) {
@@ -2145,7 +2167,10 @@ pub fn get_document_javascript(doc: &PdfDocument) -> Result<Vec<(String, String)
         None => return Ok(scripts),
     };
 
-    let js_dict_obj = match names_dict.get("JavaScript").and_then(|obj| doc.resolve(obj)) {
+    let js_dict_obj = match names_dict
+        .get("JavaScript")
+        .and_then(|obj| doc.resolve(obj))
+    {
         Some(resolved) => resolved,
         None => return Ok(scripts),
     };
@@ -2204,7 +2229,10 @@ pub fn add_document_javascript(
         let nid = doc.next_object_id();
         let names_dict = PdfDictionary::new();
         doc.objects.insert(nid, Object::Dictionary(names_dict));
-        let catalog = doc.get_object_mut(doc.root_id).and_then(|o| o.as_dict_mut()).unwrap();
+        let catalog = doc
+            .get_object_mut(doc.root_id)
+            .and_then(|o| o.as_dict_mut())
+            .unwrap();
         catalog.insert("Names", nid);
         nid
     };
@@ -2222,7 +2250,10 @@ pub fn add_document_javascript(
         let mut js_tree = PdfDictionary::new();
         js_tree.insert("Names", vec![]);
         doc.objects.insert(jid, Object::Dictionary(js_tree));
-        let names_dict = doc.get_object_mut(names_id).and_then(|o| o.as_dict_mut()).unwrap();
+        let names_dict = doc
+            .get_object_mut(names_id)
+            .and_then(|o| o.as_dict_mut())
+            .unwrap();
         names_dict.insert("JavaScript", jid);
         jid
     };
@@ -2252,7 +2283,9 @@ fn extract_js_text(doc: &PdfDocument, js_obj: &Object) -> Result<String> {
             let data = st.decode().unwrap_or_else(|_| st.raw_data.clone());
             Ok(String::from_utf8_lossy(&data).to_string())
         }
-        _ => Err(anyhow!("Invalid JavaScript object representation in action")),
+        _ => Err(anyhow!(
+            "Invalid JavaScript object representation in action"
+        )),
     }
 }
 

@@ -14,9 +14,9 @@ pub mod taborder;
 pub use autodetect::{apply_auto_detected_fields, auto_detect_form_fields, AutoDetectedField};
 pub use data::{export_form_data, import_form_data, FormDataFormat};
 pub use field::{
-    add_form_field, delete_form_field, duplicate_form_field, get_form_fields,
-    get_page_form_fields, set_form_field_value, update_form_field_properties,
-    update_form_field_rect, BarcodeSymbology, CheckboxStyle, FormField, FormFieldType,
+    add_form_field, delete_form_field, duplicate_form_field, get_form_fields, get_page_form_fields,
+    set_form_field_value, update_form_field_properties, update_form_field_rect, BarcodeSymbology,
+    CheckboxStyle, FormField, FormFieldType,
 };
 pub use flatten::flatten_form;
 pub use taborder::{apply_page_tab_order, sort_fields_by_tab_order, TabOrder};
@@ -61,7 +61,10 @@ mod tests {
 
         set_form_field_value(&mut doc, field_id, "test@example.com").expect("set value");
         let updated_page_fields = get_page_form_fields(&doc, 0).expect("get updated page fields");
-        assert_eq!(updated_page_fields[0].value.as_deref(), Some("test@example.com"));
+        assert_eq!(
+            updated_page_fields[0].value.as_deref(),
+            Some("test@example.com")
+        );
     }
 
     #[test]
@@ -81,11 +84,8 @@ mod tests {
         assert!(doc.objects.contains_key(&choice_id));
 
         // Push button field
-        let btn = FormField::new_pushbutton(
-            "SubmitOrder",
-            [100.0, 550.0, 180.0, 580.0],
-            "Submit Order",
-        );
+        let btn =
+            FormField::new_pushbutton("SubmitOrder", [100.0, 550.0, 180.0, 580.0], "Submit Order");
         let btn_id = add_form_field(&mut doc, 0, &btn).expect("add button");
         assert!(doc.objects.contains_key(&btn_id));
 
@@ -115,7 +115,8 @@ mod tests {
         doc.add_blank_page(612.0, 792.0);
 
         // Radio button
-        let radio = FormField::new_radio_button("Gender", "Female", [100.0, 500.0, 116.0, 516.0], true);
+        let radio =
+            FormField::new_radio_button("Gender", "Female", [100.0, 500.0, 116.0, 516.0], true);
         add_form_field(&mut doc, 0, &radio).expect("add radio");
 
         // List box
@@ -178,7 +179,10 @@ mod tests {
 
         let prop_updated = get_form_fields(&doc).expect("get fields");
         assert_eq!(prop_updated[0].name, "DetailedNotes");
-        assert_eq!(prop_updated[0].tooltip.as_deref(), Some("Enter your notes here"));
+        assert_eq!(
+            prop_updated[0].tooltip.as_deref(),
+            Some("Enter your notes here")
+        );
         assert_eq!(prop_updated[0].default_value.as_deref(), Some("Default"));
         assert!(prop_updated[0].read_only);
         assert!(prop_updated[0].required);

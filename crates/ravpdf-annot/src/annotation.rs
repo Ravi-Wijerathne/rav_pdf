@@ -375,7 +375,10 @@ impl Annotation {
                     action_dict.insert("Flags", Object::Integer(*flags as i64));
                     dict.insert("A", Object::Dictionary(action_dict));
                 }
-                LinkAction::ResetForm { ref fields, exclude } => {
+                LinkAction::ResetForm {
+                    ref fields,
+                    exclude,
+                } => {
                     let mut action_dict = PdfDictionary::new();
                     action_dict.insert("Type", PdfName::new("Action"));
                     action_dict.insert("S", PdfName::new("ResetForm"));

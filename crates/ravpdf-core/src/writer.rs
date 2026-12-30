@@ -3,7 +3,7 @@
 //! Traceability: FR-02.1, FR-02.3, DR-02.5, DR-02.6, NFR-03.4.
 
 use crate::error::Result;
-use crate::object::{ObjectId, Object, PdfDictionary, PdfStream, PdfString};
+use crate::object::{Object, ObjectId, PdfDictionary, PdfStream, PdfString};
 use std::collections::BTreeMap;
 use std::io::Write;
 
@@ -94,18 +94,14 @@ impl PdfWriter {
         writer.buffer.extend_from_slice(section_header.as_bytes());
 
         // Entry 0 is always free with generation 65535
-        writer
-            .buffer
-            .extend_from_slice(b"0000000000 65535 f \n");
+        writer.buffer.extend_from_slice(b"0000000000 65535 f \n");
 
         for num in 1..=max_id {
             if let Some(&(offset, gen)) = xref_offsets.get(&num) {
                 let entry = format!("{:010} {:05} n \n", offset, gen);
                 writer.buffer.extend_from_slice(entry.as_bytes());
             } else {
-                writer
-                    .buffer
-                    .extend_from_slice(b"0000000000 65535 f \n");
+                writer.buffer.extend_from_slice(b"0000000000 65535 f \n");
             }
         }
 
@@ -125,8 +121,7 @@ impl PdfWriter {
             }
         }
         if !trailer_dict.contains_key("ID") {
-            let doc_id =
-                Self::generate_document_id((writer.buffer.len() as u64) ^ (max_id as u64));
+            let doc_id = Self::generate_document_id((writer.buffer.len() as u64) ^ (max_id as u64));
             trailer_dict.insert(
                 "ID",
                 vec![Object::String(doc_id.clone()), Object::String(doc_id)],
@@ -169,11 +164,9 @@ impl PdfWriter {
         };
 
         let part_a = mix((now.as_nanos() as u64) ^ salt ^ pid.rotate_left(17));
-        let part_b = mix(
-            now.as_secs().rotate_left(23)
-                ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                ^ salt.rotate_left(31),
-        );
+        let part_b = mix(now.as_secs().rotate_left(23)
+            ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ salt.rotate_left(31));
 
         let mut id = [0u8; 16];
         id[..8].copy_from_slice(&part_a.to_le_bytes());
@@ -307,8 +300,9 @@ impl PdfWriter {
         let new_instance_id =
             Self::generate_document_id((buffer.len() as u64) ^ (max_mod_id as u64));
 
-        let permanent_id = if let Some(id_arr) =
-            trailer.get_array("ID").or_else(|| prev_trailer.get_array("ID"))
+        let permanent_id = if let Some(id_arr) = trailer
+            .get_array("ID")
+            .or_else(|| prev_trailer.get_array("ID"))
         {
             id_arr
                 .first()
@@ -318,10 +312,7 @@ impl PdfWriter {
             Object::String(new_instance_id.clone())
         };
 
-        trailer_dict.insert(
-            "ID",
-            vec![permanent_id, Object::String(new_instance_id)],
-        );
+        trailer_dict.insert("ID", vec![permanent_id, Object::String(new_instance_id)]);
 
         // Copy any additional keys from trailer or prev_trailer
         for (k, v) in trailer.map.iter() {
@@ -477,7 +468,9 @@ mod tests {
         // Validate that parser reads it back
         let parser = crate::parser::Parser::new(&pdf_bytes);
         let startxref = parser.find_startxref().expect("find startxref");
-        let (xref_map, trailer) = parser.parse_xref_and_trailer(startxref).expect("parse xref");
+        let (xref_map, trailer) = parser
+            .parse_xref_and_trailer(startxref)
+            .expect("parse xref");
 
         assert_eq!(trailer.get_ref("Root"), Some(root_id));
         assert!(xref_map.contains_key(&root_id));
@@ -514,8 +507,9 @@ mod tests {
         let modified = vec![(pages_id, Object::Dictionary(updated_pages))];
 
         let trailer = PdfDictionary::new();
-        let inc_bytes = PdfWriter::write_incremental_update(&base_bytes, &modified, base_startxref, &trailer)
-            .expect("write incremental");
+        let inc_bytes =
+            PdfWriter::write_incremental_update(&base_bytes, &modified, base_startxref, &trailer)
+                .expect("write incremental");
 
         // 3. Verify byte-level invariance
         assert!(inc_bytes.len() > base_len);
@@ -535,8 +529,12 @@ mod tests {
         assert!(xref_map.contains_key(&pages_id));
 
         // Verify modified object resolved
-        let offset = xref_map[&pages_id].offset().expect("pages uncompressed offset");
-        let (_, obj) = inc_parser.parse_indirect_object_at(offset).expect("parse pages");
+        let offset = xref_map[&pages_id]
+            .offset()
+            .expect("pages uncompressed offset");
+        let (_, obj) = inc_parser
+            .parse_indirect_object_at(offset)
+            .expect("parse pages");
         let pages_dict = obj.as_dict().expect("pages dict");
         assert_eq!(pages_dict.get_i64("Count"), Some(1));
     }

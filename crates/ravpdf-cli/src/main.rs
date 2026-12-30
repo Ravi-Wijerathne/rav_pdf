@@ -24,8 +24,8 @@ use ravpdf_edit::{
     get_page_boxes, insert_pages_from_document, merge_documents, reorder_page_image, replace_page,
     replace_page_image_from_file, replace_text_span_in_page, rotate_page, set_page_box,
     set_page_image_opacity, split_document, split_document_by_bookmarks, split_document_by_size,
-    split_document_into_single_pages, transform_page_image, ImagePdfOptions,
-    ImageTransformOptions, MarkdownPdfOptions, PageBoxType, TextPdfOptions, ZOrderAction,
+    split_document_into_single_pages, transform_page_image, ImagePdfOptions, ImageTransformOptions,
+    MarkdownPdfOptions, PageBoxType, TextPdfOptions, ZOrderAction,
 };
 use ravpdf_forms::{
     apply_auto_detected_fields, apply_page_tab_order, auto_detect_form_fields, export_form_data,
@@ -117,10 +117,16 @@ enum Commands {
         #[arg(long, help = "Split into individual 1-page documents (FR-07.5)")]
         single_pages: bool,
 
-        #[arg(long, help = "Split by top-level bookmark section boundaries (FR-07.4)")]
+        #[arg(
+            long,
+            help = "Split by top-level bookmark section boundaries (FR-07.4)"
+        )]
         by_bookmarks: bool,
 
-        #[arg(long, help = "Split document chunks by maximum serialized bytes (FR-07.4)")]
+        #[arg(
+            long,
+            help = "Split document chunks by maximum serialized bytes (FR-07.4)"
+        )]
         max_size: Option<usize>,
     },
 
@@ -845,7 +851,9 @@ enum Commands {
         about = "Convert an external document or image (TXT, MD, RTF, DOCX, XLSX, PPTX, PNG, JPG, BMP) to PDF (FR-02.2, FR-03.1, FR-37.2)"
     )]
     Convert {
-        #[arg(help = "Input file to convert (.txt, .md, .rtf, .docx, .xlsx, .pptx, .png, .jpg, etc.)")]
+        #[arg(
+            help = "Input file to convert (.txt, .md, .rtf, .docx, .xlsx, .pptx, .png, .jpg, etc.)"
+        )]
         input: PathBuf,
 
         #[arg(short, long, required = true, help = "Output PDF file path")]
@@ -1093,7 +1101,11 @@ enum Commands {
         #[arg(help = "Target PDF document")]
         input: PathBuf,
 
-        #[arg(long, default_value_t = 1, help = "Target 1-based page number to replace")]
+        #[arg(
+            long,
+            default_value_t = 1,
+            help = "Target 1-based page number to replace"
+        )]
         target_page: usize,
 
         #[arg(long, required = true, help = "Source PDF document to take page from")]
@@ -1117,7 +1129,10 @@ enum Commands {
         #[arg(long, required = true, help = "Source PDF document to take pages from")]
         source_doc: PathBuf,
 
-        #[arg(long, help = "Comma-separated 1-based source page numbers (e.g. '1,2,3', default all)")]
+        #[arg(
+            long,
+            help = "Comma-separated 1-based source page numbers (e.g. '1,2,3', default all)"
+        )]
         source_pages: Option<String>,
 
         #[arg(short, long, required = true, help = "Output PDF file path")]
@@ -1130,7 +1145,9 @@ enum Commands {
         action: DestCommands,
     },
 
-    #[command(about = "Inspect and configure page boundary boxes: MediaBox, CropBox, BleedBox, TrimBox, ArtBox (FR-06.8)")]
+    #[command(
+        about = "Inspect and configure page boundary boxes: MediaBox, CropBox, BleedBox, TrimBox, ArtBox (FR-06.8)"
+    )]
     PageBoxes {
         #[arg(help = "Input PDF file")]
         input: PathBuf,
@@ -1171,7 +1188,11 @@ enum DestCommands {
         #[arg(long, default_value_t = 1, help = "1-based target page index")]
         page: usize,
 
-        #[arg(long, default_value = "fit", help = "View fit mode: fit, fith, fitv, xyz")]
+        #[arg(
+            long,
+            default_value = "fit",
+            help = "View fit mode: fit, fith, fitv, xyz"
+        )]
         fit: String,
     },
 
@@ -1790,7 +1811,9 @@ fn main() -> Result<()> {
 
             let (split_docs, names): (Vec<PdfDocument>, Vec<String>) = if single_pages {
                 let docs = split_document_into_single_pages(&doc)?;
-                let names = (1..=docs.len()).map(|i| format!("page_{}.pdf", i)).collect();
+                let names = (1..=docs.len())
+                    .map(|i| format!("page_{}.pdf", i))
+                    .collect();
                 (docs, names)
             } else if by_bookmarks {
                 let named_docs = split_document_by_bookmarks(&doc)?;
@@ -1799,7 +1822,13 @@ fn main() -> Result<()> {
                 for (i, (title, d)) in named_docs.into_iter().enumerate() {
                     let sanitized: String = title
                         .chars()
-                        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                        .map(|c| {
+                            if c.is_alphanumeric() || c == '-' || c == '_' {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
                         .collect();
                     names.push(format!("part_{}_{}.pdf", i + 1, sanitized));
                     docs.push(d);
@@ -1807,7 +1836,9 @@ fn main() -> Result<()> {
                 (docs, names)
             } else if let Some(max_bytes) = max_size {
                 let docs = split_document_by_size(&doc, max_bytes)?;
-                let names = (1..=docs.len()).map(|i| format!("part_{}.pdf", i)).collect();
+                let names = (1..=docs.len())
+                    .map(|i| format!("part_{}.pdf", i))
+                    .collect();
                 (docs, names)
             } else {
                 let mut ranges = Vec::new();
@@ -1853,7 +1884,9 @@ fn main() -> Result<()> {
                     return Err(anyhow!("No page ranges provided in --pages '{}'", pages));
                 }
                 let docs = split_document(&doc, &ranges)?;
-                let names = (1..=docs.len()).map(|i| format!("part_{}.pdf", i)).collect();
+                let names = (1..=docs.len())
+                    .map(|i| format!("part_{}.pdf", i))
+                    .collect();
                 (docs, names)
             };
 
@@ -1973,7 +2006,9 @@ fn main() -> Result<()> {
                     apply_bates_numbering(&mut doc, &prefix, file_start, digits, &suffix)?;
                     let base_name = input_path
                         .file_name()
-                        .ok_or_else(|| anyhow!("Input path '{}' has no file name", input_path.display()))?
+                        .ok_or_else(|| {
+                            anyhow!("Input path '{}' has no file name", input_path.display())
+                        })?
                         .to_string_lossy()
                         .to_string();
                     let out_name = if used_names.insert(base_name.clone()) {
@@ -2154,7 +2189,10 @@ fn main() -> Result<()> {
                     let bytes = ravpdf_tools::export_pdf_to_pptx(&doc)?;
                     fs::write(&output, bytes)?;
                     if !cli.quiet {
-                        println!("Exported PowerPoint presentation (.pptx) to {}", output.display());
+                        println!(
+                            "Exported PowerPoint presentation (.pptx) to {}",
+                            output.display()
+                        );
                     }
                 }
                 "ps" | "postscript" => {
@@ -4275,15 +4313,24 @@ fn main() -> Result<()> {
                 }
                 "docx" | "doc" => {
                     let bytes = fs::read(&input)?;
-                    ravpdf_tools::import_docx_from_bytes(&bytes, &ravpdf_tools::OfficeImportOptions::default())?
+                    ravpdf_tools::import_docx_from_bytes(
+                        &bytes,
+                        &ravpdf_tools::OfficeImportOptions::default(),
+                    )?
                 }
                 "xlsx" | "xls" => {
                     let bytes = fs::read(&input)?;
-                    ravpdf_tools::import_xlsx_from_bytes(&bytes, &ravpdf_tools::OfficeImportOptions::default())?
+                    ravpdf_tools::import_xlsx_from_bytes(
+                        &bytes,
+                        &ravpdf_tools::OfficeImportOptions::default(),
+                    )?
                 }
                 "pptx" | "ppt" => {
                     let bytes = fs::read(&input)?;
-                    ravpdf_tools::import_pptx_from_bytes(&bytes, &ravpdf_tools::OfficeImportOptions::default())?
+                    ravpdf_tools::import_pptx_from_bytes(
+                        &bytes,
+                        &ravpdf_tools::OfficeImportOptions::default(),
+                    )?
                 }
                 "html" | "htm" => {
                     return Err(anyhow!(
@@ -4736,10 +4783,18 @@ fn main() -> Result<()> {
             let total_source = source.page_count();
 
             if target_page == 0 || target_page > total_target {
-                return Err(anyhow!("Target page {} out of range (1..={})", target_page, total_target));
+                return Err(anyhow!(
+                    "Target page {} out of range (1..={})",
+                    target_page,
+                    total_target
+                ));
             }
             if source_page == 0 || source_page > total_source {
-                return Err(anyhow!("Source page {} out of range (1..={})", source_page, total_source));
+                return Err(anyhow!(
+                    "Source page {} out of range (1..={})",
+                    source_page,
+                    total_source
+                ));
             }
 
             replace_page(&mut target, target_page - 1, &source, source_page - 1)?;
@@ -4928,10 +4983,9 @@ fn main() -> Result<()> {
                     _ => PageBoxType::MediaBox,
                 };
 
-                let coords = rect
-                    .as_deref()
-                    .and_then(parse_rect)
-                    .ok_or_else(|| anyhow!("--rect 'x1,y1,x2,y2' is required when setting a page box"))?;
+                let coords = rect.as_deref().and_then(parse_rect).ok_or_else(|| {
+                    anyhow!("--rect 'x1,y1,x2,y2' is required when setting a page box")
+                })?;
 
                 set_page_box(&mut doc, page_idx, box_type, coords)?;
 

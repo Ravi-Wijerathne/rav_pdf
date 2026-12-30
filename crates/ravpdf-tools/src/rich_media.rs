@@ -10,9 +10,7 @@
 
 use ravpdf_core::document::PdfDocument;
 use ravpdf_core::error::{PdfError, Result};
-use ravpdf_core::object::{
-    Object, ObjectId, PdfDictionary, PdfName, PdfStream, PdfString,
-};
+use ravpdf_core::object::{Object, ObjectId, PdfDictionary, PdfName, PdfStream, PdfString};
 use serde::{Deserialize, Serialize};
 
 /// Media content source: embedded stream data or external URL stream (FR-27.1, FR-27.3).
@@ -200,10 +198,16 @@ pub fn add_rich_media_annotation(
 
     // 3. RichMedia Settings Dictionary (ISO 32000-1 Clause 12.5.6.21)
     let mut activation_dict = PdfDictionary::new();
-    activation_dict.insert("Condition", PdfName::new(config.activation.pdf_condition_name()));
+    activation_dict.insert(
+        "Condition",
+        PdfName::new(config.activation.pdf_condition_name()),
+    );
 
     let mut deactivation_dict = PdfDictionary::new();
-    deactivation_dict.insert("Condition", PdfName::new(config.deactivation.pdf_condition_name()));
+    deactivation_dict.insert(
+        "Condition",
+        PdfName::new(config.deactivation.pdf_condition_name()),
+    );
 
     let mut settings = PdfDictionary::new();
     settings.insert("Activation", Object::Dictionary(activation_dict));
@@ -310,7 +314,10 @@ pub fn get_rich_media_annotations(
 }
 
 /// Extracts the raw binary stream of an embedded media clip (FR-27.1).
-pub fn extract_rich_media_content(doc: &PdfDocument, annot_id: ObjectId) -> Result<Option<Vec<u8>>> {
+pub fn extract_rich_media_content(
+    doc: &PdfDocument,
+    annot_id: ObjectId,
+) -> Result<Option<Vec<u8>>> {
     let annot_dict = match doc.objects.get(&annot_id).and_then(Object::as_dict) {
         Some(d) => d,
         None => return Ok(None),
@@ -326,10 +333,13 @@ pub fn extract_rich_media_content(doc: &PdfDocument, annot_id: ObjectId) -> Resu
             if let Some(instances) = first_config.get_array("Instances") {
                 if let Some(first_inst) = instances.first().and_then(Object::as_dict) {
                     if let Some(asset_id) = first_inst.get_ref("Asset") {
-                        if let Some(filespec) = doc.objects.get(&asset_id).and_then(Object::as_dict) {
+                        if let Some(filespec) = doc.objects.get(&asset_id).and_then(Object::as_dict)
+                        {
                             if let Some(ef) = filespec.get_dict("EF") {
                                 if let Some(ef_id) = ef.get_ref("F") {
-                                    if let Some(stream) = doc.objects.get(&ef_id).and_then(Object::as_stream) {
+                                    if let Some(stream) =
+                                        doc.objects.get(&ef_id).and_then(Object::as_stream)
+                                    {
                                         return stream.decode().map(Some);
                                     }
                                 }
@@ -349,7 +359,9 @@ fn parse_rich_media_annot(
     dict: &PdfDictionary,
     doc: &PdfDocument,
 ) -> Option<RichMediaAnnotation> {
-    let title = dict.get_str("NM").unwrap_or_else(|| "Rich Media".to_string());
+    let title = dict
+        .get_str("NM")
+        .unwrap_or_else(|| "Rich Media".to_string());
     let rect_arr = dict.get_array("Rect")?;
     if rect_arr.len() < 4 {
         return None;
@@ -382,7 +394,9 @@ fn parse_rich_media_annot(
                             }
                         }
                         if let Some(asset_id) = i0.get_ref("Asset") {
-                            if let Some(filespec) = doc.objects.get(&asset_id).and_then(Object::as_dict) {
+                            if let Some(filespec) =
+                                doc.objects.get(&asset_id).and_then(Object::as_dict)
+                            {
                                 if filespec.get_name("FS") == Some("URL") {
                                     external_url = filespec.get_str("F");
                                     is_embedded = false;
@@ -438,7 +452,8 @@ mod tests {
             deactivation: RichMediaDeactivation::PageClose,
         };
 
-        let emb_id = add_rich_media_annotation(&mut doc, 0, &config_embedded).expect("add embedded media");
+        let emb_id =
+            add_rich_media_annotation(&mut doc, 0, &config_embedded).expect("add embedded media");
         assert!(doc.objects.contains_key(&emb_id));
 
         // 2. Add External Streaming Video
@@ -458,14 +473,18 @@ mod tests {
             deactivation: RichMediaDeactivation::UserStop,
         };
 
-        let stream_id = add_rich_media_annotation(&mut doc, 0, &config_stream).expect("add stream media");
+        let stream_id =
+            add_rich_media_annotation(&mut doc, 0, &config_stream).expect("add stream media");
         assert!(doc.objects.contains_key(&stream_id));
 
         // 3. Inspect Annotations
         let list = get_rich_media_annotations(&doc, 0).expect("get annotations");
         assert_eq!(list.len(), 2);
 
-        let parsed_emb = list.iter().find(|a| a.title == "Product Demo Video").unwrap();
+        let parsed_emb = list
+            .iter()
+            .find(|a| a.title == "Product Demo Video")
+            .unwrap();
         assert!(parsed_emb.is_embedded);
         assert!(parsed_emb.auto_play);
         assert!(parsed_emb.loop_playback);
@@ -473,7 +492,10 @@ mod tests {
 
         let parsed_stream = list.iter().find(|a| a.title == "Live Stream").unwrap();
         assert!(!parsed_stream.is_embedded);
-        assert_eq!(parsed_stream.external_url.as_deref(), Some("https://stream.example.com/live.m3u8"));
+        assert_eq!(
+            parsed_stream.external_url.as_deref(),
+            Some("https://stream.example.com/live.m3u8")
+        );
 
         // 4. Extract Embedded Media
         let extracted = extract_rich_media_content(&doc, emb_id).expect("extract media");

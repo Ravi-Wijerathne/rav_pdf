@@ -25,23 +25,43 @@ pub struct SpaceAudit {
 
 impl SpaceAudit {
     pub fn content_percent(&self) -> f64 {
-        if self.total_bytes == 0 { 0.0 } else { (self.content_stream_bytes as f64 / self.total_bytes as f64) * 100.0 }
+        if self.total_bytes == 0 {
+            0.0
+        } else {
+            (self.content_stream_bytes as f64 / self.total_bytes as f64) * 100.0
+        }
     }
 
     pub fn image_percent(&self) -> f64 {
-        if self.total_bytes == 0 { 0.0 } else { (self.image_bytes as f64 / self.total_bytes as f64) * 100.0 }
+        if self.total_bytes == 0 {
+            0.0
+        } else {
+            (self.image_bytes as f64 / self.total_bytes as f64) * 100.0
+        }
     }
 
     pub fn font_percent(&self) -> f64 {
-        if self.total_bytes == 0 { 0.0 } else { (self.font_bytes as f64 / self.total_bytes as f64) * 100.0 }
+        if self.total_bytes == 0 {
+            0.0
+        } else {
+            (self.font_bytes as f64 / self.total_bytes as f64) * 100.0
+        }
     }
 
     pub fn metadata_percent(&self) -> f64 {
-        if self.total_bytes == 0 { 0.0 } else { (self.metadata_bytes as f64 / self.total_bytes as f64) * 100.0 }
+        if self.total_bytes == 0 {
+            0.0
+        } else {
+            (self.metadata_bytes as f64 / self.total_bytes as f64) * 100.0
+        }
     }
 
     pub fn structure_percent(&self) -> f64 {
-        if self.total_bytes == 0 { 0.0 } else { (self.structure_bytes as f64 / self.total_bytes as f64) * 100.0 }
+        if self.total_bytes == 0 {
+            0.0
+        } else {
+            (self.structure_bytes as f64 / self.total_bytes as f64) * 100.0
+        }
     }
 }
 
@@ -121,7 +141,10 @@ pub fn audit_space_usage(doc: &PdfDocument) -> SpaceAudit {
                 }
             }
             Object::Dictionary(d)
-                if Some(*id) == doc.info_id || d.get_name("Type").unwrap_or_default().eq_ignore_ascii_case("Metadata") =>
+                if Some(*id) == doc.info_id
+                    || d.get_name("Type")
+                        .unwrap_or_default()
+                        .eq_ignore_ascii_case("Metadata") =>
             {
                 audit.metadata_bytes += 256; // estimated dictionary footprint
             }
@@ -129,7 +152,9 @@ pub fn audit_space_usage(doc: &PdfDocument) -> SpaceAudit {
         }
     }
 
-    audit.structure_bytes = audit.total_bytes.saturating_sub(stream_total + audit.metadata_bytes);
+    audit.structure_bytes = audit
+        .total_bytes
+        .saturating_sub(stream_total + audit.metadata_bytes);
     audit
 }
 
@@ -208,7 +233,8 @@ mod tests {
         doc.add_blank_page(612.0, 792.0);
 
         // Add an uncompressed plain stream object attached to page 0 Contents
-        let uncompressed_data = b"q 1 0 0 1 50 750 cm /F1 24 Tf (Hello Uncompressed World!) Tj Q ".repeat(20);
+        let uncompressed_data =
+            b"q 1 0 0 1 50 750 cm /F1 24 Tf (Hello Uncompressed World!) Tj Q ".repeat(20);
         let stream_obj = Object::Stream(PdfStream::with_plain_data(
             PdfDictionary::new(),
             uncompressed_data.clone(),
@@ -224,7 +250,8 @@ mod tests {
         let orphan_id = ObjectId::new(999, 0);
         let mut orphan_dict = PdfDictionary::new();
         orphan_dict.insert("Type", PdfName::new("OrphanData"));
-        doc.objects.insert(orphan_id, Object::Dictionary(orphan_dict));
+        doc.objects
+            .insert(orphan_id, Object::Dictionary(orphan_dict));
 
         // Audit before optimization
         let audit_before = audit_space_usage(&doc);

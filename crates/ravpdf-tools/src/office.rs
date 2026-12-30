@@ -277,10 +277,13 @@ fn render_docx_elements_to_pdf(
 
     let mut cursor_y = page_h - margin;
 
-    let flush_page = |doc: &mut PdfDocument, page_id: ravpdf_core::object::ObjectId, stream_content: &mut String| {
+    let flush_page = |doc: &mut PdfDocument,
+                      page_id: ravpdf_core::object::ObjectId,
+                      stream_content: &mut String| {
         stream_content.push_str("Q\n");
         let stream_id = doc.next_object_id();
-        let s = PdfStream::with_plain_data(PdfDictionary::new(), stream_content.as_bytes().to_vec());
+        let s =
+            PdfStream::with_plain_data(PdfDictionary::new(), stream_content.as_bytes().to_vec());
         doc.objects.insert(stream_id, Object::Stream(s));
 
         if let Some(Object::Dictionary(ref mut page_dict)) = doc.objects.get_mut(&page_id) {
@@ -306,7 +309,11 @@ fn render_docx_elements_to_pdf(
                     _ => {
                         let has_bold = p.runs.iter().any(|r| r.bold);
                         let name = if has_bold { "/F2" } else { "/F1" };
-                        let sz = p.runs.first().and_then(|r| r.size_pt).unwrap_or(options.font_size);
+                        let sz = p
+                            .runs
+                            .first()
+                            .and_then(|r| r.size_pt)
+                            .unwrap_or(options.font_size);
                         (name, sz)
                     }
                 };
@@ -332,7 +339,11 @@ fn render_docx_elements_to_pdf(
 
                         current_stream.push_str(&format!(
                             "BT\n{} {:.2} Tf\n{:.2} {:.2} Td\n({}) Tj\nET\n",
-                            font_name, font_sz, margin, cursor_y, escape_pdf_str(&line_buf)
+                            font_name,
+                            font_sz,
+                            margin,
+                            cursor_y,
+                            escape_pdf_str(&line_buf)
                         ));
                         cursor_y -= line_height;
                         line_buf = w.to_string();
@@ -350,7 +361,11 @@ fn render_docx_elements_to_pdf(
 
                     current_stream.push_str(&format!(
                         "BT\n{} {:.2} Tf\n{:.2} {:.2} Td\n({}) Tj\nET\n",
-                        font_name, font_sz, margin, cursor_y, escape_pdf_str(&line_buf)
+                        font_name,
+                        font_sz,
+                        margin,
+                        cursor_y,
+                        escape_pdf_str(&line_buf)
                     ));
                     cursor_y -= line_height + 4.0;
                 }
@@ -388,7 +403,10 @@ fn render_docx_elements_to_pdf(
                             let text_y = cell_y + (row_h - options.font_size) / 2.0;
                             current_stream.push_str(&format!(
                                 "BT\n/F1 {:.2} Tf\n{:.2} {:.2} Td\n({}) Tj\nET\n",
-                                options.font_size, cell_x + 4.0, text_y, escape_pdf_str(cell_text.trim())
+                                options.font_size,
+                                cell_x + 4.0,
+                                text_y,
+                                escape_pdf_str(cell_text.trim())
                             ));
                         }
                     }
@@ -428,10 +446,12 @@ pub fn export_pdf_to_docx(doc: &PdfDocument) -> Result<Vec<u8>> {
     // 3. word/document.xml
     zip.start_file("word/document.xml", options)?;
     let mut doc_xml = String::new();
-    doc_xml.push_str(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    doc_xml.push_str(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
   <w:body>
-"#);
+"#,
+    );
 
     let page_count = doc.page_count();
     for p_idx in 0..page_count {
@@ -451,12 +471,14 @@ pub fn export_pdf_to_docx(doc: &PdfDocument) -> Result<Vec<u8>> {
         }
     }
 
-    doc_xml.push_str(r#"    <w:sectPr>
+    doc_xml.push_str(
+        r#"    <w:sectPr>
       <w:pgSz w:w="12240" w:h="15840"/>
       <w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/>
     </w:sectPr>
   </w:body>
-</w:document>"#);
+</w:document>"#,
+    );
 
     zip.write_all(doc_xml.as_bytes())?;
     zip.finish()?;
@@ -532,7 +554,10 @@ fn parse_xlsx_shared_strings(xml: &str) -> Result<Vec<String>> {
     Ok(strings)
 }
 
-fn parse_xlsx_worksheet(xml: &str, shared_strings: &[String]) -> Result<BTreeMap<usize, Vec<SheetCell>>> {
+fn parse_xlsx_worksheet(
+    xml: &str,
+    shared_strings: &[String],
+) -> Result<BTreeMap<usize, Vec<SheetCell>>> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
 
@@ -706,10 +731,13 @@ fn render_xlsx_grid_to_pdf(
     let row_h = 20.0;
     let mut cursor_y = page_h - margin;
 
-    let flush_page = |doc: &mut PdfDocument, page_id: ravpdf_core::object::ObjectId, stream_content: &mut String| {
+    let flush_page = |doc: &mut PdfDocument,
+                      page_id: ravpdf_core::object::ObjectId,
+                      stream_content: &mut String| {
         stream_content.push_str("Q\n");
         let stream_id = doc.next_object_id();
-        let s = PdfStream::with_plain_data(PdfDictionary::new(), stream_content.as_bytes().to_vec());
+        let s =
+            PdfStream::with_plain_data(PdfDictionary::new(), stream_content.as_bytes().to_vec());
         doc.objects.insert(stream_id, Object::Stream(s));
 
         if let Some(Object::Dictionary(ref mut page_dict)) = doc.objects.get_mut(&page_id) {
@@ -752,7 +780,10 @@ fn render_xlsx_grid_to_pdf(
                 let font_name = if is_header { "/F2" } else { "/F1" };
                 current_stream.push_str(&format!(
                     "BT\n{} 9.0 Tf\n{:.2} {:.2} Td\n({}) Tj\nET\n",
-                    font_name, x + 4.0, y + 6.0, escape_pdf_str(&cell.val)
+                    font_name,
+                    x + 4.0,
+                    y + 6.0,
+                    escape_pdf_str(&cell.val)
                 ));
             }
         }
@@ -805,10 +836,12 @@ pub fn export_pdf_to_xlsx(doc: &PdfDocument) -> Result<Vec<u8>> {
     // 5. xl/worksheets/sheet1.xml
     zip.start_file("xl/worksheets/sheet1.xml", options)?;
     let mut sheet_xml = String::new();
-    sheet_xml.push_str(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    sheet_xml.push_str(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <sheetData>
-"#);
+"#,
+    );
 
     let page_count = doc.page_count();
     let mut row_counter = 1;
@@ -822,7 +855,11 @@ pub fn export_pdf_to_xlsx(doc: &PdfDocument) -> Result<Vec<u8>> {
             }
 
             // Split line columns by multiple whitespace or tabs
-            let cols: Vec<&str> = trimmed.split("   ").map(str::trim).filter(|s| !s.is_empty()).collect();
+            let cols: Vec<&str> = trimmed
+                .split("   ")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
             let cols = if cols.is_empty() { vec![trimmed] } else { cols };
 
             sheet_xml.push_str(&format!("    <row r=\"{}\">\n", row_counter));
@@ -831,7 +868,8 @@ pub fn export_pdf_to_xlsx(doc: &PdfDocument) -> Result<Vec<u8>> {
                 let cell_ref = format!("{}{}", col_letter, row_counter);
                 sheet_xml.push_str(&format!(
                     "      <c r=\"{}\" t=\"inlineStr\"><is><t>{}</t></is></c>\n",
-                    cell_ref, quick_xml::escape::escape(*col_val)
+                    cell_ref,
+                    quick_xml::escape::escape(*col_val)
                 ));
             }
             sheet_xml.push_str("    </row>\n");
@@ -839,8 +877,10 @@ pub fn export_pdf_to_xlsx(doc: &PdfDocument) -> Result<Vec<u8>> {
         }
     }
 
-    sheet_xml.push_str(r#"  </sheetData>
-</worksheet>"#);
+    sheet_xml.push_str(
+        r#"  </sheetData>
+</worksheet>"#,
+    );
 
     zip.write_all(sheet_xml.as_bytes())?;
     zip.finish()?;
@@ -990,7 +1030,9 @@ fn render_pptx_slides_to_pdf(slides: &[PptxSlide]) -> Result<PdfDocument> {
         if let Some(ref title) = slide.title {
             stream.push_str(&format!(
                 "BT\n0.1 0.2 0.4 rg\n/F2 26.0 Tf\n{:.2} {:.2} Td\n({}) Tj\nET\n",
-                margin, cursor_y, escape_pdf_str(title)
+                margin,
+                cursor_y,
+                escape_pdf_str(title)
             ));
             cursor_y -= 45.0;
         }
@@ -1000,7 +1042,9 @@ fn render_pptx_slides_to_pdf(slides: &[PptxSlide]) -> Result<PdfDocument> {
         for p in &slide.paragraphs {
             stream.push_str(&format!(
                 "BT\n/F1 16.0 Tf\n{:.2} {:.2} Td\n(-  {}) Tj\nET\n",
-                margin + 20.0, cursor_y, escape_pdf_str(p)
+                margin + 20.0,
+                cursor_y,
+                escape_pdf_str(p)
             ));
             cursor_y -= 28.0;
             if cursor_y < margin {
@@ -1058,9 +1102,11 @@ pub fn export_pdf_to_pptx(doc: &PdfDocument) -> Result<Vec<u8>> {
     // 3. ppt/_rels/presentation.xml.rels
     zip.start_file("ppt/_rels/presentation.xml.rels", options)?;
     let mut pres_rels = String::new();
-    pres_rels.push_str(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+    pres_rels.push_str(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-"#);
+"#,
+    );
     for i in 1..=page_count {
         pres_rels.push_str(&format!(
             "  <Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide\" Target=\"slides/slide{}.xml\"/>\n",
@@ -1081,7 +1127,8 @@ pub fn export_pdf_to_pptx(doc: &PdfDocument) -> Result<Vec<u8>> {
     for i in 1..=page_count {
         pres.push_str(&format!(
             "    <p:sldId id=\"{}\" r:id=\"rId{}\"/>\n",
-            255 + i, i
+            255 + i,
+            i
         ));
     }
     pres.push_str("  </p:sldIdLst>\n</p:presentation>");
@@ -1091,7 +1138,11 @@ pub fn export_pdf_to_pptx(doc: &PdfDocument) -> Result<Vec<u8>> {
     for p_idx in 0..page_count {
         zip.start_file(format!("ppt/slides/slide{}.xml", p_idx + 1), options)?;
         let text = crate::search::extract_page_text(doc, p_idx).unwrap_or_default();
-        let lines: Vec<&str> = text.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+        let lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
         let title = lines.first().copied().unwrap_or("Slide Title");
         let body_lines = if lines.len() > 1 { &lines[1..] } else { &[] };
 
@@ -1123,11 +1174,13 @@ pub fn export_pdf_to_pptx(doc: &PdfDocument) -> Result<Vec<u8>> {
             slide_xml.push_str(&quick_xml::escape::escape(*bl));
             slide_xml.push_str("</a:t></a:r></a:p>\n");
         }
-        slide_xml.push_str(r#"        </p:txBody>
+        slide_xml.push_str(
+            r#"        </p:txBody>
       </p:sp>
     </p:spTree>
   </p:cSld>
-</p:sld>"#);
+</p:sld>"#,
+        );
         zip.write_all(slide_xml.as_bytes())?;
     }
 
@@ -1197,7 +1250,8 @@ mod tests {
 
         let stream_content = "BT\n/F1 12.0 Tf\n72 700 Td\n(Quarterly Financial Report) Tj\nET\n";
         let s_id = original_doc.next_object_id();
-        let s = PdfStream::with_plain_data(PdfDictionary::new(), stream_content.as_bytes().to_vec());
+        let s =
+            PdfStream::with_plain_data(PdfDictionary::new(), stream_content.as_bytes().to_vec());
         original_doc.objects.insert(s_id, Object::Stream(s));
         if let Some(Object::Dictionary(ref mut d)) = original_doc.objects.get_mut(&p_id) {
             d.insert("Contents", Object::Reference(s_id));
@@ -1213,7 +1267,8 @@ mod tests {
         assert!(zip.by_name("word/document.xml").is_ok());
 
         // Import back to PDF
-        let imported_doc = import_docx_from_bytes(&docx_bytes, &OfficeImportOptions::default()).expect("import docx");
+        let imported_doc = import_docx_from_bytes(&docx_bytes, &OfficeImportOptions::default())
+            .expect("import docx");
         assert_eq!(imported_doc.page_count(), 1);
     }
 
@@ -1224,7 +1279,8 @@ mod tests {
 
         let stream_content = "BT\n/F1 12.0 Tf\n72 700 Td\n(Revenue   Expense   Profit) Tj\nET\n";
         let s_id = original_doc.next_object_id();
-        let s = PdfStream::with_plain_data(PdfDictionary::new(), stream_content.as_bytes().to_vec());
+        let s =
+            PdfStream::with_plain_data(PdfDictionary::new(), stream_content.as_bytes().to_vec());
         original_doc.objects.insert(s_id, Object::Stream(s));
         if let Some(Object::Dictionary(ref mut d)) = original_doc.objects.get_mut(&p_id) {
             d.insert("Contents", Object::Reference(s_id));
@@ -1240,7 +1296,8 @@ mod tests {
         assert!(zip.by_name("xl/worksheets/sheet1.xml").is_ok());
 
         // Import back to PDF
-        let imported_doc = import_xlsx_from_bytes(&xlsx_bytes, &OfficeImportOptions::default()).expect("import xlsx");
+        let imported_doc = import_xlsx_from_bytes(&xlsx_bytes, &OfficeImportOptions::default())
+            .expect("import xlsx");
         assert_eq!(imported_doc.page_count(), 1);
     }
 
@@ -1251,7 +1308,8 @@ mod tests {
 
         let stream_content = "BT\n/F1 12.0 Tf\n72 700 Td\n(Presentation Title) Tj\nET\n";
         let s_id = original_doc.next_object_id();
-        let s = PdfStream::with_plain_data(PdfDictionary::new(), stream_content.as_bytes().to_vec());
+        let s =
+            PdfStream::with_plain_data(PdfDictionary::new(), stream_content.as_bytes().to_vec());
         original_doc.objects.insert(s_id, Object::Stream(s));
         if let Some(Object::Dictionary(ref mut d)) = original_doc.objects.get_mut(&p_id) {
             d.insert("Contents", Object::Reference(s_id));
@@ -1267,7 +1325,8 @@ mod tests {
         assert!(zip.by_name("ppt/slides/slide1.xml").is_ok());
 
         // Import back to PDF
-        let imported_doc = import_pptx_from_bytes(&pptx_bytes, &OfficeImportOptions::default()).expect("import pptx");
+        let imported_doc = import_pptx_from_bytes(&pptx_bytes, &OfficeImportOptions::default())
+            .expect("import pptx");
         assert_eq!(imported_doc.page_count(), 1);
     }
 
@@ -1335,15 +1394,18 @@ mod tests {
         let p_id = original_doc.add_blank_page(612.0, 792.0);
         let stream_content = "BT\n/F1 12.0 Tf\n72 700 Td\n(Alpha   Beta) Tj\nET\n";
         let s_id = original_doc.next_object_id();
-        let s = PdfStream::with_plain_data(PdfDictionary::new(), stream_content.as_bytes().to_vec());
+        let s =
+            PdfStream::with_plain_data(PdfDictionary::new(), stream_content.as_bytes().to_vec());
         original_doc.objects.insert(s_id, Object::Stream(s));
         if let Some(Object::Dictionary(ref mut d)) = original_doc.objects.get_mut(&p_id) {
             d.insert("Contents", Object::Reference(s_id));
             attach_standard_fonts(d);
         }
         let xlsx_bytes = export_pdf_to_xlsx(&original_doc).expect("export xlsx");
-        let imported_doc = import_xlsx_from_bytes(&xlsx_bytes, &OfficeImportOptions::default()).expect("import xlsx");
-        let text = crate::search::extract_page_text(&imported_doc, 0).expect("extract imported text");
+        let imported_doc = import_xlsx_from_bytes(&xlsx_bytes, &OfficeImportOptions::default())
+            .expect("import xlsx");
+        let text =
+            crate::search::extract_page_text(&imported_doc, 0).expect("extract imported text");
         assert!(text.contains("Alpha"));
         assert!(text.contains("Beta"));
     }
@@ -1365,4 +1427,3 @@ mod tests {
         assert_eq!(slide.paragraphs, vec!["Bullet One"]);
     }
 }
-

@@ -104,9 +104,15 @@ pub fn run_preflight(doc: &PdfDocument, profile: PreflightProfile) -> PreflightR
         severity: PreflightSeverity::Error,
         passed: version_ok,
         details: if version_ok {
-            format!("Document complies with ISO standard header ({})", version_str)
+            format!(
+                "Document complies with ISO standard header ({})",
+                version_str
+            )
         } else {
-            format!("Unrecognized or non-standard version header: {}", version_str)
+            format!(
+                "Unrecognized or non-standard version header: {}",
+                version_str
+            )
         },
     });
 
@@ -150,8 +156,13 @@ pub fn run_preflight(doc: &PdfDocument, profile: PreflightProfile) -> PreflightR
     let mut creator_found = false;
     if let Some(info_id) = doc.info_id {
         if let Some(info_dict) = doc.get_object(info_id).and_then(Object::as_dict) {
-            title_found = info_dict.get_str("Title").is_some_and(|t| !t.trim().is_empty());
-            creator_found = info_dict.get_str("Producer").or_else(|| info_dict.get_str("Creator")).is_some();
+            title_found = info_dict
+                .get_str("Title")
+                .is_some_and(|t| !t.trim().is_empty());
+            creator_found = info_dict
+                .get_str("Producer")
+                .or_else(|| info_dict.get_str("Creator"))
+                .is_some();
         }
     }
 
@@ -222,9 +233,13 @@ pub fn run_preflight(doc: &PdfDocument, profile: PreflightProfile) -> PreflightR
         severity: PreflightSeverity::Error,
         passed: decode_errors == 0,
         details: if decode_errors == 0 {
-            "All stream filters (Flate, ASCII85, etc.) decoded successfully without corruption".into()
+            "All stream filters (Flate, ASCII85, etc.) decoded successfully without corruption"
+                .into()
         } else {
-            format!("{} stream(s) failed decoding; corrupt or unsupported filters present", decode_errors)
+            format!(
+                "{} stream(s) failed decoding; corrupt or unsupported filters present",
+                decode_errors
+            )
         },
     });
 
@@ -238,7 +253,10 @@ pub fn run_preflight(doc: &PdfDocument, profile: PreflightProfile) -> PreflightR
             details: if uncompressed_streams == 0 {
                 "All streams are compressed to minimize file size".into()
             } else {
-                format!("{} uncompressed stream(s) found; consider running 'Reduce File Size'", uncompressed_streams)
+                format!(
+                    "{} uncompressed stream(s) found; consider running 'Reduce File Size'",
+                    uncompressed_streams
+                )
             },
         });
     }
@@ -369,12 +387,9 @@ pub fn execute_preflight_fixup(
                         if let ravpdf_core::object::Object::Dictionary(f_dict) = font {
                             if !f_dict.contains_key("F1") {
                                 let mut std_font = ravpdf_core::object::PdfDictionary::new();
+                                std_font.insert("Type", ravpdf_core::object::PdfName::new("Font"));
                                 std_font
-                                    .insert("Type", ravpdf_core::object::PdfName::new("Font"));
-                                std_font.insert(
-                                    "Subtype",
-                                    ravpdf_core::object::PdfName::new("Type1"),
-                                );
+                                    .insert("Subtype", ravpdf_core::object::PdfName::new("Type1"));
                                 std_font.insert(
                                     "BaseFont",
                                     ravpdf_core::object::PdfName::new("Helvetica"),

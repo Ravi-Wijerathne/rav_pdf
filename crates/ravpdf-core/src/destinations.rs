@@ -288,9 +288,9 @@ pub fn add_named_destination(
     view: &DestinationView,
 ) -> Result<()> {
     let page_ids = doc.page_ids();
-    let page_id = *page_ids
-        .get(page_index)
-        .ok_or_else(|| PdfError::InvalidStructure(format!("Page index {} out of range", page_index)))?;
+    let page_id = *page_ids.get(page_index).ok_or_else(|| {
+        PdfError::InvalidStructure(format!("Page index {} out of range", page_index))
+    })?;
 
     let dest_arr = view.to_array(page_id);
     let root_id = doc.root_id;
@@ -393,8 +393,13 @@ mod tests {
             },
         )
         .expect("add sec2");
-        add_named_destination(&mut doc, "Appendix", 2, &DestinationView::FitH { top: Some(600.0) })
-            .expect("add app");
+        add_named_destination(
+            &mut doc,
+            "Appendix",
+            2,
+            &DestinationView::FitH { top: Some(600.0) },
+        )
+        .expect("add app");
 
         // 2. Retrieve Destinations
         let dests = get_named_destinations(&doc).expect("get dests");
