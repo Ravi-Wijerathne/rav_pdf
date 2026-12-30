@@ -34,10 +34,13 @@ pub mod preflight;
 pub mod print;
 pub mod print_production;
 pub mod redact;
+pub mod review_mail;
 pub mod rich_media;
 pub mod scan_cleanup;
 pub mod search;
+pub mod shaping;
 pub mod standards;
+pub mod svg_html;
 pub mod threed;
 pub mod watermark;
 
@@ -112,7 +115,7 @@ pub use plugin::{
     load_dynamic_plugin_manifest, ContextMenuTarget, DynamicPluginHandle, MenuCategory,
     PluginContextMenuEntry, PluginHost, PluginInfo, PluginManifest, PluginMenuItem,
     PluginPermission, PluginRegistry, PluginToolbarButton, RavPdfPlugin, SampleWatermarkPlugin,
-    RAVPDF_PLUGIN_ABI_VERSION,
+    WasmExecutionLimits, WasmPluginRuntime, RAVPDF_PLUGIN_ABI_VERSION,
 };
 pub use portfolio::{
     add_to_portfolio, create_portfolio, extract_portfolio_item, get_portfolio, is_portfolio,
@@ -125,10 +128,10 @@ pub use preflight::{
 };
 pub use print::{
     calculate_booklet_imposition, calculate_nup_imposition, calculate_poster_tiles,
-    generate_postscript, generate_print_preview_layout, parse_page_range, BookletBinding,
-    BookletSheet, BookletSubset, NUpCellPlacement, NUpCount, NUpOrder, NUpSheet, PosterTile,
-    PrintAnnotationMode, PrintDuplex, PrintJobConfig, PrintLayoutMode, PrintOrientation,
-    PrintPreviewReport, PrintScaling,
+    generate_postscript, generate_print_preview_layout, parse_page_range, submit_pdf_to_os_printer,
+    BookletBinding, BookletSheet, BookletSubset, NUpCellPlacement, NUpCount, NUpOrder, NUpSheet,
+    PosterTile, PrintAnnotationMode, PrintDuplex, PrintJobConfig, PrintLayoutMode,
+    PrintOrientation, PrintPreviewReport, PrintScaling,
 };
 pub use print_production::{
     add_printer_marks, apply_ink_manager, apply_plate_separations, flatten_document_transparency,
@@ -141,6 +144,7 @@ pub use redact::{
     apply_batch_redactions, redact_page_area, redact_page_area_with_appearance, redact_pattern,
     sanitize_document, RedactionAppearance, SanitizeOptions, SanitizeReport,
 };
+pub use review_mail::{build_review_email_message, send_review_email, ReviewEmailConfig};
 pub use rich_media::{
     add_rich_media_annotation, extract_rich_media_content, get_rich_media_annotations,
     MediaContent, RichMediaActivation, RichMediaAnnotation, RichMediaConfig, RichMediaDeactivation,
@@ -158,12 +162,14 @@ pub use search::{
     search_document_with_options, search_folder, search_proximity, ExtendedSearchMatch,
     FolderSearchMatch, FullTextIndex, IndexSearchHit, ProximityMatch, SearchMatch, SearchSource,
 };
+pub use shaping::{shape_text_run, ShapedGlyph, ShapedRun};
 pub use standards::{
     convert_to_pdfa_and_pdfua, convert_to_standard, embed_standard_xmp_metadata,
     generate_standard_xmp, generate_standard_xmp_with_pdf_ua, validate_pdfa_and_pdfua,
     validate_standard_compliance, StandardCheckResult, StandardConversionConfig,
     StandardConversionReport, StandardFormat, StandardValidationReport,
 };
+pub use svg_html::{create_pdf_from_html, create_pdf_from_svg};
 pub use threed::{
     add_3d_annotation, extract_3d_stream, get_3d_annotations, CrossSectionPlane, ThreeDAnnotation,
     ThreeDConfig, ThreeDFormat, ThreeDLighting, ThreeDNode, ThreeDRenderMode, ThreeDView,

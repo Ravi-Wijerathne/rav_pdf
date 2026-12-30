@@ -59,5 +59,20 @@ pdfluent-jbig2 = "0.3"
 boa_engine = "0.19"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 quick-xml = { version = "0.37", features = ["serialize"] }
-eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+eframe = { version = "0.29", default-features = false, features = ["accesskit", "default_fonts", "glow", "x11", "wayland"] }
 egui-phosphor = "0.7"
+p12-keystore = "0.2"
+fluent-bundle = "0.16"
+unic-langid = "0.9"
+unicode-bidi = "0.3"
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+rayon = "1.10"
+qrcode = { version = "0.14", default-features = false }
+barcodes = { version = "0.3", default-features = false, features = ["std"] }
+wasmi = "0.40"
+rustybuzz = "0.18"
+rc4 = "0.1"
+ureq = { version = "2", default-features = false, features = ["tls"] }
+resvg = { version = "0.44", default-features = false, features = ["text", "system-fonts"] }
+scraper = { version = "0.20", default-features = false }
+lettre = { version = "=0.11.19", default-features = false, features = ["smtp-transport", "builder", "hostname", "rustls-tls"] }

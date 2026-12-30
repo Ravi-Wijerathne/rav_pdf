@@ -10,6 +10,10 @@ rust-version.workspace = true
 name = "ravpdf-gui"
 path = "src/main.rs"
 
+[features]
+default = []
+gpu = ["eframe/wgpu"]
+
 [dependencies]
 ravpdf-core.workspace = true
 ravpdf-render.workspace = true
@@ -29,3 +33,6 @@ tracing-subscriber.workspace = true
 image.workspace = true
 chrono.workspace = true
 egui-phosphor.workspace = true
+fluent-bundle.workspace = true
+unic-langid.workspace = true
+unicode-bidi.workspace = true

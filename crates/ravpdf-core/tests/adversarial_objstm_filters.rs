@@ -607,5 +607,11 @@ fn test_filter_dispatch_aliases_and_errors() {
 
     // Unsupported filter name returns FilterError
     assert!(decode_stream("UnsupportedFilterXYZ", data).is_err());
-    assert!(decode_stream("/Crypt", data).is_err());
+    // ISO 32000-1 Clause 7.4.10: /Crypt defaults to /Identity passthrough; named filters error
+    assert_eq!(decode_stream("/Crypt", data).unwrap(), data);
+    let mut non_identity = ravpdf_core::object::PdfDictionary::new();
+    non_identity.insert("Name", ravpdf_core::object::PdfName::new("StdCF"));
+    assert!(
+        ravpdf_core::filter::decode_stream_with_dict("/Crypt", data, Some(&non_identity)).is_err()
+    );
 }

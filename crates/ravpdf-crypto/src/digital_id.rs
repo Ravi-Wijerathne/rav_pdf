@@ -11,6 +11,7 @@ use rsa::pkcs1::{
     DecodeRsaPrivateKey, DecodeRsaPublicKey, EncodeRsaPrivateKey, EncodeRsaPublicKey,
 };
 use rsa::pkcs1v15::SigningKey;
+use rsa::pkcs8::{DecodePrivateKey, EncodePrivateKey};
 use rsa::signature::hazmat::PrehashSigner;
 use rsa::signature::{SignatureEncoding, Signer};
 use rsa::{RsaPrivateKey, RsaPublicKey};
@@ -146,9 +147,79 @@ impl DigitalId {
         Vec::new()
     }
 
+    /// Exports this Digital ID as a standards-compliant RFC 7292 PKCS#12 (`.p12`/`.pfx`) archive
+    /// encrypted with PBES2 (`AES-256-CBC` + `HMAC-SHA256`) (FR-13.1).
+    pub fn to_rfc7292_pkcs12(&self, password: &str) -> Result<Vec<u8>> {
+        let priv_key = RsaPrivateKey::from_pkcs1_der(&self.private_key_der)
+            .map_err(|e| anyhow!("Invalid RSA private key: {}", e))?;
+        let mut pkcs8_der = priv_key
+            .to_pkcs8_der()
+            .map_err(|e| anyhow!("Failed to encode PKCS#8 private key: {}", e))?
+            .as_bytes()
+            .to_vec();
+
+        let cert = p12_keystore::Certificate::from_der(&self.certificate_der)
+            .map_err(|e| anyhow!("Invalid X.509 certificate DER: {}", e))?;
+        let local_key_id = Sha256::digest(&self.certificate_der);
+        let chain = p12_keystore::PrivateKeyChain::new(&pkcs8_der, &local_key_id[..20], [cert]);
+        pkcs8_der.zeroize();
+
+        let mut ks = p12_keystore::KeyStore::new();
+        let alias = if self.common_name.is_empty() {
+            "ravpdf-signing-id"
+        } else {
+            &self.common_name
+        };
+        ks.add_entry(alias, p12_keystore::KeyStoreEntry::PrivateKeyChain(chain));
+        ks.writer(password)
+            .write()
+            .map_err(|e| anyhow!("Failed to encode RFC 7292 PKCS#12 archive: {}", e))
+    }
+
+    /// Loads a Digital ID from a standards-compliant RFC 7292 PKCS#12 (`.p12`/`.pfx`) archive,
+    /// supporting modern PBES2 (AES-256) and legacy PBES1 (3DES/RC4) stores (FR-13.1).
+    pub fn from_rfc7292_pkcs12(bytes: &[u8], password: &str) -> Result<Self> {
+        let ks = p12_keystore::KeyStore::from_pkcs12(bytes, password)
+            .map_err(|e| anyhow!("Failed to open RFC 7292 PKCS#12 archive: {}", e))?;
+        let (_, chain) = ks
+            .private_key_chain()
+            .ok_or_else(|| anyhow!("PKCS#12 archive contains no private key entry"))?;
+        let leaf = chain
+            .chain()
+            .first()
+            .ok_or_else(|| anyhow!("PKCS#12 private key entry has no leaf certificate"))?;
+        let cert_der = leaf.as_der();
+
+        let priv_key = RsaPrivateKey::from_pkcs8_der(chain.key())
+            .map_err(|e| anyhow!("Unsupported or invalid PKCS#8 RSA private key: {}", e))?;
+        let cert_pub = extract_rsa_public_key_from_cert(cert_der)?;
+        if RsaPublicKey::from(&priv_key) != cert_pub {
+            return Err(anyhow!(
+                "PKCS#12 private key does not match leaf certificate public key"
+            ));
+        }
+        let private_key_der = priv_key
+            .to_pkcs1_der()
+            .map_err(|e| anyhow!("Failed to convert PKCS#8 key to PKCS#1 DER: {}", e))?
+            .as_bytes()
+            .to_vec();
+
+        let (cn, org, email) = extract_subject_attrs_from_cert(cert_der)?;
+        let serial_number = extract_serial_from_cert(cert_der)?;
+
+        Ok(Self {
+            common_name: cn,
+            organization: org,
+            email,
+            serial_number,
+            certificate_der: cert_der.to_vec(),
+            private_key_der,
+        })
+    }
+
     /// Serializes this Digital ID into RavPDF's internal keystore DER bundle.
     ///
-    /// Note: This is not yet a full RFC 7292 encrypted PKCS#12 (`.p12`/`.pfx`) container.
+    /// Prefer [`Self::to_rfc7292_pkcs12`] for interoperable encrypted `.p12`/`.pfx` files.
     pub fn to_pkcs12_bytes(&self, password: &str) -> Vec<u8> {
         let pw_hash = Sha256::digest(password.as_bytes());
         encode_sequence(&[
@@ -336,6 +407,26 @@ fn extract_subject_attrs_from_cert(cert_der: &[u8]) -> Result<(String, String, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_digital_id_rfc7292_pkcs12_roundtrip_and_wrong_password() {
+        let id = DigitalId::generate("Alice Example", "RavPDF Labs", "alice@ravpdf.test", 365)
+            .expect("generate digital id");
+        let p12 = id
+            .to_rfc7292_pkcs12("s3cr3t-p12-pass")
+            .expect("export rfc7292 p12");
+        assert!(!p12.is_empty());
+
+        assert!(DigitalId::from_rfc7292_pkcs12(&p12, "wrong-password").is_err());
+
+        let loaded =
+            DigitalId::from_rfc7292_pkcs12(&p12, "s3cr3t-p12-pass").expect("import rfc7292 p12");
+        assert_eq!(loaded.common_name, "Alice Example");
+        assert_eq!(loaded.organization, "RavPDF Labs");
+        assert_eq!(loaded.email, "alice@ravpdf.test");
+        assert_eq!(loaded.serial_number, id.serial_number);
+        assert_eq!(loaded.certificate_der, id.certificate_der);
+    }
 
     #[test]
     fn test_digital_id_generation_and_export() {

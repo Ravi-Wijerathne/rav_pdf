@@ -15,3 +15,4 @@ tiny-skia.workspace = true
 image.workspace = true
 ab_glyph = "0.2"
 epaint_default_fonts = "0.29"
+rayon.workspace = true

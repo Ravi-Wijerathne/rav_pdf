@@ -565,6 +565,72 @@ pub fn generate_postscript(doc: &PdfDocument, config: &PrintJobConfig) -> Result
     Ok(ps)
 }
 
+/// Submits a PDF file to the host operating system's print spooler (FR-35.1).
+///
+/// Uses argv-safe OS spooler invocation:
+/// - Unix / macOS: `lp [-d <printer>] [-n <copies>] <pdf_path>`
+/// - Windows: PowerShell `Start-Process -FilePath ... -Verb Print` (or `PrintTo` with printer name)
+pub fn submit_pdf_to_os_printer(
+    pdf_path: &std::path::Path,
+    printer_name: Option<&str>,
+    copies: u32,
+) -> Result<()> {
+    if !pdf_path.exists() {
+        return Err(anyhow!(
+            "Cannot print missing PDF file: {}",
+            pdf_path.display()
+        ));
+    }
+    let copies = copies.max(1);
+
+    #[cfg(target_os = "windows")]
+    {
+        let escape_ps = |s: &str| s.replace('\'', "''");
+        let path_str = escape_ps(&pdf_path.to_string_lossy());
+        let cmd = match printer_name.filter(|p| !p.trim().is_empty()) {
+            Some(printer) => format!(
+                "Start-Process -FilePath '{}' -Verb PrintTo -ArgumentList '\"{}\"' -WindowStyle Hidden",
+                path_str,
+                escape_ps(printer).replace('"', "`\"")
+            ),
+            None => format!(
+                "1..{} | ForEach-Object {{ Start-Process -FilePath '{}' -Verb Print -WindowStyle Hidden }}",
+                copies, path_str
+            ),
+        };
+        let status = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &cmd])
+            .status()
+            .map_err(|e| anyhow!("Failed to invoke Windows print spooler: {}", e))?;
+        if !status.success() {
+            return Err(anyhow!(
+                "Windows print spooler exited with status {:?}",
+                status.code()
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut command = std::process::Command::new("lp");
+        if let Some(printer) = printer_name.filter(|p| !p.trim().is_empty()) {
+            command.arg("-d").arg(printer);
+        }
+        command.arg("-n").arg(copies.to_string()).arg(pdf_path);
+        let status = command
+            .status()
+            .map_err(|e| anyhow!("Failed to invoke CUPS/lp print spooler: {}", e))?;
+        if !status.success() {
+            return Err(anyhow!(
+                "CUPS/lp print spooler exited with status {:?}",
+                status.code()
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Translates PDF content stream operators into equivalent Level 2/3 PostScript operators.
 fn translate_content_stream_to_postscript(data: &[u8]) -> String {
     use ravpdf_core::lexer::{Lexer, Token};
@@ -926,5 +992,11 @@ mod tests {
         assert!(ps.contains("100.00 200.00 lineto"));
         assert!(ps.contains("stroke"));
         assert!(ps.contains("grestore"));
+    }
+
+    #[test]
+    fn test_submit_pdf_to_os_printer_rejects_missing_file() {
+        let missing = std::path::Path::new("nonexistent_print_job_ravpdf.pdf");
+        assert!(submit_pdf_to_os_printer(missing, None, 1).is_err());
     }
 }

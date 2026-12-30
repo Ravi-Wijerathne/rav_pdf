@@ -3,7 +3,7 @@
 //! Traceability:
 //! - FR-36.1: Public Rust trait-based plugin API for third-party extensions.
 //! - FR-36.2: Dynamic shared-library plugin loading (`libloading`) and registry-based loading.
-//! - FR-36.3: Capability-based security permissions (note: WASM sandboxing requires a separate runtime).
+//! - FR-36.3: Sandboxed WASM-based plugin runtime (`wasmi` with fuel metering & memory caps).
 //! - FR-36.4: UI and document hooks: menus, toolbar buttons, context menus, lifecycle events.
 //! - FR-36.5: Plugin versioning, metadata manifests, and compatibility validation.
 //! - FR-36.6: Sandboxing and permission enforcement against unauthorized access.
@@ -459,6 +459,106 @@ pub unsafe fn load_dynamic_plugin_manifest(path: &std::path::Path) -> Result<Dyn
 }
 
 // ============================================================================
+// Sandboxed WASM Plugin Runtime (FR-36.3, FR-36.6)
+// ============================================================================
+
+/// Resource limits enforced on sandboxed WebAssembly plugin execution (FR-36.3, FR-36.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WasmExecutionLimits {
+    /// Maximum instruction fuel allowed per invocation (prevents infinite loops).
+    pub max_fuel: u64,
+    /// Maximum linear memory growth allowed in bytes.
+    pub max_memory_bytes: usize,
+}
+
+impl Default for WasmExecutionLimits {
+    fn default() -> Self {
+        Self {
+            max_fuel: 1_000_000,
+            max_memory_bytes: 16 * 1024 * 1024, // 16 MiB
+        }
+    }
+}
+
+/// Pure-Rust sandboxed WebAssembly plugin runtime backed by `wasmi` (FR-36.3, FR-36.6).
+///
+/// Plugins execute with zero ambient OS/filesystem/network imports, deterministic fuel metering,
+/// and strict linear-memory bounds.
+pub struct WasmPluginRuntime {
+    engine: wasmi::Engine,
+    module: wasmi::Module,
+    limits: WasmExecutionLimits,
+}
+
+impl WasmPluginRuntime {
+    /// Validates and compiles a WebAssembly plugin binary under the configured sandbox limits.
+    pub fn from_bytes(wasm_bytes: &[u8], limits: WasmExecutionLimits) -> Result<Self> {
+        let mut config = wasmi::Config::default();
+        config.consume_fuel(true);
+        let engine = wasmi::Engine::new(&config);
+        let module = wasmi::Module::new(&engine, wasm_bytes)
+            .map_err(|e| anyhow!("Failed to compile WASM plugin module: {}", e))?;
+        Ok(Self {
+            engine,
+            module,
+            limits,
+        })
+    }
+
+    /// Invokes an exported `() -> i32` function inside a fresh sandboxed store (e.g., ABI version probe).
+    pub fn call_i32(&self, export_name: &str) -> Result<i32> {
+        let limiter = wasmi::StoreLimitsBuilder::new()
+            .memory_size(self.limits.max_memory_bytes)
+            .trap_on_grow_failure(true)
+            .build();
+        let mut store = wasmi::Store::new(&self.engine, limiter);
+        store.limiter(|state| state);
+        store
+            .set_fuel(self.limits.max_fuel)
+            .map_err(|e| anyhow!("Failed to configure WASM fuel: {}", e))?;
+
+        let linker = wasmi::Linker::<wasmi::StoreLimits>::new(&self.engine);
+        let pre = linker
+            .instantiate(&mut store, &self.module)
+            .map_err(|e| anyhow!("Failed to instantiate WASM plugin: {}", e))?;
+        let instance = pre
+            .start(&mut store)
+            .map_err(|e| anyhow!("WASM plugin start failed: {}", e))?;
+        let func = instance
+            .get_typed_func::<(), i32>(&store, export_name)
+            .map_err(|e| anyhow!("Missing or mistyped WASM export '{}': {}", export_name, e))?;
+        func.call(&mut store, ())
+            .map_err(|e| anyhow!("WASM plugin execution trapped: {}", e))
+    }
+
+    /// Invokes an exported `(i32, i32) -> i32` transform hook inside a fresh sandboxed store.
+    pub fn call_i32_i32_to_i32(&self, export_name: &str, a: i32, b: i32) -> Result<i32> {
+        let limiter = wasmi::StoreLimitsBuilder::new()
+            .memory_size(self.limits.max_memory_bytes)
+            .trap_on_grow_failure(true)
+            .build();
+        let mut store = wasmi::Store::new(&self.engine, limiter);
+        store.limiter(|state| state);
+        store
+            .set_fuel(self.limits.max_fuel)
+            .map_err(|e| anyhow!("Failed to configure WASM fuel: {}", e))?;
+
+        let linker = wasmi::Linker::<wasmi::StoreLimits>::new(&self.engine);
+        let pre = linker
+            .instantiate(&mut store, &self.module)
+            .map_err(|e| anyhow!("Failed to instantiate WASM plugin: {}", e))?;
+        let instance = pre
+            .start(&mut store)
+            .map_err(|e| anyhow!("WASM plugin start failed: {}", e))?;
+        let func = instance
+            .get_typed_func::<(i32, i32), i32>(&store, export_name)
+            .map_err(|e| anyhow!("Missing or mistyped WASM export '{}': {}", export_name, e))?;
+        func.call(&mut store, (a, b))
+            .map_err(|e| anyhow!("WASM plugin execution trapped: {}", e))
+    }
+}
+
+// ============================================================================
 // Sample Reference Plugin Implementation (FR-36.7)
 // ============================================================================
 
@@ -621,5 +721,37 @@ mod tests {
         let missing = std::path::Path::new("nonexistent_ravpdf_plugin_test.dll");
         let res = unsafe { load_dynamic_plugin_manifest(missing) };
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_wasm_plugin_runtime_executes_and_enforces_fuel() {
+        // Minimal valid WASM binary exporting:
+        //   (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add)
+        //   (func (export "spin") (result i32) (loop br 0) i32.const 0)
+        const WASM_MOD: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic + version
+            // type section: 2 types: (i32, i32) -> i32, () -> i32
+            0x01, 0x0b, 0x02, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x60, 0x00, 0x01, 0x7f,
+            // function section: func 0 -> type 0, func 1 -> type 1
+            0x03, 0x03, 0x02, 0x00, 0x01, // export section: "add" -> 0, "spin" -> 1
+            0x07, 0x0e, 0x02, 0x03, b'a', b'd', b'd', 0x00, 0x00, 0x04, b's', b'p', b'i', b'n',
+            0x00, 0x01, // code section
+            0x0a, 0x13, 0x02, // func 0 ("add"): local.get 0; local.get 1; i32.add; end
+            0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b,
+            // func 1 ("spin"): loop void; br 0; end; i32.const 0; end
+            0x09, 0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x41, 0x00, 0x0b,
+        ];
+
+        let rt = WasmPluginRuntime::from_bytes(
+            WASM_MOD,
+            WasmExecutionLimits {
+                max_fuel: 1_000,
+                max_memory_bytes: 1024 * 1024,
+            },
+        )
+        .expect("compile wasm module");
+        assert_eq!(rt.call_i32_i32_to_i32("add", 19, 23).expect("add"), 42);
+        // Infinite loop must trap cleanly due to fuel metering
+        assert!(rt.call_i32("spin").is_err());
     }
 }

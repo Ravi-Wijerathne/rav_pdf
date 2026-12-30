@@ -77,10 +77,29 @@ pub fn decode_stream_with_dict(
             };
             decode_jbig2(data, globals.as_deref())
         }
+        "Crypt" => decode_crypt(data, params),
         other => Err(PdfError::FilterError(format!(
             "Unsupported or unhandled stream filter: {}",
             other
         ))),
+    }
+}
+
+/// Crypt filter conforming to ISO 32000-1 Clause 7.4.10.
+///
+/// `/Name /Identity` (or omitted `/Name`, which defaults to `/Identity`) passes bytes through
+/// unchanged. Named custom crypt filters must be handled by the security handler prior to decoding.
+pub fn decode_crypt(data: &[u8], params: Option<&crate::object::PdfDictionary>) -> Result<Vec<u8>> {
+    let crypt_name = params
+        .and_then(|p| p.get_name("Name"))
+        .unwrap_or("Identity");
+    if crypt_name == "Identity" {
+        Ok(data.to_vec())
+    } else {
+        Err(PdfError::FilterError(format!(
+            "Crypt filter '/{}' must be decrypted by the security handler before stream decoding",
+            crypt_name
+        )))
     }
 }
 

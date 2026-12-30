@@ -9,6 +9,7 @@
 pub mod asn1;
 pub mod cms;
 pub mod digital_id;
+pub mod ltv_client;
 pub mod permissions;
 pub mod signatures;
 pub mod standard;
@@ -22,9 +23,9 @@ pub use signatures::{
     SignatureStatus, SigningOptions,
 };
 pub use standard::{
-    compute_encryption_key, compute_encryption_key_aes256, compute_r6_hash, decrypt_aes128,
-    decrypt_aes256, derive_object_key, derive_object_key_aes256, encrypt_aes128, encrypt_aes256,
-    pad_password, EncryptionAlgorithm,
+    apply_rc4_legacy, compute_encryption_key, compute_encryption_key_aes256, compute_r6_hash,
+    decrypt_aes128, decrypt_aes256, derive_object_key, derive_object_key_aes256,
+    derive_object_key_rc4, encrypt_aes128, encrypt_aes256, pad_password, EncryptionAlgorithm,
 };
 use standard::{
     constant_time_eq, decrypt_aes256_zero_iv_nopad, encrypt_aes256_ecb_block,

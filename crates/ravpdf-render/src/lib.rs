@@ -189,6 +189,19 @@ pub fn render_thumbnail(
     render_page(doc, page_index, &options)
 }
 
+/// Renders multiple pages concurrently across available CPU cores using Rayon (NFR-01.4).
+pub fn render_pages_parallel(
+    doc: &PdfDocument,
+    page_indices: &[usize],
+    options: &RenderOptions,
+) -> Vec<(usize, Result<Pixmap>)> {
+    use rayon::prelude::*;
+    page_indices
+        .par_iter()
+        .map(|&idx| (idx, render_page(doc, idx, options)))
+        .collect()
+}
+
 /// Encodes a Pixmap to PNG byte buffer.
 pub fn pixmap_to_png(pixmap: &Pixmap) -> Result<Vec<u8>> {
     pixmap
@@ -237,6 +250,21 @@ mod tests {
         let options = RenderOptions::default();
         let pixmap = render_page(&doc, 0, &options).expect("render vector content");
         assert_eq!(pixmap.width(), 612);
+    }
+
+    #[test]
+    fn test_render_pages_parallel() {
+        let mut doc = PdfDocument::new();
+        for _ in 0..4 {
+            doc.add_blank_page(200.0, 200.0);
+        }
+        let results = render_pages_parallel(&doc, &[0, 1, 2, 3], &RenderOptions::default());
+        assert_eq!(results.len(), 4);
+        for (i, (idx, res)) in results.into_iter().enumerate() {
+            assert_eq!(idx, i);
+            let pm = res.expect("parallel render");
+            assert_eq!((pm.width(), pm.height()), (200, 200));
+        }
     }
 
     #[test]

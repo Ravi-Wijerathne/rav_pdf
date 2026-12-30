@@ -310,6 +310,61 @@ pub fn derive_object_key_aes256(doc_key: &[u8; 32], obj_num: u32, obj_gen: u16) 
     obj_key
 }
 
+/// Derives object-specific key bytes for legacy RC4 40-bit or 128-bit encryption (ISO 32000-1 Alg. 1).
+///
+/// The returned key length is `min(doc_key.len() + 5, 16)`.
+pub fn derive_object_key_rc4(doc_key: &[u8], obj_num: u32, obj_gen: u16) -> Vec<u8> {
+    let mut hasher = Md5::new();
+    hasher.update(doc_key);
+    hasher.update(&obj_num.to_le_bytes()[..3]);
+    hasher.update(&obj_gen.to_le_bytes()[..2]);
+    let digest = hasher.finalize();
+    let out_len = (doc_key.len() + 5).min(16);
+    digest[..out_len].to_vec()
+}
+
+/// Encrypts or decrypts bytes using legacy RC4 (ARC4) with a 40-bit (5-byte) to 128-bit (16-byte) key
+/// for ISO 32000-1 compatibility (FR-14.6, FR-14.7).
+///
+/// **Warning:** RC4 is cryptographically weak and provided strictly for legacy PDF interoperability.
+pub fn apply_rc4_legacy(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
+    use rc4::cipher::{KeyInit, StreamCipher};
+    let mut buf = data.to_vec();
+    match key.len() {
+        5 => {
+            let mut cipher = rc4::Rc4::<rc4::consts::U5>::new_from_slice(key)
+                .map_err(|e| PdfError::DecryptionError(format!("Invalid RC4-40 key: {}", e)))?;
+            cipher.apply_keystream(&mut buf);
+        }
+        16 => {
+            let mut cipher = rc4::Rc4::<rc4::consts::U16>::new_from_slice(key)
+                .map_err(|e| PdfError::DecryptionError(format!("Invalid RC4-128 key: {}", e)))?;
+            cipher.apply_keystream(&mut buf);
+        }
+        1..=15 => {
+            let mut padded = [0u8; 16];
+            padded[..key.len()].copy_from_slice(key);
+            // Generic variable-length RC4 via exact key slice
+            let mut cipher = rc4::Rc4::<rc4::consts::U10>::new_from_slice(&padded[..10])
+                .map_err(|e| PdfError::DecryptionError(format!("Invalid RC4 key: {}", e)))?;
+            if key.len() != 10 {
+                return Err(PdfError::DecryptionError(format!(
+                    "Unsupported legacy RC4 key length {} bytes (expected 5, 10, or 16)",
+                    key.len()
+                )));
+            }
+            cipher.apply_keystream(&mut buf);
+        }
+        other => {
+            return Err(PdfError::DecryptionError(format!(
+                "Unsupported legacy RC4 key length {} bytes (expected 5, 10, or 16)",
+                other
+            )));
+        }
+    }
+    Ok(buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,5 +391,38 @@ mod tests {
         let decrypted = decrypt_aes256(&key, &ciphertext).expect("decrypt aes256");
 
         assert_eq!(message.to_vec(), decrypted);
+    }
+
+    #[test]
+    fn test_legacy_rc4_40_and_128_roundtrip() {
+        let msg = b"Legacy PDF RC4 stream payload";
+
+        let key40 = [0x01u8, 0x23, 0x45, 0x67, 0x89];
+        let ct40 = apply_rc4_legacy(&key40, msg).expect("rc4-40 enc");
+        assert_ne!(ct40.as_slice(), msg);
+        assert_eq!(
+            apply_rc4_legacy(&key40, &ct40)
+                .expect("rc4-40 dec")
+                .as_slice(),
+            msg
+        );
+
+        let key128 = [0xABu8; 16];
+        let ct128 = apply_rc4_legacy(&key128, msg).expect("rc4-128 enc");
+        assert_ne!(ct128.as_slice(), msg);
+        assert_eq!(
+            apply_rc4_legacy(&key128, &ct128)
+                .expect("rc4-128 dec")
+                .as_slice(),
+            msg
+        );
+
+        let obj_key10 = derive_object_key_rc4(&key40, 3, 0);
+        assert_eq!(obj_key10.len(), 10);
+        let ct10 = apply_rc4_legacy(&obj_key10, msg).expect("rc4-80 obj key enc");
+        assert_eq!(
+            apply_rc4_legacy(&obj_key10, &ct10).expect("dec").as_slice(),
+            msg
+        );
     }
 }

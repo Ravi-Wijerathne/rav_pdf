@@ -17,6 +17,7 @@
 //! - EI-01.1 - EI-01.9 (Main menu bar, toolbar, canvas, side panels, status bar)
 //! - NFR-05.1 (Usability, modern UI conventions)
 
+mod i18n;
 mod prefs;
 mod tab;
 
@@ -182,149 +183,36 @@ pub enum GuiLanguage {
     Spanish,
     Japanese,
     Chinese,
+    Arabic,
 }
 
 impl GuiLanguage {
-    pub fn tr<'a>(&self, key: &'a str) -> &'a str {
+    /// Returns the BCP-47 locale identifier backing this language's Fluent bundle (NFR-09.2).
+    pub fn locale_tag(&self) -> &'static str {
         match self {
-            GuiLanguage::English => match key {
-                "layers" => "Layers",
-                "thumbnails" => "Pages (Thumbnails)",
-                "bookmarks" => "Bookmarks & Outline",
-                "destinations" => "Named Destinations",
-                "annotations" => "Comments & Markup",
-                "attachments" => "Embedded Attachments",
-                "signatures" => "Digital Signatures",
-                "forms" => "Form Fields",
-                "properties" => "Properties",
-                "search" => "Search",
-                "accessibility" => "Accessibility",
-                "file" => "File",
-                "edit" => "Edit",
-                "view" => "View",
-                "tools" => "Tools",
-                "help" => "Help",
-                "recovery_title" => "Restore Unsaved Documents",
-                "recovery_prompt" => "RavPDF detected unsaved document drafts from an unexpected previous session termination. Would you like to restore them?",
-                "restore" => "Restore Drafts",
-                "discard" => "Discard",
-                _ => key,
-            },
-            GuiLanguage::German => match key {
-                "layers" => "Ebenen",
-                "thumbnails" => "Seiten (Miniaturen)",
-                "bookmarks" => "Lesezeichen",
-                "destinations" => "Ziele",
-                "annotations" => "Kommentare",
-                "attachments" => "Anhänge",
-                "signatures" => "Signaturen",
-                "forms" => "Formularfelder",
-                "properties" => "Eigenschaften",
-                "search" => "Suche",
-                "accessibility" => "Barrierefreiheit",
-                "file" => "Datei",
-                "edit" => "Bearbeiten",
-                "view" => "Ansicht",
-                "tools" => "Werkzeuge",
-                "help" => "Hilfe",
-                "recovery_title" => "Nicht gespeicherte Dokumente wiederherstellen",
-                "recovery_prompt" => "Es wurden ungespeicherte Dokumententwürfe aus einer vorherigen Sitzung gefunden. Möchten Sie diese wiederherstellen?",
-                "restore" => "Entwürfe wiederherstellen",
-                "discard" => "Verwerfen",
-                _ => key,
-            },
-            GuiLanguage::French => match key {
-                "layers" => "Calques",
-                "thumbnails" => "Pages (Vignettes)",
-                "bookmarks" => "Signets",
-                "destinations" => "Destinations",
-                "annotations" => "Commentaires",
-                "attachments" => "Pièces jointes",
-                "signatures" => "Signatures numériques",
-                "forms" => "Formulaires",
-                "properties" => "Propriétés",
-                "search" => "Recherche",
-                "accessibility" => "Accessibilité",
-                "file" => "Fichier",
-                "edit" => "Édition",
-                "view" => "Affichage",
-                "tools" => "Outils",
-                "help" => "Aide",
-                "recovery_title" => "Restaurer les documents non enregistrés",
-                "recovery_prompt" => "Des brouillons non enregistrés d'une session précédente ont été trouvés. Voulez-vous les restaurer ?",
-                "restore" => "Restaurer",
-                "discard" => "Ignorer",
-                _ => key,
-            },
-            GuiLanguage::Spanish => match key {
-                "layers" => "Capas",
-                "thumbnails" => "Páginas (Miniaturas)",
-                "bookmarks" => "Marcadores",
-                "destinations" => "Destinos",
-                "annotations" => "Comentarios",
-                "attachments" => "Adjuntos",
-                "signatures" => "Firmas digitales",
-                "forms" => "Formularios",
-                "properties" => "Propiedades",
-                "search" => "Búsqueda",
-                "accessibility" => "Accesibilidad",
-                "file" => "Archivo",
-                "edit" => "Edición",
-                "view" => "Ver",
-                "tools" => "Herramientas",
-                "help" => "Ayuda",
-                "recovery_title" => "Restaurar documentos no guardados",
-                "recovery_prompt" => "Se encontraron borradores de documentos no guardados de una sesión anterior. ¿Desea restaurarlos?",
-                "restore" => "Restaurar",
-                "discard" => "Descartar",
-                _ => key,
-            },
-            GuiLanguage::Japanese => match key {
-                "layers" => "レイヤー",
-                "thumbnails" => "ページ (サムネイル)",
-                "bookmarks" => "しおり",
-                "destinations" => "移動先",
-                "annotations" => "注釈",
-                "attachments" => "添付ファイル",
-                "signatures" => "デジタル署名",
-                "forms" => "フォームフィールド",
-                "properties" => "プロパティ",
-                "search" => "検索",
-                "accessibility" => "アクセシビリティ",
-                "file" => "ファイル",
-                "edit" => "編集",
-                "view" => "表示",
-                "tools" => "ツール",
-                "help" => "ヘルプ",
-                "recovery_title" => "未保存のドキュメントを復元",
-                "recovery_prompt" => "前回のセッションで未保存のドラフトが見つかりました。復元しますか？",
-                "restore" => "復元する",
-                "discard" => "破棄する",
-                _ => key,
-            },
-            GuiLanguage::Chinese => match key {
-                "layers" => "图层",
-                "thumbnails" => "页面 (缩略图)",
-                "bookmarks" => "书签",
-                "destinations" => "命名位置",
-                "annotations" => "注释与标记",
-                "attachments" => "附件",
-                "signatures" => "数字签名",
-                "forms" => "表单域",
-                "properties" => "属性",
-                "search" => "搜索",
-                "accessibility" => "无障碍辅助",
-                "file" => "文件",
-                "edit" => "编辑",
-                "view" => "视图",
-                "tools" => "工具",
-                "help" => "帮助",
-                "recovery_title" => "恢复未保存的文档",
-                "recovery_prompt" => "检测到上一次非正常退出的未保存文档草稿。是否恢复？",
-                "restore" => "恢复草稿",
-                "discard" => "放弃",
-                _ => key,
-            },
+            GuiLanguage::English => "en-US",
+            GuiLanguage::German => "de",
+            GuiLanguage::French => "fr",
+            GuiLanguage::Spanish => "es",
+            GuiLanguage::Japanese => "ja",
+            GuiLanguage::Chinese => "zh-CN",
+            GuiLanguage::Arabic => "ar",
+        }
+    }
+
+    /// Returns whether this language uses right-to-left base direction (NFR-09.3).
+    pub fn is_rtl(&self) -> bool {
+        i18n::is_rtl_locale(self.locale_tag())
+    }
+
+    /// Looks up a localized UI string from the Project Fluent `.ftl` bundles (NFR-09.2, NFR-09.5).
+    /// Applies UAX #9 visual bidi reordering for RTL locales (NFR-09.3).
+    pub fn tr(&self, key: &str) -> String {
+        let s = i18n::translate(self.locale_tag(), key);
+        if self.is_rtl() {
+            i18n::reorder_bidi_visual(&s)
+        } else {
+            s
         }
     }
 }
@@ -2953,6 +2841,16 @@ impl RavPdfApp {
                                 .clicked()
                             {
                                 self.current_language = GuiLanguage::Chinese;
+                                ui.close_menu();
+                            }
+                            if ui
+                                .selectable_label(
+                                    self.current_language == GuiLanguage::Arabic,
+                                    "العربية (Arabic, RTL)",
+                                )
+                                .clicked()
+                            {
+                                self.current_language = GuiLanguage::Arabic;
                                 ui.close_menu();
                             }
                         },

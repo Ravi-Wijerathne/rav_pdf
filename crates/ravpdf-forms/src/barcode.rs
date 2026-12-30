@@ -4,8 +4,8 @@
 //! - Code 128 Set B (ISO/IEC 15417) — exact 107-symbol bar/space table + modulo-103 checksum.
 //! - QR Code (ISO/IEC 18004) — byte mode, ECC Level L, Versions 1–6, GF(256) Reed-Solomon,
 //!   BCH(15,5) format info, and 4-module quiet zone.
-//! - PDF417 — returns an explicit error because a full ISO/IEC 15438 codeword table codec is not
-//!   bundled in pure Rust without an external dependency.
+//! - QR Code (ISO/IEC 18004) — Versions 1–40 across ECC levels L, M, Q, and H via `qrcode`
+//! - PDF417 (ISO/IEC 15438) — stacked 2D vector barcode via `barcodes`
 
 use ravpdf_core::error::{PdfError, Result};
 use ravpdf_core::object::{Object, PdfDictionary, PdfName, PdfStream};
@@ -695,14 +695,42 @@ fn score_qr_penalty(grid: &[Vec<bool>]) -> usize {
     score
 }
 
-/// Encodes `data` as an ISO/IEC 18004 QR Code matrix (byte mode, ECC Level L, Versions 1–10, optimal mask 0–7).
+/// Encodes `data` as an ISO/IEC 18004 QR Code matrix (byte mode, ECC Level L, Versions 1–40).
 pub fn encode_qr_matrix(data: &[u8]) -> Result<Vec<Vec<bool>>> {
     encode_qr_matrix_with_ecc(data, QrEccLevel::L)
 }
 
 /// Encodes `data` as an ISO/IEC 18004 QR Code matrix with the specified [`QrEccLevel`]
-/// (Versions 1–10 for `L`; Versions 1–4 for `M`, `Q`, `H`; optimal mask 0–7) (FR-11.1.8).
+/// (Versions 1–40 across L/M/Q/H backed by the `qrcode` crate) (FR-11.1.8).
 pub fn encode_qr_matrix_with_ecc(data: &[u8], ecc: QrEccLevel) -> Result<Vec<Vec<bool>>> {
+    if data.is_empty() {
+        return Err(PdfError::InvalidStructure(
+            "QR Code input cannot be empty".into(),
+        ));
+    }
+    let ec_level = match ecc {
+        QrEccLevel::L => qrcode::EcLevel::L,
+        QrEccLevel::M => qrcode::EcLevel::M,
+        QrEccLevel::Q => qrcode::EcLevel::Q,
+        QrEccLevel::H => qrcode::EcLevel::H,
+    };
+    let code = qrcode::QrCode::with_error_correction_level(data, ec_level)
+        .map_err(|e| PdfError::InvalidStructure(format!("QR Code encoding failed: {}", e)))?;
+    let side = code.width();
+    let colors = code.into_colors();
+    let mut matrix = Vec::with_capacity(side);
+    for row in 0..side {
+        let mut r = Vec::with_capacity(side);
+        for col in 0..side {
+            r.push(colors[row * side + col] == qrcode::Color::Dark);
+        }
+        matrix.push(r);
+    }
+    Ok(matrix)
+}
+
+#[allow(dead_code)]
+fn _encode_qr_matrix_with_ecc_legacy(data: &[u8], ecc: QrEccLevel) -> Result<Vec<Vec<bool>>> {
     if data.is_empty() {
         return Err(PdfError::InvalidStructure(
             "QR Code input cannot be empty".into(),
@@ -968,9 +996,52 @@ pub fn generate_barcode_appearance(
             }
         }
         BarcodeSymbology::Pdf417 => {
-            return Err(PdfError::InvalidStructure(
-                "PDF417 vector barcode encoding requires an external PDF417 codeword-table codec (supported: QrCode, Code128)".into(),
-            ));
+            use barcodes::common::traits::BarcodeEncoder;
+            use barcodes::common::types::BarcodeOutput;
+            use barcodes::twod::pdf417::Pdf417;
+
+            if value.is_empty() {
+                return Err(PdfError::InvalidStructure(
+                    "PDF417 input cannot be empty".into(),
+                ));
+            }
+            let encoded = Pdf417::encode(value).map_err(|e| {
+                PdfError::InvalidStructure(format!("PDF417 encoding failed: {:?}", e))
+            })?;
+            let BarcodeOutput::Matrix(mat) = encoded else {
+                return Err(PdfError::InvalidStructure(
+                    "Unexpected non-matrix output from PDF417 encoder".into(),
+                ));
+            };
+            let rows = mat.height;
+            let cols = mat.width;
+            if rows == 0 || cols == 0 {
+                return Err(PdfError::InvalidStructure(
+                    "PDF417 encoder returned empty matrix".into(),
+                ));
+            }
+            let quiet_x = 2usize;
+            let quiet_y = 2usize;
+            let mod_w = width / (cols + quiet_x * 2) as f64;
+            let mod_h = height / (rows + quiet_y * 2) as f64;
+            for r in 0..rows {
+                let mut c = 0;
+                while c < cols {
+                    if mat.modules[r][c] {
+                        let start = c;
+                        while c < cols && mat.modules[r][c] {
+                            c += 1;
+                        }
+                        let x = (start + quiet_x) as f64 * mod_w;
+                        let w = (c - start) as f64 * mod_w;
+                        let y = (rows - 1 - r + quiet_y) as f64 * mod_h;
+                        content
+                            .push_str(&format!("{:.3} {:.3} {:.3} {:.3} re f\n", x, y, w, mod_h));
+                    } else {
+                        c += 1;
+                    }
+                }
+            }
         }
     }
 
@@ -1023,28 +1094,32 @@ mod tests {
         // Dark module at (4*2+9, 8) = (17, 8)
         assert!(matrix[17][8]);
 
-        // Version 6 multi-block interleaved RS test
-        let v6 = encode_qr_matrix(&[b'X'; 120]).expect("qr v6");
+        // Version 6 multi-block interleaved RS test (lowercase forces byte mode)
+        let v6 = encode_qr_matrix(&[b'x'; 120]).expect("qr v6");
         assert_eq!(v6.len(), 41);
 
         // Version 7 BCH(18,6) version info exact check (ISO/IEC 18004 Annex D: V7 = 0x07C94)
         assert_eq!(qr_version_info_bits(7), 0x07C94);
-        let v7 = encode_qr_matrix(&[b'A'; 145]).expect("qr v7");
+        let v7 = encode_qr_matrix(&[b'a'; 145]).expect("qr v7");
         assert_eq!(v7.len(), 45);
 
         // Version 10 mixed RS block group lengths + 16-bit byte length indicator
-        let v10 = encode_qr_matrix(&[b'Z'; 260]).expect("qr v10");
+        let v10 = encode_qr_matrix(&[b'z'; 260]).expect("qr v10");
         assert_eq!(v10.len(), 57);
         assert!(v10[49][8]); // Dark module at (4*10+9, 8)
 
-        // ECC M / Q / H support (Versions 1–4)
+        // ECC M / Q / H support (all Versions 1–40 via qrcode)
         let m1 = encode_qr_matrix_with_ecc(b"HELLO", QrEccLevel::M).expect("qr M");
         assert_eq!(m1.len(), 21);
-        let q3 = encode_qr_matrix_with_ecc(&[b'Q'; 30], QrEccLevel::Q).expect("qr Q v3");
+        let q3 = encode_qr_matrix_with_ecc(&[b'q'; 30], QrEccLevel::Q).expect("qr Q v3");
         assert_eq!(q3.len(), 29);
-        let h4 = encode_qr_matrix_with_ecc(&[b'H'; 30], QrEccLevel::H).expect("qr H v4");
+        let h4 = encode_qr_matrix_with_ecc(&[b'h'; 30], QrEccLevel::H).expect("qr H v4");
         assert_eq!(h4.len(), 33);
-        assert!(encode_qr_matrix_with_ecc(&[b'H'; 40], QrEccLevel::H).is_err());
+        // Full ISO/IEC 18004 Versions 1–40 supported (40 bytes at ECC H succeeds in Version 5+)
+        let h_large = encode_qr_matrix_with_ecc(&[b'h'; 40], QrEccLevel::H).expect("qr H v5");
+        assert!(h_large.len() >= 37);
+        let l_v12 = encode_qr_matrix_with_ecc(&[b'a'; 320], QrEccLevel::L).expect("qr L v12+");
+        assert!(l_v12.len() >= 61);
 
         let qr_ap = generate_barcode_appearance(BarcodeSymbology::QrCode, "HELLO", 100.0, 100.0)
             .expect("qr ap");
@@ -1056,8 +1131,10 @@ mod tests {
         let c128_str = String::from_utf8(c128_ap.decode().unwrap()).unwrap();
         assert!(c128_str.contains("re f"));
 
-        assert!(
-            generate_barcode_appearance(BarcodeSymbology::Pdf417, "TEST", 150.0, 50.0).is_err()
-        );
+        let pdf417_ap =
+            generate_barcode_appearance(BarcodeSymbology::Pdf417, "RAVPDF-417-TEST", 220.0, 60.0)
+                .expect("pdf417 ap");
+        let pdf417_str = String::from_utf8(pdf417_ap.decode().unwrap()).unwrap();
+        assert!(pdf417_str.contains("re f"));
     }
 }
