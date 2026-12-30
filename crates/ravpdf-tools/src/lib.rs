@@ -19,6 +19,7 @@ pub mod color_management;
 pub mod comments;
 pub mod compare;
 pub mod export;
+pub mod fonts;
 pub mod header_footer;
 pub mod js;
 pub mod linearize;
@@ -59,7 +60,8 @@ pub use bates::{
 pub use color_management::{
     apply_soft_proof, convert_cmyk_to_gray, convert_cmyk_to_rgb_profile, convert_document_colors,
     convert_rgb_to_cmyk_profile, convert_rgb_to_gray, embed_output_intent, get_output_intents,
-    OutputIntentInfo, RenderingIntent, SoftProofConfig, StandardIccProfile,
+    parse_icc_profile_metadata, transform_rgb_pixels_icc, IccProfileMetadata, OutputIntentInfo,
+    RenderingIntent, SoftProofConfig, StandardIccProfile,
 };
 pub use comments::{
     compare_reviewer_comments, export_comments_to_csv, filter_comments, get_comment_threads,
@@ -72,6 +74,7 @@ pub use export::{
     create_pdf_from_rtf, export_page_to_image, export_to_csv_table, export_to_html,
     export_to_plain_text, export_to_rtf, ExportImageFormat,
 };
+pub use fonts::{audit_document_fonts, inspect_font_bytes, DocumentFontInfo, FontInspection};
 pub use header_footer::{
     apply_headers_and_footers, apply_headers_and_footers_with_options, remove_headers_and_footers,
     update_headers_and_footers, HeaderFooterConfig, HeaderFooterOptions, PageSelection,

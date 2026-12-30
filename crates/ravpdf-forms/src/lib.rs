@@ -13,7 +13,10 @@ pub mod flatten;
 pub mod taborder;
 
 pub use autodetect::{apply_auto_detected_fields, auto_detect_form_fields, AutoDetectedField};
-pub use barcode::{encode_code128b_modules, encode_qr_matrix, generate_barcode_appearance};
+pub use barcode::{
+    encode_code128b_modules, encode_qr_matrix, encode_qr_matrix_with_ecc,
+    generate_barcode_appearance, QrEccLevel,
+};
 pub use data::{export_form_data, import_form_data, FormDataFormat};
 pub use field::{
     add_form_field, delete_form_field, duplicate_form_field, get_form_fields, get_page_form_fields,

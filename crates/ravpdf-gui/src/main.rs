@@ -17,6 +17,7 @@
 //! - EI-01.1 - EI-01.9 (Main menu bar, toolbar, canvas, side panels, status bar)
 //! - NFR-05.1 (Usability, modern UI conventions)
 
+mod prefs;
 mod tab;
 
 use eframe::egui::{
@@ -937,10 +938,15 @@ struct RavPdfApp {
 
     // Localization (NFR-09.2)
     current_language: GuiLanguage,
+    // Platform-appropriate persistent preferences (NFR-06.4)
+    app_prefs: prefs::AppPreferences,
 }
 
 impl Default for RavPdfApp {
     fn default() -> Self {
+        let loaded_prefs = prefs::config_file_path()
+            .map(|p| prefs::AppPreferences::load_from_path(&p))
+            .unwrap_or_default();
         let temp_dir = std::env::temp_dir();
         let mut rec_files = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&temp_dir) {
@@ -966,7 +972,7 @@ impl Default for RavPdfApp {
             toolbar_category: ToolbarCategory::View,
             status_message: "Ready • No document open".into(),
 
-            dark_theme: true,
+            dark_theme: loaded_prefs.theme_dark,
             two_page_cover_page: false,
             marquee_zoom_start: None,
 
@@ -975,6 +981,7 @@ impl Default for RavPdfApp {
             show_recovery_modal: show_recovery,
             recovery_files: rec_files,
             current_language: GuiLanguage::default(),
+            app_prefs: loaded_prefs,
 
             search_bar_open: false,
             search_query: String::new(),
@@ -18112,6 +18119,13 @@ impl RavPdfApp {
 }
 
 impl eframe::App for RavPdfApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.app_prefs.theme_dark = self.dark_theme;
+        if let Some(cfg_path) = prefs::config_file_path() {
+            let _ = self.app_prefs.save_to_path(&cfg_path);
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Enforce window title header strictly as "RAV PDF"
         ctx.send_viewport_cmd(egui::ViewportCommand::Title("RAV PDF".to_string()));

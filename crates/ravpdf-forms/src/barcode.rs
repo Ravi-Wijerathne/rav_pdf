@@ -311,8 +311,181 @@ fn rs_compute_ecc(data: &[u8], ecc_len: usize) -> Vec<u8> {
     rem
 }
 
-fn qr_format_bits_l(mask: u8) -> u16 {
-    let data: u16 = (0b01 << 3) | ((mask as u16) & 0b111); // ECC L = 01
+/// ISO/IEC 18004 QR Code Error Correction Levels (FR-11.1.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QrEccLevel {
+    /// ~7% recovery capacity (Versions 1–10 supported).
+    #[default]
+    L,
+    /// ~15% recovery capacity (Versions 1–4 supported).
+    M,
+    /// ~25% recovery capacity (Versions 1–4 supported).
+    Q,
+    /// ~30% recovery capacity (Versions 1–4 supported).
+    H,
+}
+
+impl QrEccLevel {
+    fn format_bits(self) -> u16 {
+        match self {
+            Self::L => 0b01,
+            Self::M => 0b00,
+            Self::Q => 0b11,
+            Self::H => 0b10,
+        }
+    }
+}
+
+/// ISO/IEC 18004 Table 9 specs for Versions 1–4 across ECC M, Q, and H (byte mode).
+const QR_SPECS_MQH: [(QrEccLevel, QrVersionSpec); 12] = [
+    (
+        QrEccLevel::M,
+        QrVersionSpec {
+            version: 1,
+            size: 21,
+            groups: &[(1, 16)],
+            ecc_per_block: 10,
+            align_coords: &[],
+            len_bits: 8,
+            max_byte_len: 14,
+        },
+    ),
+    (
+        QrEccLevel::Q,
+        QrVersionSpec {
+            version: 1,
+            size: 21,
+            groups: &[(1, 13)],
+            ecc_per_block: 13,
+            align_coords: &[],
+            len_bits: 8,
+            max_byte_len: 11,
+        },
+    ),
+    (
+        QrEccLevel::H,
+        QrVersionSpec {
+            version: 1,
+            size: 21,
+            groups: &[(1, 9)],
+            ecc_per_block: 17,
+            align_coords: &[],
+            len_bits: 8,
+            max_byte_len: 7,
+        },
+    ),
+    (
+        QrEccLevel::M,
+        QrVersionSpec {
+            version: 2,
+            size: 25,
+            groups: &[(1, 28)],
+            ecc_per_block: 16,
+            align_coords: &[6, 18],
+            len_bits: 8,
+            max_byte_len: 26,
+        },
+    ),
+    (
+        QrEccLevel::Q,
+        QrVersionSpec {
+            version: 2,
+            size: 25,
+            groups: &[(1, 22)],
+            ecc_per_block: 22,
+            align_coords: &[6, 18],
+            len_bits: 8,
+            max_byte_len: 20,
+        },
+    ),
+    (
+        QrEccLevel::H,
+        QrVersionSpec {
+            version: 2,
+            size: 25,
+            groups: &[(1, 16)],
+            ecc_per_block: 28,
+            align_coords: &[6, 18],
+            len_bits: 8,
+            max_byte_len: 14,
+        },
+    ),
+    (
+        QrEccLevel::M,
+        QrVersionSpec {
+            version: 3,
+            size: 29,
+            groups: &[(1, 44)],
+            ecc_per_block: 26,
+            align_coords: &[6, 22],
+            len_bits: 8,
+            max_byte_len: 42,
+        },
+    ),
+    (
+        QrEccLevel::Q,
+        QrVersionSpec {
+            version: 3,
+            size: 29,
+            groups: &[(2, 17)],
+            ecc_per_block: 18,
+            align_coords: &[6, 22],
+            len_bits: 8,
+            max_byte_len: 32,
+        },
+    ),
+    (
+        QrEccLevel::H,
+        QrVersionSpec {
+            version: 3,
+            size: 29,
+            groups: &[(2, 13)],
+            ecc_per_block: 22,
+            align_coords: &[6, 22],
+            len_bits: 8,
+            max_byte_len: 24,
+        },
+    ),
+    (
+        QrEccLevel::M,
+        QrVersionSpec {
+            version: 4,
+            size: 33,
+            groups: &[(2, 32)],
+            ecc_per_block: 18,
+            align_coords: &[6, 26],
+            len_bits: 8,
+            max_byte_len: 62,
+        },
+    ),
+    (
+        QrEccLevel::Q,
+        QrVersionSpec {
+            version: 4,
+            size: 33,
+            groups: &[(2, 24)],
+            ecc_per_block: 26,
+            align_coords: &[6, 26],
+            len_bits: 8,
+            max_byte_len: 46,
+        },
+    ),
+    (
+        QrEccLevel::H,
+        QrVersionSpec {
+            version: 4,
+            size: 33,
+            groups: &[(4, 9)],
+            ecc_per_block: 16,
+            align_coords: &[6, 26],
+            len_bits: 8,
+            max_byte_len: 34,
+        },
+    ),
+];
+
+fn qr_format_bits(ecc: QrEccLevel, mask: u8) -> u16 {
+    let data: u16 = (ecc.format_bits() << 3) | ((mask as u16) & 0b111);
     let mut rem = data << 10;
     for i in (10..15).rev() {
         if (rem >> i) & 1 != 0 {
@@ -524,21 +697,32 @@ fn score_qr_penalty(grid: &[Vec<bool>]) -> usize {
 
 /// Encodes `data` as an ISO/IEC 18004 QR Code matrix (byte mode, ECC Level L, Versions 1–10, optimal mask 0–7).
 pub fn encode_qr_matrix(data: &[u8]) -> Result<Vec<Vec<bool>>> {
+    encode_qr_matrix_with_ecc(data, QrEccLevel::L)
+}
+
+/// Encodes `data` as an ISO/IEC 18004 QR Code matrix with the specified [`QrEccLevel`]
+/// (Versions 1–10 for `L`; Versions 1–4 for `M`, `Q`, `H`; optimal mask 0–7) (FR-11.1.8).
+pub fn encode_qr_matrix_with_ecc(data: &[u8], ecc: QrEccLevel) -> Result<Vec<Vec<bool>>> {
     if data.is_empty() {
         return Err(PdfError::InvalidStructure(
             "QR Code input cannot be empty".into(),
         ));
     }
-    let spec = QR_SPECS_L
-        .iter()
-        .find(|s| data.len() <= s.max_byte_len)
-        .ok_or_else(|| {
-            PdfError::InvalidStructure(format!(
-                "QR Code byte payload length {} exceeds Version 10 ECC-L capacity ({} bytes)",
-                data.len(),
-                QR_SPECS_L[QR_SPECS_L.len() - 1].max_byte_len
-            ))
-        })?;
+    let spec = if ecc == QrEccLevel::L {
+        QR_SPECS_L.iter().find(|s| data.len() <= s.max_byte_len)
+    } else {
+        QR_SPECS_MQH
+            .iter()
+            .find(|(lvl, s)| *lvl == ecc && data.len() <= s.max_byte_len)
+            .map(|(_, s)| s)
+    }
+    .ok_or_else(|| {
+        PdfError::InvalidStructure(format!(
+            "QR Code byte payload length {} exceeds supported ECC-{:?} capacity",
+            data.len(),
+            ecc
+        ))
+    })?;
 
     let total_data_codewords: usize = spec.groups.iter().map(|&(cnt, len)| cnt * len).sum();
 
@@ -700,7 +884,7 @@ pub fn encode_qr_matrix(data: &[u8]) -> Result<Vec<Vec<bool>>> {
             going_up = !going_up;
         }
 
-        place_format(&mut grid, qr_format_bits_l(mask));
+        place_format(&mut grid, qr_format_bits(ecc, mask));
         let score = score_qr_penalty(&grid);
         if score < best_score {
             best_score = score;
@@ -852,6 +1036,15 @@ mod tests {
         let v10 = encode_qr_matrix(&[b'Z'; 260]).expect("qr v10");
         assert_eq!(v10.len(), 57);
         assert!(v10[49][8]); // Dark module at (4*10+9, 8)
+
+        // ECC M / Q / H support (Versions 1–4)
+        let m1 = encode_qr_matrix_with_ecc(b"HELLO", QrEccLevel::M).expect("qr M");
+        assert_eq!(m1.len(), 21);
+        let q3 = encode_qr_matrix_with_ecc(&[b'Q'; 30], QrEccLevel::Q).expect("qr Q v3");
+        assert_eq!(q3.len(), 29);
+        let h4 = encode_qr_matrix_with_ecc(&[b'H'; 30], QrEccLevel::H).expect("qr H v4");
+        assert_eq!(h4.len(), 33);
+        assert!(encode_qr_matrix_with_ecc(&[b'H'; 40], QrEccLevel::H).is_err());
 
         let qr_ap = generate_barcode_appearance(BarcodeSymbology::QrCode, "HELLO", 100.0, 100.0)
             .expect("qr ap");

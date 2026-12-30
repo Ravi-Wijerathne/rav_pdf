@@ -857,6 +857,19 @@ pub fn encode_lzw(data: &[u8], early_change: bool) -> Result<Vec<u8>> {
     if !current.is_empty() {
         let code = table[&current];
         writer.write_bits(code, code_size);
+        // The decoder still appends one entry (prev + current[0]) upon reading this final code,
+        // so mirror its threshold check before writing LZW_EOD.
+        let threshold_10 = if early_change { 511 } else { 512 };
+        let threshold_11 = if early_change { 1023 } else { 1024 };
+        let threshold_12 = if early_change { 2047 } else { 2048 };
+        let idx = next_code as usize;
+        if idx == threshold_10 && code_size < 10 {
+            code_size = 10;
+        } else if idx == threshold_11 && code_size < 11 {
+            code_size = 11;
+        } else if idx == threshold_12 && code_size < 12 {
+            code_size = 12;
+        }
     }
 
     writer.write_bits(LZW_EOD, code_size);

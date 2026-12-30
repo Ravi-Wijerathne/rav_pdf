@@ -112,8 +112,32 @@ impl StandardIccProfile {
         }
     }
 
-    /// Generates a valid ICC.1:2010 binary profile structure suitable for embedding in PDF /ICCBased streams (FR-24.1, FR-24.7).
+    /// Generates a valid ICC binary profile suitable for embedding in PDF `/ICCBased` streams (FR-24.1, FR-24.7).
+    ///
+    /// RGB and Grayscale profiles are encoded via `moxcms` with real primaries, transfer curves,
+    /// and white points. CMYK profiles fall back to a minimal ICC.1:2010 metadata profile because
+    /// no third-party CMYK separation LUT `.icc` data is bundled.
     pub fn generate_icc_bytes(&self) -> Vec<u8> {
+        let mox_profile = match self {
+            Self::SRgb => Some(moxcms::ColorProfile::new_srgb()),
+            Self::AdobeRgb1998 => Some(moxcms::ColorProfile::new_adobe_rgb()),
+            Self::DisplayP3 => Some(moxcms::ColorProfile::new_display_p3()),
+            Self::DotGain20 => Some(moxcms::ColorProfile::new_gray_with_gamma(1.8)),
+            Self::GrayGamma22 => Some(moxcms::ColorProfile::new_gray_with_gamma(2.2)),
+            Self::USWebCoatedSWOP
+            | Self::FOGRA39
+            | Self::GRACoL2006
+            | Self::JapanColor2001Coated => None,
+        };
+        if let Some(profile) = mox_profile {
+            if let Ok(encoded) = profile.encode() {
+                return encoded;
+            }
+        }
+        self.generate_minimal_metadata_icc_bytes()
+    }
+
+    fn generate_minimal_metadata_icc_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(512);
 
         // ICC Profile Header (128 bytes)
@@ -245,6 +269,81 @@ impl StandardIccProfile {
 
         buf
     }
+}
+
+/// Parsed metadata extracted from an embedded ICC profile stream via `moxcms` (FR-24.1).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IccProfileMetadata {
+    pub color_space: String,
+    pub pcs: String,
+    pub profile_class: String,
+    pub rendering_intent: String,
+    pub description: Option<String>,
+}
+
+/// Parses and validates raw ICC profile bytes using `moxcms` (FR-24.1).
+pub fn parse_icc_profile_metadata(bytes: &[u8]) -> Result<IccProfileMetadata> {
+    let profile = moxcms::ColorProfile::new_from_slice(bytes)
+        .map_err(|e| anyhow!("Invalid ICC profile bytes: {:?}", e))?;
+    let description = profile.description.and_then(|t| match t {
+        moxcms::ProfileText::PlainString(s) => Some(s),
+        moxcms::ProfileText::Localizable(items) => items.into_iter().next().map(|l| l.value),
+        moxcms::ProfileText::Description(d) => {
+            if !d.unicode_string.is_empty() {
+                Some(d.unicode_string)
+            } else if !d.ascii_string.is_empty() {
+                Some(d.ascii_string)
+            } else if !d.mac_string.is_empty() {
+                Some(d.mac_string)
+            } else {
+                None
+            }
+        }
+    });
+    Ok(IccProfileMetadata {
+        color_space: format!("{:?}", profile.color_space),
+        pcs: format!("{:?}", profile.pcs),
+        profile_class: format!("{:?}", profile.profile_class),
+        rendering_intent: format!("{:?}", profile.rendering_intent),
+        description,
+    })
+}
+
+/// Transforms packed 8-bit RGB pixels between two RGB ICC profiles using `moxcms` (FR-24.2, FR-24.6).
+pub fn transform_rgb_pixels_icc(
+    pixels: &[u8],
+    src: StandardIccProfile,
+    dst: StandardIccProfile,
+    intent: RenderingIntent,
+) -> Result<Vec<u8>> {
+    if pixels.len() % 3 != 0 {
+        return Err(anyhow!(
+            "RGB pixel buffer length ({}) must be a multiple of 3",
+            pixels.len()
+        ));
+    }
+    let src_profile = moxcms::ColorProfile::new_from_slice(&src.generate_icc_bytes())
+        .map_err(|e| anyhow!("Failed to load source ICC profile: {:?}", e))?;
+    let dst_profile = moxcms::ColorProfile::new_from_slice(&dst.generate_icc_bytes())
+        .map_err(|e| anyhow!("Failed to load destination ICC profile: {:?}", e))?;
+    let mox_intent = match intent {
+        RenderingIntent::Perceptual => moxcms::RenderingIntent::Perceptual,
+        RenderingIntent::RelativeColorimetric => moxcms::RenderingIntent::RelativeColorimetric,
+        RenderingIntent::Saturation => moxcms::RenderingIntent::Saturation,
+        RenderingIntent::AbsoluteColorimetric => moxcms::RenderingIntent::AbsoluteColorimetric,
+    };
+    let opts = moxcms::TransformOptions {
+        rendering_intent: mox_intent,
+        ..Default::default()
+    };
+    let transform = src_profile
+        .create_transform_8bit(moxcms::Layout::Rgb, &dst_profile, moxcms::Layout::Rgb, opts)
+        .map_err(|e| anyhow!("Failed to create ICC color transform: {:?}", e))?;
+    let mut out = vec![0u8; pixels.len()];
+    transform
+        .transform(pixels, &mut out)
+        .map_err(|e| anyhow!("ICC color transform failed: {:?}", e))?;
+    Ok(out)
 }
 
 /// Output Intent information extracted from the document catalog conforming to ISO 19005 (PDF/A) and ISO 15930 (PDF/X) (FR-24.4).
@@ -806,5 +905,40 @@ mod tests {
         assert!(proofed[0] < 255);
         assert!(proofed[1] < 255);
         assert!(proofed[2] < 255);
+    }
+
+    #[test]
+    fn test_moxcms_real_icc_profiles_parse_and_transform() {
+        for profile in [
+            StandardIccProfile::SRgb,
+            StandardIccProfile::AdobeRgb1998,
+            StandardIccProfile::DisplayP3,
+            StandardIccProfile::DotGain20,
+            StandardIccProfile::GrayGamma22,
+        ] {
+            let bytes = profile.generate_icc_bytes();
+            assert!(bytes.len() > 128);
+            let meta = parse_icc_profile_metadata(&bytes).expect("moxcms parse");
+            assert!(!meta.color_space.is_empty());
+        }
+
+        // Pure saturated Display P3 red converts into a valid distinct sRGB triplet
+        let out = transform_rgb_pixels_icc(
+            &[255, 0, 0],
+            StandardIccProfile::DisplayP3,
+            StandardIccProfile::SRgb,
+            RenderingIntent::RelativeColorimetric,
+        )
+        .expect("transform DisplayP3 -> sRGB");
+        assert_eq!(out.len(), 3);
+        assert!(out[0] > 200);
+        // Invalid pixel buffer length rejected
+        assert!(transform_rgb_pixels_icc(
+            &[255, 0],
+            StandardIccProfile::SRgb,
+            StandardIccProfile::SRgb,
+            RenderingIntent::Perceptual,
+        )
+        .is_err());
     }
 }

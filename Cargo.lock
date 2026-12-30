@@ -3460,6 +3460,7 @@ dependencies = [
  "fax 0.3.0",
  "flate2",
  "image",
+ "memmap2",
  "pdfluent-jbig2",
  "proptest",
  "serde",
@@ -3528,6 +3529,8 @@ dependencies = [
  "ravpdf-render",
  "ravpdf-tools",
  "rfd",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",
@@ -3555,6 +3558,7 @@ dependencies = [
  "boa_engine",
  "chrono",
  "image",
+ "moxcms",
  "quick-xml 0.37.5",
  "ravpdf-annot",
  "ravpdf-core",
@@ -3567,6 +3571,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
+ "ttf-parser",
  "zip",
 ]
 

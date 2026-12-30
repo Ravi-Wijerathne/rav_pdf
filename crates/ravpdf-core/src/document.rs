@@ -186,6 +186,20 @@ impl PdfDocument {
         Self::load_from_bytes(&bytes)
     }
 
+    /// Loads and parses a PDF document using a read-only memory map (`memmap2`),
+    /// avoiding an intermediate full-file heap allocation before parsing (NFR-01.1, NFR-01.7).
+    pub fn load_from_file_mmap<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let file = fs::File::open(path)?;
+        let len = file.metadata()?.len();
+        if len == 0 {
+            return Err(PdfError::ParseError("PDF file is empty".into()));
+        }
+        // SAFETY: The file is opened read-only and the immutable mapping lives only for the
+        // duration of `load_from_bytes`. External concurrent truncation is outside Rust's model.
+        let mmap = unsafe { memmap2::Mmap::map(&file)? };
+        Self::load_from_bytes(&mmap)
+    }
+
     /// Generates the next available object ID for new objects.
     pub fn next_object_id(&self) -> ObjectId {
         let max_num = self.objects.keys().map(|k| k.number).max().unwrap_or(0);
