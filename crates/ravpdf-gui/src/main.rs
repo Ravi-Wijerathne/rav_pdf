@@ -475,6 +475,8 @@ struct RavPdfApp {
     sig_is_certify: bool,
     sig_cert_perm_idx: usize,
     sig_embed_ltv: bool,
+    sig_p12_path: String,
+    sig_p12_password: String,
 
     // Page Labels state (FR-06.9)
     show_page_labels_dialog: bool,
@@ -910,6 +912,8 @@ impl Default for RavPdfApp {
             sig_is_certify: false,
             sig_cert_perm_idx: 0,
             sig_embed_ltv: false,
+            sig_p12_path: String::new(),
+            sig_p12_password: String::new(),
 
             show_page_labels_dialog: false,
             page_labels_start_page: 1,
@@ -1635,6 +1639,116 @@ impl RavPdfApp {
         }
     }
 
+    /// Creates a new PDF from an SVG vector image via `resvg` (FR-03.1.4).
+    fn create_pdf_from_svg_dialog(&mut self) {
+        if let Some(file) = rfd::FileDialog::new()
+            .add_filter("SVG Vector Image", &["svg"])
+            .pick_file()
+        {
+            match std::fs::read(&file) {
+                Ok(bytes) => match ravpdf_tools::create_pdf_from_svg(&bytes, 150.0) {
+                    Ok(doc) => {
+                        let id = self.next_tab_id;
+                        self.next_tab_id += 1;
+                        let title = file
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|n| format!("{}.pdf", n))
+                            .unwrap_or_else(|| "SVG Document.pdf".into());
+                        let mut tab = DocumentTab::new(id, title, doc, None);
+                        tab.is_modified = true;
+                        self.tabs.push(tab);
+                        self.active_tab_idx = Some(self.tabs.len() - 1);
+                        self.status_message =
+                            format!("Created PDF from SVG file '{}'", file.display());
+                    }
+                    Err(e) => {
+                        self.status_message = format!("Failed to import SVG: {}", e);
+                    }
+                },
+                Err(e) => {
+                    self.status_message = format!("Failed to read SVG file: {}", e);
+                }
+            }
+        }
+    }
+
+    /// Creates a new PDF from an HTML document with preserved link annotations (FR-03.1.5).
+    fn create_pdf_from_html_dialog(&mut self) {
+        if let Some(file) = rfd::FileDialog::new()
+            .add_filter("HTML Document", &["html", "htm"])
+            .pick_file()
+        {
+            match std::fs::read_to_string(&file) {
+                Ok(html) => {
+                    match ravpdf_tools::create_pdf_from_html(&html, &TextPdfOptions::default()) {
+                        Ok(doc) => {
+                            let id = self.next_tab_id;
+                            self.next_tab_id += 1;
+                            let title = file
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .map(|n| format!("{}.pdf", n))
+                                .unwrap_or_else(|| "HTML Document.pdf".into());
+                            let mut tab = DocumentTab::new(id, title, doc, None);
+                            tab.is_modified = true;
+                            self.tabs.push(tab);
+                            self.active_tab_idx = Some(self.tabs.len() - 1);
+                            self.status_message =
+                                format!("Created PDF from HTML file '{}'", file.display());
+                        }
+                        Err(e) => {
+                            self.status_message = format!("Failed to import HTML: {}", e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.status_message = format!("Failed to read HTML file: {}", e);
+                }
+            }
+        }
+    }
+
+    /// Exports the active document as an RFC 5322 `.eml` review draft with PDF attachment (FR-31).
+    fn export_review_email_eml_dialog(&mut self) {
+        let Some(tab) = self.active_tab() else {
+            self.status_message = "No active document to attach".into();
+            return;
+        };
+        let filename = tab.title.clone();
+        let Ok(pdf_bytes) = ravpdf_core::writer::PdfWriter::write_document(
+            &tab.doc.objects,
+            tab.doc.root_id,
+            tab.doc.info_id,
+        ) else {
+            self.status_message = "Failed to serialize active PDF for email attachment".into();
+            return;
+        };
+        if let Some(dest) = rfd::FileDialog::new()
+            .add_filter("Email Message", &["eml"])
+            .set_file_name("review_draft.eml")
+            .save_file()
+        {
+            match ravpdf_tools::build_review_email_message(
+                "author@example.org",
+                "reviewer@example.org",
+                &format!("Review Request: {}", filename),
+                "Please review the attached PDF document.",
+                Some((&filename, pdf_bytes)),
+            ) {
+                Ok(msg) => {
+                    if std::fs::write(&dest, msg.formatted()).is_ok() {
+                        self.status_message =
+                            format!("Exported review email draft to '{}'", dest.display());
+                    }
+                }
+                Err(e) => {
+                    self.status_message = format!("Failed to build review email: {}", e);
+                }
+            }
+        }
+    }
+
     /// Opens the in-place text editor dialog and extracts text spans from current page (FR-04.1 - FR-04.5, FR-04.12).
     fn open_text_editor_dialog(&mut self) {
         if let Some(tab) = self.active_tab() {
@@ -2249,8 +2363,20 @@ impl RavPdfApp {
                         self.create_pdf_from_rtf_dialog();
                         ui.close_menu();
                     }
+                    if ui.button("New PDF from SVG...").clicked() {
+                        self.create_pdf_from_svg_dialog();
+                        ui.close_menu();
+                    }
+                    if ui.button("New PDF from HTML...").clicked() {
+                        self.create_pdf_from_html_dialog();
+                        ui.close_menu();
+                    }
                     if ui.button("New PDF from Markdown...").clicked() {
                         self.show_markdown_dialog = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("Export Review Email (.eml)...").clicked() {
+                        self.export_review_email_eml_dialog();
                         ui.close_menu();
                     }
                     ui.separator();
@@ -10942,6 +11068,45 @@ impl RavPdfApp {
                             });
                         }
                         ui.checkbox(&mut self.sig_embed_ltv, "Embed Document Security Store (/DSS) for Long-Term Validation (LTV)");
+                        ui.separator();
+                        ui.label(RichText::new("Optional RFC 7292 PKCS#12 Identity (.p12 / .pfx):").small());
+                        ui.horizontal(|ui| {
+                            ui.label("File:");
+                            ui.text_edit_singleline(&mut self.sig_p12_path);
+                            if ui.button("Browse...").clicked() {
+                                if let Some(p) = rfd::FileDialog::new()
+                                    .add_filter("PKCS#12 Archive", &["p12", "pfx"])
+                                    .pick_file()
+                                {
+                                    self.sig_p12_path = p.display().to_string();
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("P12 Password:");
+                            ui.add(egui::TextEdit::singleline(&mut self.sig_p12_password).password(true));
+                            if ui.button("Export New ID (.p12)...").clicked() {
+                                if let Some(dest) = rfd::FileDialog::new()
+                                    .add_filter("PKCS#12 Archive", &["p12"])
+                                    .set_file_name("digital_id.p12")
+                                    .save_file()
+                                {
+                                    match DigitalId::generate(&self.sig_signer_name, &self.sig_org, &self.sig_email, 365)
+                                        .and_then(|id| id.to_rfc7292_pkcs12(&self.sig_p12_password))
+                                    {
+                                        Ok(bytes) => {
+                                            if std::fs::write(&dest, bytes).is_ok() {
+                                                self.sig_p12_path = dest.display().to_string();
+                                                self.status_message = format!("Exported RFC 7292 PKCS#12 ID to '{}'", dest.display());
+                                            }
+                                        }
+                                        Err(e) => {
+                                            self.status_message = format!("PKCS#12 export failed: {}", e);
+                                        }
+                                    }
+                                }
+                            }
+                        });
                     } else {
                         ui.label(RichText::new("Place an interactive form signature field to be signed later:").italics());
                         ui.horizontal(|ui| {
@@ -11014,6 +11179,8 @@ impl RavPdfApp {
                 let is_certify = self.sig_is_certify;
                 let cert_perm_idx = self.sig_cert_perm_idx;
                 let embed_ltv = self.sig_embed_ltv;
+                let p12_path = self.sig_p12_path.trim().to_string();
+                let p12_password = self.sig_p12_password.clone();
                 let mut status = None;
 
                 if let Some(tab) = self.active_tab_mut() {
@@ -11025,7 +11192,16 @@ impl RavPdfApp {
                     };
 
                     if mode == 0 {
-                        match DigitalId::generate(&signer, &org, &email, 365) {
+                        let id_result = if !p12_path.is_empty() {
+                            std::fs::read(&p12_path)
+                                .map_err(|e| anyhow::anyhow!("Failed to read PKCS#12 file: {}", e))
+                                .and_then(|bytes| {
+                                    DigitalId::from_rfc7292_pkcs12(&bytes, &p12_password)
+                                })
+                        } else {
+                            DigitalId::generate(&signer, &org, &email, 365)
+                        };
+                        match id_result {
                             Ok(digital_id) => {
                                 let doc_mdp_perm = match cert_perm_idx {
                                     1 => DocMdpPermission::FormFilling,
@@ -13395,6 +13571,45 @@ impl RavPdfApp {
                     ui.add_space(10.0);
                     ui.separator();
                     ui.horizontal(|ui| {
+                        if ui
+                            .button(format!(
+                                "{} Send to OS Printer",
+                                egui_phosphor::regular::PRINTER
+                            ))
+                            .on_hover_text("Submit active PDF directly to the host OS print spooler (FR-35.1)")
+                            .clicked()
+                        {
+                            if let Some(tab) = self.active_tab() {
+                                let tmp_pdf = std::env::temp_dir()
+                                    .join(format!("ravpdf_print_{}.pdf", std::process::id()));
+                                match ravpdf_core::writer::PdfWriter::write_document(
+                                    &tab.doc.objects,
+                                    tab.doc.root_id,
+                                    tab.doc.info_id,
+                                ) {
+                                    Ok(bytes) => {
+                                        if std::fs::write(&tmp_pdf, bytes).is_ok() {
+                                            match ravpdf_tools::submit_pdf_to_os_printer(
+                                                &tmp_pdf,
+                                                None,
+                                                self.print_copies,
+                                            ) {
+                                                Ok(()) => {
+                                                    self.status_message = "Submitted PDF to OS print spooler".into();
+                                                    close = true;
+                                                }
+                                                Err(e) => {
+                                                    self.status_message = format!("OS print failed: {}", e);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        self.status_message = format!("Failed to serialize PDF for printing: {}", e);
+                                    }
+                                }
+                            }
+                        }
                         if ui
                             .button(format!(
                                 "{} Export PostScript Print Job (.ps)...",

@@ -15,8 +15,9 @@ use ravpdf_core::destinations::{
 };
 use ravpdf_core::document::PdfDocument;
 use ravpdf_crypto::{
-    decrypt_document, encrypt_document_with_algorithm, sign_pdf_document_advanced, DigitalId,
-    DocMdpPermission, EncryptionAlgorithm, Permissions, SigningOptions,
+    apply_rc4_legacy, decrypt_document, derive_object_key_rc4, encrypt_document_with_algorithm,
+    ltv_client, sign_pdf_document_advanced, DigitalId, DocMdpPermission, EncryptionAlgorithm,
+    Permissions, SigningOptions,
 };
 use ravpdf_edit::{
     create_pdf_from_images, create_pdf_from_markdown, create_pdf_from_text, crop_page_image,
@@ -585,10 +586,9 @@ enum Commands {
         #[arg(
             short,
             long,
-            required = true,
-            help = "Output PostScript (.ps) file path"
+            help = "Output PostScript (.ps) file path (optional when --submit is passed)"
         )]
-        output: PathBuf,
+        output: Option<PathBuf>,
 
         #[arg(
             long,
@@ -602,10 +602,60 @@ enum Commands {
 
         #[arg(long, help = "N-up pages per sheet (2, 4, 6, 9, 16)")]
         nup: Option<usize>,
+
+        #[arg(
+            long,
+            help = "Submit the PDF directly to the host OS print spooler (FR-35.1)"
+        )]
+        submit: bool,
+
+        #[arg(
+            long,
+            help = "Target OS printer name (defaults to system default printer)"
+        )]
+        printer: Option<String>,
+
+        #[arg(long, default_value_t = 1, help = "Number of copies for OS printing")]
+        copies: u32,
     },
 
-    #[command(about = "List registered plugins, capabilities, and extension manifests (FR-36)")]
-    Plugins {},
+    #[command(
+        about = "List registered plugins or execute a sandboxed WASM plugin module (FR-36.2, FR-36.3)"
+    )]
+    Plugins {
+        #[arg(
+            long,
+            help = "Optional WebAssembly (.wasm) plugin binary to execute inside wasmi sandbox (FR-36.3)"
+        )]
+        wasm: Option<PathBuf>,
+
+        #[arg(
+            long,
+            default_value = "add",
+            help = "Exported WASM function name (() -> i32 or (i32, i32) -> i32)"
+        )]
+        export: String,
+
+        #[arg(
+            long,
+            help = "Optional comma-separated pair of i32 arguments (e.g. '19,23')"
+        )]
+        args: Option<String>,
+
+        #[arg(
+            long,
+            default_value_t = 1_000_000,
+            help = "Instruction fuel cap for sandboxed WASM execution (FR-36.6)"
+        )]
+        max_fuel: u64,
+
+        #[arg(
+            long,
+            default_value_t = 16,
+            help = "Linear memory limit in MiB for sandboxed WASM execution (FR-36.6)"
+        )]
+        max_memory_mb: usize,
+    },
 
     #[command(
         about = "Manage AcroForm fields, import/export data, autodetect, and tab order (FR-11)"
@@ -737,6 +787,31 @@ enum Commands {
             help = "Embed Document Security Store (/DSS) for Long-Term Validation (LTV) (FR-13.8)"
         )]
         ltv: bool,
+
+        #[arg(
+            long,
+            help = "Load signing identity from an RFC 7292 PKCS#12 (.p12/.pfx) archive (FR-13.1)"
+        )]
+        p12: Option<PathBuf>,
+
+        #[arg(
+            long,
+            help = "Export the signing Digital ID as an RFC 7292 PKCS#12 (.p12/.pfx) archive (FR-13.1)"
+        )]
+        export_p12: Option<PathBuf>,
+
+        #[arg(
+            long,
+            default_value = "",
+            help = "Password for --p12 or --export-p12 archives"
+        )]
+        p12_password: String,
+
+        #[arg(
+            long,
+            help = "Optional RFC 3161 Time Stamp Authority URL; saves raw TimeStampResp to <output>.tsr (FR-13.9)"
+        )]
+        tsa_url: Option<String>,
     },
 
     #[command(
@@ -1004,7 +1079,7 @@ enum Commands {
     )]
     Convert {
         #[arg(
-            help = "Input file to convert (.txt, .md, .rtf, .docx, .xlsx, .pptx, .png, .jpg, etc.)"
+            help = "Input file to convert (.txt, .md, .rtf, .svg, .html, .docx, .xlsx, .pptx, .png, .jpg, etc.)"
         )]
         input: PathBuf,
 
@@ -1013,6 +1088,13 @@ enum Commands {
 
         #[arg(long, help = "Document title header")]
         title: Option<String>,
+
+        #[arg(
+            long,
+            default_value_t = 150.0,
+            help = "Rasterization DPI for SVG imports (FR-03.1.4)"
+        )]
+        dpi: f32,
     },
 
     #[command(
@@ -1370,6 +1452,183 @@ enum Commands {
             help = "Query an existing JSON full-text catalog index (FR-34.6)"
         )]
         use_index: Option<PathBuf>,
+    },
+
+    #[command(
+        about = "Shape Unicode text using OpenType GSUB/GPOS tables via rustybuzz (FR-04, NFR-09.1)"
+    )]
+    ShapeText {
+        #[arg(long, required = true, help = "Path to a TrueType/OpenType font file")]
+        font: PathBuf,
+
+        #[arg(long, required = true, help = "Unicode text run to shape")]
+        text: String,
+
+        #[arg(long, default_value_t = 12.0, help = "Font size in PDF points")]
+        size: f32,
+    },
+
+    #[command(
+        about = "Render multiple PDF pages concurrently to PNG files using Rayon (NFR-01.4)"
+    )]
+    RenderBatch {
+        #[arg(help = "Input PDF file")]
+        input: PathBuf,
+
+        #[arg(short, long, required = true, help = "Output directory for PNG images")]
+        output_dir: PathBuf,
+
+        #[arg(
+            long,
+            default_value = "all",
+            help = "Page selector ('all', 'odd', 'even', or '1-3,5')"
+        )]
+        pages: String,
+
+        #[arg(long, default_value_t = 150.0, help = "Render DPI")]
+        dpi: f32,
+    },
+
+    #[command(
+        about = "RFC 3161 timestamping, CRL fetching, and OCSP HTTPS clients (FR-13.8, FR-13.9)"
+    )]
+    Ltv {
+        #[command(subcommand)]
+        action: LtvCommands,
+    },
+
+    #[command(about = "Build (.eml) or send a PDF review email over SMTP with rustls TLS (FR-31)")]
+    ReviewEmail {
+        #[arg(long, required = true, help = "Sender email address")]
+        from: String,
+
+        #[arg(long, required = true, help = "Recipient email address")]
+        to: String,
+
+        #[arg(long, required = true, help = "Email subject line")]
+        subject: String,
+
+        #[arg(
+            long,
+            default_value = "Please review the attached PDF document.",
+            help = "Plain-text email body"
+        )]
+        body: String,
+
+        #[arg(long, help = "Optional PDF file path to attach")]
+        attach: Option<PathBuf>,
+
+        #[arg(
+            long,
+            help = "Write RFC 5322 message offline to an .eml file instead of SMTP"
+        )]
+        output_eml: Option<PathBuf>,
+
+        #[arg(long, help = "SMTP relay host (required unless --output-eml is set)")]
+        smtp_host: Option<String>,
+
+        #[arg(long, default_value_t = 587, help = "SMTP relay port")]
+        smtp_port: u16,
+
+        #[arg(long, default_value = "", help = "SMTP username")]
+        smtp_user: String,
+
+        #[arg(long, default_value = "", help = "SMTP password")]
+        smtp_pass: String,
+    },
+
+    #[command(
+        about = "Legacy RC4-40/128 stream cipher interoperability tool (weak cipher; FR-14.6, FR-14.7)"
+    )]
+    Rc4Legacy {
+        #[arg(
+            long,
+            required = true,
+            help = "Hex-encoded RC4 key (10 hex chars=40-bit, 20=80-bit, 32=128-bit)"
+        )]
+        key_hex: String,
+
+        #[arg(short, long, required = true, help = "Input raw bytes file")]
+        input: PathBuf,
+
+        #[arg(short, long, required = true, help = "Output raw bytes file")]
+        output: PathBuf,
+
+        #[arg(
+            long,
+            help = "Optional PDF object number for ISO 32000-1 Alg. 1 key derivation"
+        )]
+        obj: Option<u32>,
+
+        #[arg(long, default_value_t = 0, help = "PDF object generation number")]
+        r#gen: u16,
+    },
+}
+
+#[derive(Subcommand)]
+enum LtvCommands {
+    #[command(about = "Build an offline DER RFC 3161 TimeStampReq (.tsq) from a file (FR-13.9)")]
+    TimestampReq {
+        #[arg(short, long, required = true, help = "Input file to hash with SHA-256")]
+        input: PathBuf,
+
+        #[arg(short, long, required = true, help = "Output .tsq DER file path")]
+        output: PathBuf,
+
+        #[arg(long, help = "Optional integer nonce")]
+        nonce: Option<u64>,
+    },
+
+    #[command(about = "Request an RFC 3161 timestamp token over HTTPS/HTTP (FR-13.9)")]
+    Timestamp {
+        #[arg(long, required = true, help = "TSA endpoint URL")]
+        url: String,
+
+        #[arg(short, long, required = true, help = "Input file to hash with SHA-256")]
+        input: PathBuf,
+
+        #[arg(
+            short,
+            long,
+            required = true,
+            help = "Output TimeStampResp (.tsr) file path"
+        )]
+        output: PathBuf,
+
+        #[arg(long, default_value_t = 15, help = "Timeout in seconds")]
+        timeout: u64,
+    },
+
+    #[command(about = "Download a DER-encoded CRL over HTTPS/HTTP (FR-13.8)")]
+    FetchCrl {
+        #[arg(long, required = true, help = "CRL endpoint URL")]
+        url: String,
+
+        #[arg(short, long, required = true, help = "Output .crl file path")]
+        output: PathBuf,
+
+        #[arg(long, default_value_t = 15, help = "Timeout in seconds")]
+        timeout: u64,
+    },
+
+    #[command(about = "POST a DER-encoded OCSPRequest to an OCSP responder (FR-13.8)")]
+    Ocsp {
+        #[arg(long, required = true, help = "OCSP responder URL")]
+        url: String,
+
+        #[arg(long, required = true, help = "DER-encoded OCSPRequest file path")]
+        request: PathBuf,
+
+        #[arg(
+            short,
+            long,
+            required = true,
+            help = "Output OCSPResponse DER file path"
+        )]
+        output: PathBuf,
+
+        #[arg(long, default_value_t = 15, help = "Timeout in seconds")]
+        timeout: u64,
     },
 }
 
@@ -3261,69 +3520,138 @@ fn main() -> Result<()> {
             pages,
             booklet,
             nup,
+            submit,
+            printer,
+            copies,
         } => {
-            let doc = PdfDocument::load_from_file(&input)?;
-            let layout_mode = if booklet {
-                PrintLayoutMode::Booklet {
-                    binding: BookletBinding::LeftToRight,
-                    subset: ravpdf_tools::BookletSubset::BothSides,
+            if submit {
+                ravpdf_tools::submit_pdf_to_os_printer(&input, printer.as_deref(), copies)?;
+                if !cli.quiet {
+                    println!(
+                        "Submitted '{}' ({} copy/copies) to OS print spooler",
+                        input.display(),
+                        copies.max(1)
+                    );
                 }
-            } else if let Some(n) = nup {
-                let nup_count = match n {
-                    2 => NUpCount::TwoUp,
-                    4 => NUpCount::FourUp,
-                    6 => NUpCount::SixUp,
-                    9 => NUpCount::NineUp,
-                    16 => NUpCount::SixteenUp,
-                    _ => NUpCount::TwoUp,
+            }
+            if let Some(out_path) = output {
+                let doc = PdfDocument::load_from_file(&input)?;
+                let layout_mode = if booklet {
+                    PrintLayoutMode::Booklet {
+                        binding: BookletBinding::LeftToRight,
+                        subset: ravpdf_tools::BookletSubset::BothSides,
+                    }
+                } else if let Some(n) = nup {
+                    let nup_count = match n {
+                        2 => NUpCount::TwoUp,
+                        4 => NUpCount::FourUp,
+                        6 => NUpCount::SixUp,
+                        9 => NUpCount::NineUp,
+                        16 => NUpCount::SixteenUp,
+                        _ => NUpCount::TwoUp,
+                    };
+                    PrintLayoutMode::NUp {
+                        count: nup_count,
+                        order: NUpOrder::Horizontal,
+                        draw_border: true,
+                    }
+                } else {
+                    PrintLayoutMode::Standard
                 };
-                PrintLayoutMode::NUp {
-                    count: nup_count,
-                    order: NUpOrder::Horizontal,
-                    draw_border: true,
-                }
-            } else {
-                PrintLayoutMode::Standard
-            };
-            let config = PrintJobConfig {
-                page_range_str: pages,
-                layout_mode,
-                ..Default::default()
-            };
+                let config = PrintJobConfig {
+                    page_range_str: pages,
+                    layout_mode,
+                    ..Default::default()
+                };
 
-            let ps = generate_postscript(&doc, &config)?;
-            fs::write(&output, ps)?;
-            if !cli.quiet {
-                println!("PostScript print job written to {}", output.display());
+                let ps = generate_postscript(&doc, &config)?;
+                fs::write(&out_path, ps)?;
+                if !cli.quiet {
+                    println!("PostScript print job written to {}", out_path.display());
+                }
+            } else if !submit {
+                return Err(anyhow!(
+                    "Either --output <file.ps> or --submit is required for 'ravpdf print'"
+                ));
             }
         }
 
-        Commands::Plugins {} => {
-            let mut registry = PluginRegistry::new();
-            let sample = Box::new(SampleWatermarkPlugin::new());
-            let permissions = [
-                PluginPermission::UiExtension,
-                PluginPermission::DocumentTransform,
-            ];
-            registry.register_plugin(sample, &permissions)?;
-
-            let plugins = registry.list_plugins();
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&plugins)?);
-            } else if !cli.quiet {
-                println!("=== Registered RavPDF Extensions ===");
-                for p in plugins {
-                    println!("ID: {}", p.manifest.id);
-                    println!("Name: {}", p.manifest.name);
+        Commands::Plugins {
+            wasm,
+            export,
+            args,
+            max_fuel,
+            max_memory_mb,
+        } => {
+            if let Some(wasm_path) = wasm {
+                let wasm_bytes = fs::read(&wasm_path)?;
+                let limits = ravpdf_tools::WasmExecutionLimits {
+                    max_fuel,
+                    max_memory_bytes: max_memory_mb.saturating_mul(1024 * 1024),
+                };
+                let runtime = ravpdf_tools::WasmPluginRuntime::from_bytes(&wasm_bytes, limits)?;
+                let result = if let Some(arg_str) = args {
+                    let parts: Vec<&str> = arg_str.split(',').map(str::trim).collect();
+                    if parts.len() != 2 {
+                        return Err(anyhow!(
+                            "--args expects exactly two comma-separated i32 values (e.g. '19,23')"
+                        ));
+                    }
+                    let a: i32 = parts[0]
+                        .parse()
+                        .map_err(|_| anyhow!("Invalid i32 argument '{}'", parts[0]))?;
+                    let b: i32 = parts[1]
+                        .parse()
+                        .map_err(|_| anyhow!("Invalid i32 argument '{}'", parts[1]))?;
+                    runtime.call_i32_i32_to_i32(&export, a, b)?
+                } else {
+                    runtime.call_i32(&export)?
+                };
+                if cli.json {
                     println!(
-                        "Version: {} (Min RavPDF: {})",
-                        p.manifest.version, p.manifest.min_ravpdf_version
+                        "{}",
+                        serde_json::json!({
+                            "status": "success",
+                            "wasm": wasm_path.display().to_string(),
+                            "export": export,
+                            "result": result,
+                        })
                     );
-                    println!("Author: {}", p.manifest.author);
-                    println!("Description: {}", p.manifest.description);
-                    println!("Enabled: {}", p.enabled);
-                    println!("Permissions: {:?}", p.granted_permissions);
-                    println!("------------------------------------");
+                } else if !cli.quiet {
+                    println!(
+                        "WASM '{}' -> {}() = {}",
+                        wasm_path.display(),
+                        export,
+                        result
+                    );
+                }
+            } else {
+                let mut registry = PluginRegistry::new();
+                let sample = Box::new(SampleWatermarkPlugin::new());
+                let permissions = [
+                    PluginPermission::UiExtension,
+                    PluginPermission::DocumentTransform,
+                ];
+                registry.register_plugin(sample, &permissions)?;
+
+                let plugins = registry.list_plugins();
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&plugins)?);
+                } else if !cli.quiet {
+                    println!("=== Registered RavPDF Extensions ===");
+                    for p in plugins {
+                        println!("ID: {}", p.manifest.id);
+                        println!("Name: {}", p.manifest.name);
+                        println!(
+                            "Version: {} (Min RavPDF: {})",
+                            p.manifest.version, p.manifest.min_ravpdf_version
+                        );
+                        println!("Author: {}", p.manifest.author);
+                        println!("Description: {}", p.manifest.description);
+                        println!("Enabled: {}", p.enabled);
+                        println!("Permissions: {:?}", p.granted_permissions);
+                        println!("------------------------------------");
+                    }
                 }
             }
         }
@@ -3965,6 +4293,10 @@ fn main() -> Result<()> {
             certify,
             permission,
             ltv,
+            p12,
+            export_p12,
+            p12_password,
+            tsa_url,
         } => {
             let doc = PdfDocument::load_from_file(&input)?;
             let curr_page = page.saturating_sub(1);
@@ -3973,7 +4305,16 @@ fn main() -> Result<()> {
             } else {
                 None
             };
-            let digital_id = DigitalId::generate(&signer, &org, &email, 365)?;
+            let digital_id = if let Some(ref p12_path) = p12 {
+                let bytes = fs::read(p12_path)?;
+                DigitalId::from_rfc7292_pkcs12(&bytes, &p12_password)?
+            } else {
+                DigitalId::generate(&signer, &org, &email, 365)?
+            };
+            if let Some(ref out_p12) = export_p12 {
+                let p12_bytes = digital_id.to_rfc7292_pkcs12(&p12_password)?;
+                fs::write(out_p12, p12_bytes)?;
+            }
 
             let doc_mdp_perm = match permission.to_ascii_lowercase().as_str() {
                 "form-filling" | "forms" => DocMdpPermission::FormFilling,
@@ -3985,7 +4326,7 @@ fn main() -> Result<()> {
                 field_name: "Signature1".to_string(),
                 reason: reason.clone(),
                 location: location.clone(),
-                contact_info: Some(email.clone()),
+                contact_info: Some(digital_id.email.clone()),
                 rect,
                 is_certification: certify,
                 certification_permission: if certify { Some(doc_mdp_perm) } else { None },
@@ -3995,12 +4336,22 @@ fn main() -> Result<()> {
             let signed_bytes = sign_pdf_document_advanced(doc, curr_page, &digital_id, &opts)?;
             fs::write(&output, &signed_bytes)?;
 
+            let mut tsr_output: Option<String> = None;
+            if let Some(ref url) = tsa_url {
+                use sha2::{Digest, Sha256};
+                let digest: [u8; 32] = Sha256::digest(&signed_bytes).into();
+                let tsr = ltv_client::request_rfc3161_timestamp(url, &digest, None, 15)?;
+                let tsr_path = output.with_extension("tsr");
+                fs::write(&tsr_path, tsr)?;
+                tsr_output = Some(tsr_path.display().to_string());
+            }
+
             if cli.json {
                 let info = serde_json::json!({
                     "status": "success",
-                    "signer": signer,
-                    "organization": org,
-                    "email": email,
+                    "signer": digital_id.common_name,
+                    "organization": digital_id.organization,
+                    "email": digital_id.email,
                     "reason": reason,
                     "location": location,
                     "page": page,
@@ -4008,6 +4359,9 @@ fn main() -> Result<()> {
                     "is_certification": certify,
                     "certification_permission": if certify { Some(doc_mdp_perm.description()) } else { None },
                     "has_ltv": ltv,
+                    "p12_imported": p12.is_some(),
+                    "p12_exported": export_p12.as_ref().map(|p| p.display().to_string()),
+                    "tsa_response": tsr_output,
                     "output": output.display().to_string(),
                 });
                 println!("{}", serde_json::to_string_pretty(&info)?);
@@ -4016,8 +4370,8 @@ fn main() -> Result<()> {
                     "Successfully digitally signed document '{}'",
                     input.display()
                 );
-                println!("  Signer: {}", signer);
-                println!("  Organization: {}", org);
+                println!("  Signer: {}", digital_id.common_name);
+                println!("  Organization: {}", digital_id.organization);
                 println!("  Reason: {}", reason);
                 println!("  Location: {}", location);
                 println!(
@@ -4906,6 +5260,7 @@ fn main() -> Result<()> {
             input,
             output,
             title,
+            dpi,
         } => {
             let ext = input
                 .extension()
@@ -4951,10 +5306,14 @@ fn main() -> Result<()> {
                         &ravpdf_tools::OfficeImportOptions::default(),
                     )?
                 }
+                "svg" => {
+                    let bytes = fs::read(&input)?;
+                    ravpdf_tools::create_pdf_from_svg(&bytes, dpi)?
+                }
                 "html" | "htm" => {
-                    return Err(anyhow!(
-                        "HTML/CSS to PDF rendering is not yet supported by 'ravpdf convert'. Convert from .md, .txt, .rtf, .docx, .xlsx, .pptx, or image formats instead."
-                    ));
+                    let content = fs::read_to_string(&input)?;
+                    let opts = TextPdfOptions::default();
+                    ravpdf_tools::create_pdf_from_html(&content, &opts)?
                 }
                 _ => {
                     let content = fs::read_to_string(&input)?;
@@ -5646,9 +6005,239 @@ fn main() -> Result<()> {
                 }
             }
         }
+
+        Commands::ShapeText { font, text, size } => {
+            let font_bytes = fs::read(&font)?;
+            let run = ravpdf_tools::shape_text_run(&font_bytes, &text, size)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&run)?);
+            } else if !cli.quiet {
+                println!(
+                    "Shaped {} glyph(s) (upem={}, rtl={}, advance={:.2}pt)",
+                    run.glyphs.len(),
+                    run.units_per_em,
+                    run.is_rtl,
+                    run.total_x_advance
+                );
+                for g in &run.glyphs {
+                    println!(
+                        "  gid={} cluster={} adv=({:.2}, {:.2}) off=({:.2}, {:.2})",
+                        g.glyph_id, g.cluster, g.x_advance, g.y_advance, g.x_offset, g.y_offset
+                    );
+                }
+            }
+        }
+
+        Commands::RenderBatch {
+            input,
+            output_dir,
+            pages,
+            dpi,
+        } => {
+            let doc = PdfDocument::load_from_file(&input)?;
+            fs::create_dir_all(&output_dir)?;
+            let total = doc.page_count();
+            let sel = parse_page_selection(&pages)?;
+            let indices: Vec<usize> = (0..total).filter(|&i| sel.matches_page(i)).collect();
+            let opts = ravpdf_render::RenderOptions {
+                zoom: (dpi / 72.0).clamp(0.25, 33.33),
+                rotation: 0,
+                background_color: ravpdf_render::Color::WHITE,
+                hidden_ocgs: std::collections::HashSet::new(),
+            };
+            let rendered = ravpdf_render::render_pages_parallel(&doc, &indices, &opts);
+            let mut count = 0usize;
+            for (idx, res) in rendered {
+                let pm = res?;
+                let png = ravpdf_render::pixmap_to_png(&pm)?;
+                let out_file = output_dir.join(format!("page_{}.png", idx + 1));
+                fs::write(&out_file, png)?;
+                count += 1;
+            }
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "success",
+                        "rendered_pages": count,
+                        "output_dir": output_dir.display().to_string(),
+                    })
+                );
+            } else if !cli.quiet {
+                println!(
+                    "Rendered {} page(s) in parallel to '{}'",
+                    count,
+                    output_dir.display()
+                );
+            }
+        }
+
+        Commands::Ltv { action } => match action {
+            LtvCommands::TimestampReq {
+                input,
+                output,
+                nonce,
+            } => {
+                use sha2::{Digest, Sha256};
+                let bytes = fs::read(&input)?;
+                let digest: [u8; 32] = Sha256::digest(&bytes).into();
+                let req = ltv_client::build_rfc3161_timestamp_req(&digest, nonce, true)?;
+                fs::write(&output, &req)?;
+                if !cli.quiet {
+                    println!(
+                        "Wrote RFC 3161 TimeStampReq ({} bytes) to {}",
+                        req.len(),
+                        output.display()
+                    );
+                }
+            }
+            LtvCommands::Timestamp {
+                url,
+                input,
+                output,
+                timeout,
+            } => {
+                use sha2::{Digest, Sha256};
+                let bytes = fs::read(&input)?;
+                let digest: [u8; 32] = Sha256::digest(&bytes).into();
+                let resp = ltv_client::request_rfc3161_timestamp(&url, &digest, None, timeout)?;
+                fs::write(&output, &resp)?;
+                if !cli.quiet {
+                    println!(
+                        "Saved RFC 3161 TimeStampResp ({} bytes) to {}",
+                        resp.len(),
+                        output.display()
+                    );
+                }
+            }
+            LtvCommands::FetchCrl {
+                url,
+                output,
+                timeout,
+            } => {
+                let crl = ltv_client::fetch_crl_der(&url, timeout)?;
+                fs::write(&output, &crl)?;
+                if !cli.quiet {
+                    println!("Saved CRL ({} bytes) to {}", crl.len(), output.display());
+                }
+            }
+            LtvCommands::Ocsp {
+                url,
+                request,
+                output,
+                timeout,
+            } => {
+                let req_der = fs::read(&request)?;
+                let resp = ltv_client::post_ocsp_request(&url, &req_der, timeout)?;
+                fs::write(&output, &resp)?;
+                if !cli.quiet {
+                    println!(
+                        "Saved OCSPResponse ({} bytes) to {}",
+                        resp.len(),
+                        output.display()
+                    );
+                }
+            }
+        },
+
+        Commands::ReviewEmail {
+            from,
+            to,
+            subject,
+            body,
+            attach,
+            output_eml,
+            smtp_host,
+            smtp_port,
+            smtp_user,
+            smtp_pass,
+        } => {
+            let attachment = if let Some(ref p) = attach {
+                let name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("document.pdf")
+                    .to_string();
+                let data = fs::read(p)?;
+                Some((name, data))
+            } else {
+                None
+            };
+            let attach_ref = attachment.as_ref().map(|(n, b)| (n.as_str(), b.clone()));
+            let msg =
+                ravpdf_tools::build_review_email_message(&from, &to, &subject, &body, attach_ref)?;
+            if let Some(eml_path) = output_eml {
+                fs::write(&eml_path, msg.formatted())?;
+                if !cli.quiet {
+                    println!("Wrote RFC 5322 review email to {}", eml_path.display());
+                }
+            } else if let Some(host) = smtp_host {
+                let cfg = ravpdf_tools::ReviewEmailConfig {
+                    smtp_host: host,
+                    smtp_port,
+                    username: smtp_user,
+                    password: smtp_pass,
+                    from_address: from,
+                };
+                ravpdf_tools::send_review_email(&cfg, &msg)?;
+                if !cli.quiet {
+                    println!("Sent review email to {}", to);
+                }
+            } else {
+                return Err(anyhow!(
+                    "Either --output-eml <path> or --smtp-host <host> is required"
+                ));
+            }
+        }
+
+        Commands::Rc4Legacy {
+            key_hex,
+            input,
+            output,
+            obj,
+            r#gen,
+        } => {
+            if !cli.quiet {
+                eprintln!(
+                    "Warning: RC4 is cryptographically weak and provided strictly for legacy PDF interoperability (FR-14.6, FR-14.7)."
+                );
+            }
+            let raw_key = parse_hex_bytes(&key_hex)?;
+            let eff_key = if let Some(obj_num) = obj {
+                derive_object_key_rc4(&raw_key, obj_num, r#gen)
+            } else {
+                raw_key
+            };
+            let data = fs::read(&input)?;
+            let out_bytes = apply_rc4_legacy(&eff_key, &data)?;
+            fs::write(&output, out_bytes)?;
+            if !cli.quiet {
+                println!(
+                    "Processed {} bytes with legacy RC4 -> {}",
+                    data.len(),
+                    output.display()
+                );
+            }
+        }
     }
 
     Ok(())
+}
+
+fn parse_hex_bytes(hex: &str) -> Result<Vec<u8>> {
+    let cleaned = hex.trim();
+    if cleaned.is_empty() || cleaned.len() % 2 != 0 {
+        return Err(anyhow!(
+            "Hex key must have a non-zero even number of digits"
+        ));
+    }
+    let mut out = Vec::with_capacity(cleaned.len() / 2);
+    for i in (0..cleaned.len()).step_by(2) {
+        let byte = u8::from_str_radix(&cleaned[i..i + 2], 16)
+            .map_err(|_| anyhow!("Invalid hex byte '{}'", &cleaned[i..i + 2]))?;
+        out.push(byte);
+    }
+    Ok(out)
 }
 
 fn parse_standard_format(s: &str) -> Result<StandardFormat> {

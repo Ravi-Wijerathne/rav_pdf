@@ -185,7 +185,7 @@ fn test_cli_validation_errors_and_bates_multi_file() {
     ]);
     assert!(!bad_pf.status.success());
 
-    // HTML conversion must fail honestly rather than rendering raw tags as text
+    // HTML conversion now parses markup cleanly via scraper and writes a valid PDF (FR-03.1.5)
     let html_in = dir.join("index.html");
     std::fs::write(&html_in, "<h1>Hello</h1>").expect("write html");
     let html_out = dir.join("html.pdf");
@@ -195,7 +195,12 @@ fn test_cli_validation_errors_and_bates_multi_file() {
         "-o",
         html_out.to_str().unwrap(),
     ]);
-    assert!(!html_res.status.success());
+    assert!(
+        html_res.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&html_res.stderr)
+    );
+    assert!(PdfDocument::load_from_file(&html_out).unwrap().page_count() >= 1);
 
     // Compare unsupported output extension must fail
     let cmp_bad = run_cli(&[
@@ -387,6 +392,220 @@ fn test_cli_objstm_standards_pdfua_watermark_and_search_index() {
     );
     let hits: serde_json::Value = serde_json::from_slice(&query.stdout).expect("valid index JSON");
     assert!(!hits.as_array().unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cli_pass13_to_15_commands_end_to_end() {
+    let dir = make_temp_dir("pass13_15");
+    let pdf = dir.join("sample.pdf");
+    create_sample_pdf(&pdf, 2);
+
+    // 1. convert SVG -> PDF
+    let svg_in = dir.join("art.svg");
+    let svg_pdf = dir.join("art.pdf");
+    std::fs::write(
+        &svg_in,
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="60" viewBox="0 0 80 60"><rect width="80" height="60" fill="red"/></svg>"#,
+    )
+    .expect("write svg");
+    let out = run_cli(&[
+        "convert",
+        svg_in.to_str().unwrap(),
+        "-o",
+        svg_pdf.to_str().unwrap(),
+        "--dpi",
+        "72",
+    ]);
+    assert!(
+        out.status.success(),
+        "convert svg stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        PdfDocument::load_from_file(&svg_pdf).unwrap().page_count(),
+        1
+    );
+
+    // 2. convert HTML -> PDF
+    let html_in = dir.join("page.html");
+    let html_pdf = dir.join("page.pdf");
+    std::fs::write(
+        &html_in,
+        "<!doctype html><html><head><title>WebDoc</title></head><body><p>See <a href=\"https://example.org\">link</a></p></body></html>",
+    )
+    .expect("write html");
+    let out = run_cli(&[
+        "convert",
+        html_in.to_str().unwrap(),
+        "-o",
+        html_pdf.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "convert html stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(PdfDocument::load_from_file(&html_pdf).unwrap().page_count() >= 2);
+
+    // 3. render-batch parallel PNGs
+    let render_dir = dir.join("rendered");
+    let out = run_cli(&[
+        "--json",
+        "render-batch",
+        pdf.to_str().unwrap(),
+        "-o",
+        render_dir.to_str().unwrap(),
+        "--dpi",
+        "72",
+    ]);
+    assert!(
+        out.status.success(),
+        "render stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(render_dir.join("page_1.png").exists());
+    assert!(render_dir.join("page_2.png").exists());
+
+    // 4. sign --export-p12 then re-sign using --p12
+    let p12 = dir.join("id.p12");
+    let signed1 = dir.join("signed1.pdf");
+    let signed2 = dir.join("signed2.pdf");
+    let out = run_cli(&[
+        "sign",
+        pdf.to_str().unwrap(),
+        "-o",
+        signed1.to_str().unwrap(),
+        "--signer",
+        "CLI Test Signer",
+        "--export-p12",
+        p12.to_str().unwrap(),
+        "--p12-password",
+        "pw123",
+    ]);
+    assert!(
+        out.status.success(),
+        "sign export p12 stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(p12.exists());
+    let out = run_cli(&[
+        "--json",
+        "sign",
+        pdf.to_str().unwrap(),
+        "-o",
+        signed2.to_str().unwrap(),
+        "--p12",
+        p12.to_str().unwrap(),
+        "--p12-password",
+        "pw123",
+    ]);
+    assert!(
+        out.status.success(),
+        "sign import p12 stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sign_json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("sign json");
+    assert_eq!(sign_json["signer"], "CLI Test Signer");
+    assert_eq!(sign_json["p12_imported"], true);
+
+    // 5. plugins --wasm (wasmi sandbox)
+    let wasm_path = dir.join("add.wasm");
+    const WASM_ADD: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f,
+        0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03, b'a', b'd', b'd', 0x00, 0x00,
+        0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b,
+    ];
+    std::fs::write(&wasm_path, WASM_ADD).expect("write wasm");
+    let out = run_cli(&[
+        "--json",
+        "plugins",
+        "--wasm",
+        wasm_path.to_str().unwrap(),
+        "--export",
+        "add",
+        "--args",
+        "19,23",
+    ]);
+    assert!(
+        out.status.success(),
+        "plugins wasm stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let wasm_json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("wasm json");
+    assert_eq!(wasm_json["result"], 42);
+
+    // 6. ltv timestamp-req
+    let tsq = dir.join("req.tsq");
+    let out = run_cli(&[
+        "ltv",
+        "timestamp-req",
+        "-i",
+        pdf.to_str().unwrap(),
+        "-o",
+        tsq.to_str().unwrap(),
+        "--nonce",
+        "77",
+    ]);
+    assert!(
+        out.status.success(),
+        "ltv tsq stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(tsq.exists() && std::fs::metadata(&tsq).unwrap().len() > 20);
+
+    // 7. review-email --output-eml
+    let eml = dir.join("review.eml");
+    let out = run_cli(&[
+        "review-email",
+        "--from",
+        "a@example.org",
+        "--to",
+        "b@example.org",
+        "--subject",
+        "Draft Check",
+        "--attach",
+        pdf.to_str().unwrap(),
+        "--output-eml",
+        eml.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "review-email stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let eml_text = std::fs::read_to_string(&eml).expect("read eml");
+    assert!(eml_text.contains("Draft Check") && eml_text.contains("application/pdf"));
+
+    // 8. rc4-legacy round-trip
+    let rc4_in = dir.join("plain.bin");
+    let rc4_enc = dir.join("enc.bin");
+    let rc4_dec = dir.join("dec.bin");
+    std::fs::write(&rc4_in, b"legacy-stream-data").expect("write rc4 in");
+    assert!(run_cli(&[
+        "rc4-legacy",
+        "--key-hex",
+        "0123456789",
+        "-i",
+        rc4_in.to_str().unwrap(),
+        "-o",
+        rc4_enc.to_str().unwrap(),
+    ])
+    .status
+    .success());
+    assert!(run_cli(&[
+        "rc4-legacy",
+        "--key-hex",
+        "0123456789",
+        "-i",
+        rc4_enc.to_str().unwrap(),
+        "-o",
+        rc4_dec.to_str().unwrap(),
+    ])
+    .status
+    .success());
+    assert_eq!(std::fs::read(&rc4_dec).unwrap(), b"legacy-stream-data");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
