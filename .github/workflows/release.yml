@@ -43,8 +43,9 @@ jobs:
             name: macos-x86_64
             archive: tar.gz
             binary_ext: ""
-          # macOS Apple Silicon ARM64 (NFR-06.1)
-          - os: macos-latest
+          # macOS Apple Silicon ARM64 (NFR-06.1, cross-compiled on macos-15-intel
+          # to avoid recurring macos-latest arm64 runner capacity timeouts)
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             name: macos-arm64
             archive: tar.gz
@@ -80,7 +81,12 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Build Release Binaries (CLI & GUI)
-        run: cargo build --release --target ${{ matrix.target }} -p ravpdf-cli -p ravpdf-gui
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "macOS" ] && [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
+            export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+          fi
+          cargo build --release --target ${{ matrix.target }} -p ravpdf-cli -p ravpdf-gui
 
       - name: Package Artifacts (Windows)
         if: runner.os == 'Windows'

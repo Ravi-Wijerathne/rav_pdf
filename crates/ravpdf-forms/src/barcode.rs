@@ -1024,12 +1024,12 @@ pub fn generate_barcode_appearance(
             let quiet_y = 2usize;
             let mod_w = width / (cols + quiet_x * 2) as f64;
             let mod_h = height / (rows + quiet_y * 2) as f64;
-            for r in 0..rows {
+            for (r, row) in mat.modules.iter().enumerate().take(rows) {
                 let mut c = 0;
                 while c < cols {
-                    if mat.modules[r][c] {
+                    if row[c] {
                         let start = c;
-                        while c < cols && mat.modules[r][c] {
+                        while c < cols && row[c] {
                             c += 1;
                         }
                         let x = (start + quiet_x) as f64 * mod_w;
