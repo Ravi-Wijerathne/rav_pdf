@@ -435,6 +435,7 @@ pub fn decode_ascii85(data: &[u8]) -> Result<Vec<u8>> {
     let mut output = Vec::new();
     let mut tuple: u32 = 0;
     let mut count = 0;
+    let mut header_checked = false;
 
     let mut i = 0;
     while i < data.len() {
@@ -443,9 +444,12 @@ pub fn decode_ascii85(data: &[u8]) -> Result<Vec<u8>> {
             i += 1;
             continue;
         }
-        if b == b'<' && i + 1 < data.len() && data[i + 1] == b'~' {
-            i += 2;
-            continue;
+        if !header_checked {
+            header_checked = true;
+            if b == b'<' && i + 1 < data.len() && data[i + 1] == b'~' {
+                i += 2;
+                continue;
+            }
         }
         if b == b'~' && i + 1 < data.len() && data[i + 1] == b'>' {
             break;

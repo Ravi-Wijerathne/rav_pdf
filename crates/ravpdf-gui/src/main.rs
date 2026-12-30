@@ -1500,9 +1500,17 @@ impl RavPdfApp {
                 self.next_tab_id += 1;
 
                 let mut tab = DocumentTab::new(id, file_name, doc, Some(path.clone()));
+                let initial_zoom = self.app_prefs.default_zoom.clamp(0.25, 8.0);
+                tab.zoom = initial_zoom;
+                tab.target_zoom = initial_zoom;
                 tab.raw_file_bytes = raw_bytes;
                 self.tabs.push(tab);
                 self.active_tab_idx = Some(self.tabs.len() - 1);
+
+                // Track recent files in persistent preferences (NFR-05.8, NFR-06.4)
+                self.app_prefs.recent_files.retain(|p| p != &path);
+                self.app_prefs.recent_files.insert(0, path.clone());
+                self.app_prefs.recent_files.truncate(10);
 
                 self.status_message = format!("Opened: {}", path.display());
             }
@@ -12065,7 +12073,10 @@ impl RavPdfApp {
                                 0 => format!("{} HTML5 Webpage (.html)", egui_phosphor::regular::GLOBE),
                                 1 => format!("{} Plain Text Document (.txt)", egui_phosphor::regular::FILE_TEXT),
                                 2 => format!("{} High-Res PNG Image (.png)", egui_phosphor::regular::IMAGE),
-                                _ => format!("{} Compressed JPEG Image (.jpg)", egui_phosphor::regular::IMAGE),
+                                3 => format!("{} Compressed JPEG Image (.jpg)", egui_phosphor::regular::IMAGE),
+                                4 => format!("{} Archival TIFF Image (.tiff)", egui_phosphor::regular::IMAGE),
+                                5 => format!("{} Uncompressed BMP Image (.bmp)", egui_phosphor::regular::IMAGE),
+                                _ => format!("{} Lossless WebP Image (.webp)", egui_phosphor::regular::IMAGE),
                             })
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(
@@ -12088,6 +12099,21 @@ impl RavPdfApp {
                                     3,
                                     format!("{} Compressed JPEG Image (.jpg)", egui_phosphor::regular::IMAGE),
                                 );
+                                ui.selectable_value(
+                                    &mut self.export_format_idx,
+                                    4,
+                                    format!("{} Archival TIFF Image (.tiff)", egui_phosphor::regular::IMAGE),
+                                );
+                                ui.selectable_value(
+                                    &mut self.export_format_idx,
+                                    5,
+                                    format!("{} Uncompressed BMP Image (.bmp)", egui_phosphor::regular::IMAGE),
+                                );
+                                ui.selectable_value(
+                                    &mut self.export_format_idx,
+                                    6,
+                                    format!("{} Lossless WebP Image (.webp)", egui_phosphor::regular::IMAGE),
+                                );
                             });
                     });
 
@@ -12105,7 +12131,7 @@ impl RavPdfApp {
                         });
                     }
 
-                    if self.export_format_idx == 2 || self.export_format_idx == 3 {
+                    if (2..=6).contains(&self.export_format_idx) {
                         ui.horizontal(|ui| {
                             ui.label("Image DPI:");
                             ui.radio_value(&mut self.export_dpi, 72.0, "72 DPI");
@@ -12186,16 +12212,13 @@ impl RavPdfApp {
                                 }
                             }
                         }
-                        2 | 3 => {
-                            let fmt = if self.export_format_idx == 2 {
-                                ExportImageFormat::Png
-                            } else {
-                                ExportImageFormat::Jpeg
-                            };
-                            let ext = if self.export_format_idx == 2 {
-                                "png"
-                            } else {
-                                "jpg"
+                        2..=6 => {
+                            let (fmt, ext) = match self.export_format_idx {
+                                2 => (ExportImageFormat::Png, "png"),
+                                3 => (ExportImageFormat::Jpeg, "jpg"),
+                                4 => (ExportImageFormat::Tiff, "tiff"),
+                                5 => (ExportImageFormat::Bmp, "bmp"),
+                                _ => (ExportImageFormat::Webp, "webp"),
                             };
 
                             if let Some(folder) = rfd::FileDialog::new().pick_folder() {

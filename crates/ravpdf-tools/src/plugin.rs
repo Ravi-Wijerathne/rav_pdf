@@ -2,8 +2,8 @@
 //!
 //! Traceability:
 //! - FR-36.1: Public Rust trait-based plugin API for third-party extensions.
-//! - FR-36.2: Dynamic and registry-based plugin loading at startup.
-//! - FR-36.3: Capability-based security permissions and sandboxing.
+//! - FR-36.2: Dynamic shared-library plugin loading (`libloading`) and registry-based loading.
+//! - FR-36.3: Capability-based security permissions (note: WASM sandboxing requires a separate runtime).
 //! - FR-36.4: UI and document hooks: menus, toolbar buttons, context menus, lifecycle events.
 //! - FR-36.5: Plugin versioning, metadata manifests, and compatibility validation.
 //! - FR-36.6: Sandboxing and permission enforcement against unauthorized access.
@@ -388,6 +388,77 @@ fn is_version_compatible(required: &str, current: &str) -> bool {
 }
 
 // ============================================================================
+// Dynamic Shared Library Plugin Loader (FR-36.2)
+// ============================================================================
+
+/// Expected C ABI version returned by `ravpdf_plugin_abi_version` in dynamic plugins (FR-36.2).
+pub const RAVPDF_PLUGIN_ABI_VERSION: u32 = 1;
+
+/// Loaded dynamic shared-library handle holding the library alive alongside its parsed manifest (FR-36.2).
+///
+/// Note: native dynamic libraries execute in-process with the host's privileges; untrusted
+/// third-party code requires a separate WASM sandbox runtime (FR-36.3).
+pub struct DynamicPluginHandle {
+    _library: libloading::Library,
+    pub path: std::path::PathBuf,
+    pub manifest: PluginManifest,
+}
+
+/// Loads a native shared library plugin (`.dll` / `.so` / `.dylib`), checks its ABI version,
+/// and reads its JSON [`PluginManifest`] (FR-36.2, FR-36.5).
+///
+/// # Safety
+/// The caller must trust the target shared library path. The library must export:
+/// - `extern "C" fn ravpdf_plugin_abi_version() -> u32`
+/// - `extern "C" fn ravpdf_plugin_manifest_json() -> *const std::ffi::c_char` returning a
+///   valid, NUL-terminated UTF-8 string valid for at least the lifetime of the loaded library.
+pub unsafe fn load_dynamic_plugin_manifest(path: &std::path::Path) -> Result<DynamicPluginHandle> {
+    let library = libloading::Library::new(path)
+        .map_err(|e| anyhow!("Failed to load plugin library '{}': {}", path.display(), e))?;
+
+    let abi_fn: libloading::Symbol<unsafe extern "C" fn() -> u32> = library
+        .get(b"ravpdf_plugin_abi_version\0")
+        .map_err(|e| anyhow!("Missing symbol 'ravpdf_plugin_abi_version': {}", e))?;
+    let abi_version = abi_fn();
+    if abi_version != RAVPDF_PLUGIN_ABI_VERSION {
+        return Err(anyhow!(
+            "Incompatible plugin ABI version {} (expected {})",
+            abi_version,
+            RAVPDF_PLUGIN_ABI_VERSION
+        ));
+    }
+
+    let manifest_fn: libloading::Symbol<unsafe extern "C" fn() -> *const std::ffi::c_char> =
+        library
+            .get(b"ravpdf_plugin_manifest_json\0")
+            .map_err(|e| anyhow!("Missing symbol 'ravpdf_plugin_manifest_json': {}", e))?;
+    let ptr = manifest_fn();
+    if ptr.is_null() {
+        return Err(anyhow!("Plugin returned null manifest JSON pointer"));
+    }
+    let json = std::ffi::CStr::from_ptr(ptr)
+        .to_str()
+        .map_err(|e| anyhow!("Plugin manifest JSON is not valid UTF-8: {}", e))?;
+    let manifest: PluginManifest = serde_json::from_str(json)
+        .map_err(|e| anyhow!("Failed to parse plugin manifest JSON: {}", e))?;
+
+    if !is_version_compatible(&manifest.min_ravpdf_version, env!("CARGO_PKG_VERSION")) {
+        return Err(anyhow!(
+            "Plugin '{}' requires RavPDF >= {}, current is {}",
+            manifest.id,
+            manifest.min_ravpdf_version,
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
+
+    Ok(DynamicPluginHandle {
+        _library: library,
+        path: path.to_path_buf(),
+        manifest,
+    })
+}
+
+// ============================================================================
 // Sample Reference Plugin Implementation (FR-36.7)
 // ============================================================================
 
@@ -543,5 +614,12 @@ mod tests {
         assert!(res
             .unwrap()
             .contains("Applied sample draft watermark across 1 pages"));
+    }
+
+    #[test]
+    fn test_load_dynamic_plugin_manifest_rejects_missing_library() {
+        let missing = std::path::Path::new("nonexistent_ravpdf_plugin_test.dll");
+        let res = unsafe { load_dynamic_plugin_manifest(missing) };
+        assert!(res.is_err());
     }
 }

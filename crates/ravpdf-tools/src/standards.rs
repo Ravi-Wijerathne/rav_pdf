@@ -1054,7 +1054,68 @@ fn validate_standard_inner(
         });
     }
 
-    // Check 7: TrimBox/ArtBox required for all PDF/X profiles
+    // Check 7: Font embedding, embedding permissions (OS/2 fsType), and Unicode mapping (FR-22.5, FR-25.4)
+    if standard.is_pdf_a() || standard.is_pdf_x() {
+        const STANDARD_14: &[&str] = &[
+            "Courier",
+            "Courier-Bold",
+            "Courier-Oblique",
+            "Courier-BoldOblique",
+            "Helvetica",
+            "Helvetica-Bold",
+            "Helvetica-Oblique",
+            "Helvetica-BoldOblique",
+            "Times-Roman",
+            "Times-Bold",
+            "Times-Italic",
+            "Times-BoldItalic",
+            "Symbol",
+            "ZapfDingbats",
+        ];
+        let font_issues: Vec<String> = crate::fonts::audit_document_fonts(doc)
+            .into_iter()
+            .filter_map(|f| {
+                let raw_name = f
+                    .base_font
+                    .split_once('+')
+                    .filter(|(p, _)| p.len() == 6 && p.bytes().all(|b| b.is_ascii_uppercase()))
+                    .map_or(f.base_font.as_str(), |(_, rest)| rest);
+                let is_std14 = STANDARD_14.contains(&raw_name);
+
+                if !is_std14 && !f.is_embedded {
+                    return Some(format!("{} (not embedded)", f.base_font));
+                }
+                if let Some(insp) = &f.inspection {
+                    if !insp.embedding_allowed {
+                        return Some(format!("{} (OS/2 fsType restricts embedding)", f.base_font));
+                    }
+                }
+                if (matches!(standard, StandardFormat::PdfA2u) || standard.is_level_a())
+                    && !is_std14
+                    && !f.has_to_unicode
+                {
+                    return Some(format!("{} (missing /ToUnicode map)", f.base_font));
+                }
+                None
+            })
+            .collect();
+        let fonts_ok = font_issues.is_empty();
+        if !fonts_ok {
+            is_compliant = false;
+        }
+        checks.push(StandardCheckResult {
+            code: "STD-FONT-01".into(),
+            description: "Font Embedding, Permissions & Unicode Mapping".into(),
+            passed: fonts_ok,
+            details: if fonts_ok {
+                "All audited fonts meet embedding and Unicode mapping requirements".into()
+            } else {
+                format!("Font compliance issues: {}", font_issues.join("; "))
+            },
+        });
+    }
+
+    // Check 8: TrimBox/ArtBox required for all PDF/X profiles
     if standard.is_pdf_x() {
         let mut missing_pages = Vec::new();
         for (idx, pid) in doc.page_ids().into_iter().enumerate() {
@@ -1208,11 +1269,42 @@ mod tests {
         assert!(report.is_success);
         assert_eq!(doc.version, (1, 4));
 
-        // Validate compliance (Version, Encryption, OutputIntent, XMP, JS, Transparency)
+        // Validate compliance (Version, Encryption, OutputIntent, XMP, JS, Transparency, Fonts)
         let val = validate_standard_compliance(&doc, StandardFormat::PdfA1b);
         assert!(val.is_compliant);
-        assert_eq!(val.checks.len(), 6);
+        assert_eq!(val.checks.len(), 7);
         assert!(val.checks.iter().all(|c| c.passed));
+    }
+
+    #[test]
+    fn test_pdfa_validation_rejects_unembedded_custom_font() {
+        let mut doc = PdfDocument::new();
+        doc.add_blank_page(612.0, 792.0);
+        let cfg = StandardConversionConfig {
+            target: StandardFormat::PdfA2u,
+            ..Default::default()
+        };
+        convert_to_standard(&mut doc, &cfg).expect("convert pdf/a-2u");
+
+        let pid = doc.page_ids()[0];
+        let mut custom_font = PdfDictionary::new();
+        custom_font.insert("Type", PdfName::new("Font"));
+        custom_font.insert("Subtype", PdfName::new("TrueType"));
+        custom_font.insert("BaseFont", PdfName::new("CorpCustomSans"));
+        let mut fonts = PdfDictionary::new();
+        fonts.insert("F2", Object::Dictionary(custom_font));
+        let mut res = PdfDictionary::new();
+        res.insert("Font", Object::Dictionary(fonts));
+        doc.get_object_mut(pid)
+            .and_then(Object::as_dict_mut)
+            .unwrap()
+            .insert("Resources", Object::Dictionary(res));
+
+        let val = validate_standard_compliance(&doc, StandardFormat::PdfA2u);
+        assert!(!val.is_compliant);
+        let font_check = val.checks.iter().find(|c| c.code == "STD-FONT-01").unwrap();
+        assert!(!font_check.passed);
+        assert!(font_check.details.contains("CorpCustomSans"));
     }
 
     #[test]

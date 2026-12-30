@@ -72,7 +72,8 @@ pub use comments::{
 pub use compare::{compare_documents, generate_comparison_pdf_report, ComparisonReport, PageDiff};
 pub use export::{
     create_pdf_from_rtf, export_page_to_image, export_to_csv_table, export_to_html,
-    export_to_plain_text, export_to_rtf, ExportImageFormat,
+    export_to_plain_text, export_to_plain_text_encoded, export_to_rtf, ExportImageFormat,
+    ExportTextEncoding,
 };
 pub use fonts::{audit_document_fonts, inspect_font_bytes, DocumentFontInfo, FontInspection};
 pub use header_footer::{
@@ -108,9 +109,10 @@ pub use optimize::{
     DownsampleMethod, ImageOptimizationOptions, OptimizationOptions, OptimizationStats, SpaceAudit,
 };
 pub use plugin::{
-    ContextMenuTarget, MenuCategory, PluginContextMenuEntry, PluginHost, PluginInfo,
-    PluginManifest, PluginMenuItem, PluginPermission, PluginRegistry, PluginToolbarButton,
-    RavPdfPlugin, SampleWatermarkPlugin,
+    load_dynamic_plugin_manifest, ContextMenuTarget, DynamicPluginHandle, MenuCategory,
+    PluginContextMenuEntry, PluginHost, PluginInfo, PluginManifest, PluginMenuItem,
+    PluginPermission, PluginRegistry, PluginToolbarButton, RavPdfPlugin, SampleWatermarkPlugin,
+    RAVPDF_PLUGIN_ABI_VERSION,
 };
 pub use portfolio::{
     add_to_portfolio, create_portfolio, extract_portfolio_item, get_portfolio, is_portfolio,

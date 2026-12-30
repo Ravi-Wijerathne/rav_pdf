@@ -3558,6 +3558,7 @@ dependencies = [
  "boa_engine",
  "chrono",
  "image",
+ "libloading",
  "moxcms",
  "quick-xml 0.37.5",
  "ravpdf-annot",

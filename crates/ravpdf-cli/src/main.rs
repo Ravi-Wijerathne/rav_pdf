@@ -40,26 +40,26 @@ use ravpdf_tools::{
     convert_to_standard, create_pdf_from_rtf, create_portfolio, embed_output_intent,
     execute_all_field_calculations, execute_batch_cancellable, execute_preflight_fixup,
     execute_script, export_comments_to_csv, export_page_to_image, export_to_csv_table,
-    export_to_html, export_to_plain_text, export_to_rtf, extract_3d_stream, extract_all_text,
-    extract_portfolio_item, extract_rich_media_content, filter_comments,
-    flatten_document_transparency, generate_comparison_pdf_report, generate_postscript,
-    get_3d_annotations, get_comment_threads, get_document_comments, get_document_info,
-    get_document_inks, get_document_javascript, get_output_intents, get_portfolio,
-    get_rich_media_annotations, get_trap_presets, optimize_document_to_bytes, perform_ocr_document,
-    redact_pattern, remediate_all_automatic, remove_watermarks, run_preflight,
-    search_document_all_sources, search_document_with_options, search_folder, search_proximity,
-    set_trap_presets, sort_comments, validate_pdfa_and_pdfua, validate_standard_compliance,
-    AccessibilityStatus, ActionSequence, BatchJob, BatesOptions, BatesPosition, BookletBinding,
-    CleanUpOptions, CommentFilter, CommentSortKey, DiscardObjectsOptions, DiscardUserDataOptions,
-    DownsampleMethod, ExportImageFormat, FullTextIndex, ImageOptimizationOptions,
-    ImageWatermarkOptions, JsExecutionContext, LinearUnit, MediaContent, NUpCount, NUpOrder,
-    OcrConfig, OcrOutputMode, OptimizationOptions, PageSelection, PluginPermission, PluginRegistry,
-    PortfolioItem, PortfolioLayout, PreflightFixup, PreflightProfile, PrintJobConfig,
-    PrintLayoutMode, PrinterMarksConfig, RichMediaActivation, RichMediaConfig,
-    RichMediaDeactivation, SampleWatermarkPlugin, ScaleRatio, ScannerJobConfig,
-    StandardConversionConfig, StandardFormat, StandardIccProfile, TextWatermarkOptions,
-    ThreeDConfig, ThreeDFormat, ThreeDLighting, ThreeDRenderMode, ThreeDView,
-    TransparencyFlattenConfig, TrapPreset, WatermarkLayer, WatermarkPosition,
+    export_to_html, export_to_rtf, extract_3d_stream, extract_all_text, extract_portfolio_item,
+    extract_rich_media_content, filter_comments, flatten_document_transparency,
+    generate_comparison_pdf_report, generate_postscript, get_3d_annotations, get_comment_threads,
+    get_document_comments, get_document_info, get_document_inks, get_document_javascript,
+    get_output_intents, get_portfolio, get_rich_media_annotations, get_trap_presets,
+    optimize_document_to_bytes, perform_ocr_document, redact_pattern, remediate_all_automatic,
+    remove_watermarks, run_preflight, search_document_all_sources, search_document_with_options,
+    search_folder, search_proximity, set_trap_presets, sort_comments, validate_pdfa_and_pdfua,
+    validate_standard_compliance, AccessibilityStatus, ActionSequence, BatchJob, BatesOptions,
+    BatesPosition, BookletBinding, CleanUpOptions, CommentFilter, CommentSortKey,
+    DiscardObjectsOptions, DiscardUserDataOptions, DownsampleMethod, ExportImageFormat,
+    ExportTextEncoding, FullTextIndex, ImageOptimizationOptions, ImageWatermarkOptions,
+    JsExecutionContext, LinearUnit, MediaContent, NUpCount, NUpOrder, OcrConfig, OcrOutputMode,
+    OptimizationOptions, PageSelection, PluginPermission, PluginRegistry, PortfolioItem,
+    PortfolioLayout, PreflightFixup, PreflightProfile, PrintJobConfig, PrintLayoutMode,
+    PrinterMarksConfig, RichMediaActivation, RichMediaConfig, RichMediaDeactivation,
+    SampleWatermarkPlugin, ScaleRatio, ScannerJobConfig, StandardConversionConfig, StandardFormat,
+    StandardIccProfile, TextWatermarkOptions, ThreeDConfig, ThreeDFormat, ThreeDLighting,
+    ThreeDRenderMode, ThreeDView, TransparencyFlattenConfig, TrapPreset, WatermarkLayer,
+    WatermarkPosition,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -364,9 +364,16 @@ enum Commands {
         #[arg(
             long,
             default_value = "html",
-            help = "Export format: html, txt, rtf, csv, png, jpg"
+            help = "Export format: docx, xlsx, pptx, ps, html, txt, rtf, csv, png, jpg, tiff, bmp, webp"
         )]
         format: String,
+
+        #[arg(
+            long,
+            default_value = "utf8",
+            help = "Text encoding for txt export: utf8, utf16le, latin1 (FR-03.2.5)"
+        )]
+        encoding: String,
 
         #[arg(
             long,
@@ -2480,6 +2487,7 @@ fn main() -> Result<()> {
             input,
             output,
             format,
+            encoding,
             page,
             dpi,
         } => {
@@ -2526,10 +2534,22 @@ fn main() -> Result<()> {
                     }
                 }
                 "txt" | "text" => {
-                    let txt = export_to_plain_text(&doc, None)?;
-                    fs::write(&output, txt)?;
+                    let enc = match encoding.to_lowercase().as_str() {
+                        "utf8" | "utf-8" => ExportTextEncoding::Utf8,
+                        "utf16le" | "utf-16le" | "utf16" => ExportTextEncoding::Utf16Le,
+                        "latin1" | "iso-8859-1" => ExportTextEncoding::Latin1,
+                        other => {
+                            eprintln!(
+                                "Error: Unsupported text encoding '{}'. Choose from: utf8, utf16le, latin1",
+                                other
+                            );
+                            std::process::exit(1);
+                        }
+                    };
+                    let bytes = ravpdf_tools::export_to_plain_text_encoded(&doc, None, enc)?;
+                    fs::write(&output, bytes)?;
                     if !cli.quiet {
-                        println!("Exported text to {}", output.display());
+                        println!("Exported text ({:?}) to {}", enc, output.display());
                     }
                 }
                 "rtf" => {
@@ -2578,9 +2598,57 @@ fn main() -> Result<()> {
                         );
                     }
                 }
+                "tiff" | "tif" => {
+                    if page == 0 || page > doc.page_count() {
+                        eprintln!("Error: page number out of range (1-{})", doc.page_count());
+                        std::process::exit(1);
+                    }
+                    let bytes = export_page_to_image(&doc, page - 1, dpi, ExportImageFormat::Tiff)?;
+                    fs::write(&output, bytes)?;
+                    if !cli.quiet {
+                        println!(
+                            "Exported page {} as TIFF ({:.0} DPI) to {}",
+                            page,
+                            dpi,
+                            output.display()
+                        );
+                    }
+                }
+                "bmp" => {
+                    if page == 0 || page > doc.page_count() {
+                        eprintln!("Error: page number out of range (1-{})", doc.page_count());
+                        std::process::exit(1);
+                    }
+                    let bytes = export_page_to_image(&doc, page - 1, dpi, ExportImageFormat::Bmp)?;
+                    fs::write(&output, bytes)?;
+                    if !cli.quiet {
+                        println!(
+                            "Exported page {} as BMP ({:.0} DPI) to {}",
+                            page,
+                            dpi,
+                            output.display()
+                        );
+                    }
+                }
+                "webp" => {
+                    if page == 0 || page > doc.page_count() {
+                        eprintln!("Error: page number out of range (1-{})", doc.page_count());
+                        std::process::exit(1);
+                    }
+                    let bytes = export_page_to_image(&doc, page - 1, dpi, ExportImageFormat::Webp)?;
+                    fs::write(&output, bytes)?;
+                    if !cli.quiet {
+                        println!(
+                            "Exported page {} as WebP ({:.0} DPI) to {}",
+                            page,
+                            dpi,
+                            output.display()
+                        );
+                    }
+                }
                 other => {
                     eprintln!(
-                        "Error: Unsupported export format '{}'. Choose from: docx, xlsx, pptx, ps, html, txt, rtf, csv, png, jpg",
+                        "Error: Unsupported export format '{}'. Choose from: docx, xlsx, pptx, ps, html, txt, rtf, csv, png, jpg, tiff, bmp, webp",
                         other
                     );
                     std::process::exit(1);

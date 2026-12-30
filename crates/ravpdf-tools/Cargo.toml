@@ -16,6 +16,7 @@ ravpdf-render.workspace = true
 image.workspace = true
 moxcms.workspace = true
 ttf-parser.workspace = true
+libloading.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
 tracing.workspace = true

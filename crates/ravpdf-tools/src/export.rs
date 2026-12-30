@@ -1,8 +1,8 @@
 //! Format Conversion and Document Export Engine conforming to ISO 32000-1 Clause 7.7.
 //!
 //! Traceability:
-//! - FR-03.2.4 (Export PDFs to image formats: PNG, JPEG with configurable DPI)
-//! - FR-03.2.5 (Export PDFs to plain text with configurable page range)
+//! - FR-03.2.4 (Export PDFs to image formats: PNG, JPEG, TIFF, BMP, WebP with configurable DPI)
+//! - FR-03.2.5 (Export PDFs to plain text with configurable page range and encoding)
 //! - FR-03.2.6 (Export PDFs to HTML format preserving structure, links, and styling)
 //! - FR-03.2.9 (Export selected pages or page ranges)
 
@@ -21,6 +21,21 @@ use std::io::Cursor;
 pub enum ExportImageFormat {
     Png,
     Jpeg,
+    Tiff,
+    Bmp,
+    Webp,
+}
+
+/// Supported plain-text export encodings (FR-03.2.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ExportTextEncoding {
+    /// UTF-8 without byte-order mark.
+    #[default]
+    Utf8,
+    /// UTF-16 little-endian with BOM (`FF FE`).
+    Utf16Le,
+    /// ISO-8859-1 / Latin-1 (non-representable code points replaced with `?`).
+    Latin1,
 }
 
 /// Exports a PDF document to Microsoft Word (.docx) OpenXML binary format (FR-03.2.1).
@@ -69,6 +84,38 @@ pub fn export_to_plain_text(doc: &PdfDocument, page_indices: Option<&[usize]>) -
     }
 
     Ok(output)
+}
+
+/// Exports specified pages (or all pages if None) to plain text encoded as UTF-8, UTF-16LE, or Latin-1 (FR-03.2.5, FR-03.2.9).
+pub fn export_to_plain_text_encoded(
+    doc: &PdfDocument,
+    page_indices: Option<&[usize]>,
+    encoding: ExportTextEncoding,
+) -> Result<Vec<u8>> {
+    let text = export_to_plain_text(doc, page_indices)?;
+    match encoding {
+        ExportTextEncoding::Utf8 => Ok(text.into_bytes()),
+        ExportTextEncoding::Utf16Le => {
+            let mut bytes = Vec::with_capacity(2 + text.len() * 2);
+            bytes.extend_from_slice(&[0xFF, 0xFE]);
+            for unit in text.encode_utf16() {
+                bytes.extend_from_slice(&unit.to_le_bytes());
+            }
+            Ok(bytes)
+        }
+        ExportTextEncoding::Latin1 => {
+            let mut bytes = Vec::with_capacity(text.len());
+            for ch in text.chars() {
+                let code = ch as u32;
+                if code <= 0xFF {
+                    bytes.push(code as u8);
+                } else {
+                    bytes.push(b'?');
+                }
+            }
+            Ok(bytes)
+        }
+    }
 }
 
 /// Exports specified pages (or all pages if None) to structured HTML5 with embedded CSS (FR-03.2.6, FR-03.2.9).
@@ -328,7 +375,7 @@ pub fn export_to_html(doc: &PdfDocument, page_indices: Option<&[usize]>) -> Resu
     Ok(html)
 }
 
-/// Exports a single PDF page to raster image bytes (PNG or JPEG) at configurable DPI (FR-03.2.4).
+/// Exports a single PDF page to raster image bytes (PNG, JPEG, TIFF, BMP, or WebP) at configurable DPI (FR-03.2.4).
 pub fn export_page_to_image(
     doc: &PdfDocument,
     page_index: usize,
@@ -375,6 +422,22 @@ pub fn export_page_to_image(
             DynamicImage::ImageRgb8(rgb_img)
                 .write_to(&mut Cursor::new(&mut encoded_bytes), ImageFormat::Jpeg)
                 .map_err(|e| PdfError::ParseError(format!("JPEG encoding error: {}", e)))?;
+        }
+        ExportImageFormat::Tiff => {
+            dynamic_img
+                .write_to(&mut Cursor::new(&mut encoded_bytes), ImageFormat::Tiff)
+                .map_err(|e| PdfError::ParseError(format!("TIFF encoding error: {}", e)))?;
+        }
+        ExportImageFormat::Bmp => {
+            let rgb_img = dynamic_img.to_rgb8();
+            DynamicImage::ImageRgb8(rgb_img)
+                .write_to(&mut Cursor::new(&mut encoded_bytes), ImageFormat::Bmp)
+                .map_err(|e| PdfError::ParseError(format!("BMP encoding error: {}", e)))?;
+        }
+        ExportImageFormat::Webp => {
+            dynamic_img
+                .write_to(&mut Cursor::new(&mut encoded_bytes), ImageFormat::WebP)
+                .map_err(|e| PdfError::ParseError(format!("WebP encoding error: {}", e)))?;
         }
     }
 
@@ -693,5 +756,28 @@ mod tests {
             export_page_to_image(&doc, 0, 72.0, ExportImageFormat::Jpeg).expect("export jpeg");
         assert!(!jpeg_bytes.is_empty());
         assert_eq!(&jpeg_bytes[0..2], b"\xFF\xD8"); // JPEG magic bytes
+
+        let tiff_bytes =
+            export_page_to_image(&doc, 0, 72.0, ExportImageFormat::Tiff).expect("export tiff");
+        assert!(tiff_bytes.starts_with(b"II*\0") || tiff_bytes.starts_with(b"MM\0*"));
+
+        let bmp_bytes =
+            export_page_to_image(&doc, 0, 72.0, ExportImageFormat::Bmp).expect("export bmp");
+        assert!(bmp_bytes.starts_with(b"BM"));
+
+        let webp_bytes =
+            export_page_to_image(&doc, 0, 72.0, ExportImageFormat::Webp).expect("export webp");
+        assert!(webp_bytes.starts_with(b"RIFF") && &webp_bytes[8..12] == b"WEBP");
+
+        // Plain-text encoding options (FR-03.2.5)
+        let u16_bytes = export_to_plain_text_encoded(&doc, None, ExportTextEncoding::Utf16Le)
+            .expect("export utf16le");
+        assert!(u16_bytes.starts_with(&[0xFF, 0xFE]));
+        let latin1_bytes = export_to_plain_text_encoded(&doc, None, ExportTextEncoding::Latin1)
+            .expect("export latin1");
+        assert_eq!(
+            latin1_bytes,
+            export_to_plain_text(&doc, None).unwrap().as_bytes()
+        );
     }
 }
