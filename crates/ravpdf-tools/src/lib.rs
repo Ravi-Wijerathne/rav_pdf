@@ -52,22 +52,30 @@ pub use batch::{
     execute_batch, execute_batch_cancellable, ActionSequence, BatchAction, BatchFileResult,
     BatchJob, BatchResult,
 };
-pub use bates::apply_bates_numbering;
+pub use bates::{
+    apply_bates_numbering, apply_bates_numbering_batch, apply_bates_numbering_with_options,
+    remove_bates_numbering, BatesOptions, BatesPosition,
+};
 pub use color_management::{
     apply_soft_proof, convert_cmyk_to_gray, convert_cmyk_to_rgb_profile, convert_document_colors,
     convert_rgb_to_cmyk_profile, convert_rgb_to_gray, embed_output_intent, get_output_intents,
     OutputIntentInfo, RenderingIntent, SoftProofConfig, StandardIccProfile,
 };
 pub use comments::{
-    compare_reviewer_comments, export_comments_to_csv, get_document_comments,
-    merge_reviewer_annotations, AnnotationDiff, ReviewComment,
+    compare_reviewer_comments, export_comments_to_csv, filter_comments, get_comment_threads,
+    get_document_comments, merge_reviewer_annotations, reply_to_comment, set_comment_status,
+    sort_comments, AnnotationDiff, CommentFilter, CommentSortKey, CommentThread, ReviewComment,
+    ReviewStatus,
 };
 pub use compare::{compare_documents, generate_comparison_pdf_report, ComparisonReport, PageDiff};
 pub use export::{
     create_pdf_from_rtf, export_page_to_image, export_to_csv_table, export_to_html,
     export_to_plain_text, export_to_rtf, ExportImageFormat,
 };
-pub use header_footer::{apply_headers_and_footers, HeaderFooterConfig};
+pub use header_footer::{
+    apply_headers_and_footers, apply_headers_and_footers_with_options, remove_headers_and_footers,
+    update_headers_and_footers, HeaderFooterConfig, HeaderFooterOptions, PageSelection,
+};
 pub use js::{
     add_document_javascript, eval_expression, execute_all_field_calculations,
     execute_field_formatting, execute_field_validation, execute_script, get_document_javascript,
@@ -140,8 +148,10 @@ pub use scan_cleanup::{
     ScannerJobConfig,
 };
 pub use search::{
-    build_search_regex, extract_all_text, extract_page_text, find_and_replace,
-    find_and_replace_page, search_document, SearchMatch,
+    build_folder_index, build_search_regex, extract_all_text, extract_page_text, find_and_replace,
+    find_and_replace_page, search_document, search_document_all_sources,
+    search_document_with_options, search_folder, search_proximity, ExtendedSearchMatch,
+    FolderSearchMatch, FullTextIndex, IndexSearchHit, ProximityMatch, SearchMatch, SearchSource,
 };
 pub use standards::{
     convert_to_pdfa_and_pdfua, convert_to_standard, embed_standard_xmp_metadata,
@@ -153,7 +163,11 @@ pub use threed::{
     add_3d_annotation, extract_3d_stream, get_3d_annotations, CrossSectionPlane, ThreeDAnnotation,
     ThreeDConfig, ThreeDFormat, ThreeDLighting, ThreeDNode, ThreeDRenderMode, ThreeDView,
 };
-pub use watermark::apply_text_watermark;
+pub use watermark::{
+    apply_image_watermark, apply_image_watermark_from_bytes, apply_text_watermark,
+    apply_text_watermark_with_options, remove_watermarks, update_text_watermark,
+    ImageWatermarkOptions, TextWatermarkOptions, WatermarkLayer, WatermarkPosition,
+};
 
 #[cfg(test)]
 mod tests {

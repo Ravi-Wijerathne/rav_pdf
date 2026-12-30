@@ -1,19 +1,146 @@
-//! Document Search and Text Extraction conforming to ISO 32000-1.
+//! Document Search, Multi-File Search, Proximity Search, Full-Text Indexing, and Find/Replace.
 //!
-//! Traceability: FR-34.1 - FR-34.4, FR-37.2 (ravpdf extract-text).
+//! Traceability: FR-34.1 - FR-34.8, FR-04.8, FR-37.2 (ravpdf extract-text).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use ravpdf_core::document::PdfDocument;
 use ravpdf_core::error::{PdfError, Result};
 use ravpdf_core::lexer::{Lexer, Token};
+use ravpdf_core::object::Object;
+use ravpdf_core::outline::{get_document_bookmarks, Bookmark};
 use ravpdf_core::FontEncodingInfo;
+use ravpdf_forms::get_form_fields;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+
+use crate::comments::get_document_comments;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchMatch {
     pub page_index: usize,
     pub match_text: String,
     pub context_snippet: String,
+}
+
+/// Source kind returned by [`search_document_all_sources`] (FR-34.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SearchSource {
+    PageText,
+    Bookmark,
+    Annotation,
+    FormField,
+}
+
+/// Unified search match covering page text, bookmarks, annotations, and form fields (FR-34.4).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtendedSearchMatch {
+    pub source: SearchSource,
+    pub page_index: Option<usize>,
+    pub label: String,
+    pub match_text: String,
+    pub context_snippet: String,
+}
+
+/// Search match originating from a folder-wide PDF search (FR-34.3).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderSearchMatch {
+    pub path: PathBuf,
+    pub match_info: SearchMatch,
+}
+
+/// Result from proximity word-distance search (FR-34.5).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProximityMatch {
+    pub page_index: usize,
+    pub word_distance: usize,
+    pub context_snippet: String,
+}
+
+/// Single document/page hit from a [`FullTextIndex`] query (FR-34.6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexSearchHit {
+    pub doc_id: String,
+    pub page_index: usize,
+}
+
+/// Serializable inverted full-text catalog index for large PDF collections (FR-34.6).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FullTextIndex {
+    pub documents: Vec<String>,
+    pub postings: BTreeMap<String, Vec<(usize, usize)>>,
+}
+
+impl FullTextIndex {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Indexes all extracted text pages from `doc` under `doc_id`.
+    pub fn add_document(&mut self, doc_id: impl Into<String>, doc: &PdfDocument) -> Result<()> {
+        let doc_idx = self.documents.len();
+        self.documents.push(doc_id.into());
+        for page_idx in 0..doc.page_count() {
+            let text = extract_page_text(doc, page_idx)?;
+            let mut seen_terms = BTreeSet::new();
+            for (word, _, _) in tokenize_words(&text) {
+                let norm = word.to_lowercase();
+                if seen_terms.insert(norm.clone()) {
+                    self.postings
+                        .entry(norm)
+                        .or_default()
+                        .push((doc_idx, page_idx));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Executes an AND-conjunctive case-insensitive query across indexed documents.
+    pub fn search(&self, query: &str) -> Vec<IndexSearchHit> {
+        let terms: Vec<String> = tokenize_words(query)
+            .into_iter()
+            .map(|(w, _, _)| w.to_lowercase())
+            .collect();
+        if terms.is_empty() {
+            return Vec::new();
+        }
+        let mut iter = terms.iter();
+        let first = iter.next().unwrap();
+        let Some(first_list) = self.postings.get(first) else {
+            return Vec::new();
+        };
+        let mut acc: BTreeSet<(usize, usize)> = first_list.iter().copied().collect();
+        for term in iter {
+            let Some(list) = self.postings.get(term) else {
+                return Vec::new();
+            };
+            let set: BTreeSet<(usize, usize)> = list.iter().copied().collect();
+            acc = acc.intersection(&set).copied().collect();
+            if acc.is_empty() {
+                return Vec::new();
+            }
+        }
+        acc.into_iter()
+            .filter_map(|(doc_idx, page_index)| {
+                self.documents.get(doc_idx).map(|doc_id| IndexSearchHit {
+                    doc_id: doc_id.clone(),
+                    page_index,
+                })
+            })
+            .collect()
+    }
+
+    pub fn to_json(&self) -> Result<String> {
+        serde_json::to_string(self)
+            .map_err(|e| PdfError::InvalidStructure(format!("Index serialize error: {}", e)))
+    }
+
+    pub fn from_json(json: &str) -> Result<Self> {
+        serde_json::from_str(json)
+            .map_err(|e| PdfError::InvalidStructure(format!("Index deserialize error: {}", e)))
+    }
 }
 
 /// Extracts all legible text from a single page's content stream.
@@ -134,7 +261,35 @@ pub fn extract_all_text(doc: &PdfDocument) -> Result<String> {
     Ok(full_doc_text)
 }
 
-use ravpdf_core::object::Object;
+fn make_context_snippet(text: &str, match_start: usize, match_end: usize) -> String {
+    let mut start = match_start.saturating_sub(30);
+    while start > 0 && !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = match_end.saturating_add(30).min(text.len());
+    while end < text.len() && !text.is_char_boundary(end) {
+        end += 1;
+    }
+    format!("...{}...", &text[start..end])
+}
+
+fn tokenize_words(text: &str) -> Vec<(&str, usize, usize)> {
+    let mut words = Vec::new();
+    let mut start: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        if ch.is_alphanumeric() {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(s) = start.take() {
+            words.push((&text[s..idx], s, idx));
+        }
+    }
+    if let Some(s) = start {
+        words.push((&text[s..], s, text.len()));
+    }
+    words
+}
 
 /// Builds a regex with case-sensitive and whole-word options.
 pub fn build_search_regex(
@@ -162,7 +317,7 @@ pub fn build_search_regex(
 }
 
 /// Searches for occurrences of a string or regular expression across all document pages,
-/// with optional whole-word matching (FR-34.1 - FR-34.3).
+/// with optional whole-word matching (FR-34.1, FR-34.2).
 pub fn search_document_with_options(
     doc: &PdfDocument,
     pattern: &str,
@@ -177,20 +332,10 @@ pub fn search_document_with_options(
     for page_idx in 0..total_pages {
         let text = extract_page_text(doc, page_idx)?;
         for mat in regex.find_iter(&text) {
-            let mut start = mat.start().saturating_sub(30);
-            while start > 0 && !text.is_char_boundary(start) {
-                start -= 1;
-            }
-            let mut end = (mat.end() + 30).min(text.len());
-            while end < text.len() && !text.is_char_boundary(end) {
-                end += 1;
-            }
-            let context_snippet = format!("...{}...", &text[start..end]);
-
             matches.push(SearchMatch {
                 page_index: page_idx,
                 match_text: mat.as_str().to_string(),
-                context_snippet,
+                context_snippet: make_context_snippet(&text, mat.start(), mat.end()),
             });
         }
     }
@@ -208,10 +353,259 @@ pub fn search_document(
     search_document_with_options(doc, pattern, is_regex, case_sensitive, false)
 }
 
+fn search_bookmarks_recursive(
+    bookmarks: &[Bookmark],
+    regex: &Regex,
+    out: &mut Vec<ExtendedSearchMatch>,
+) {
+    for bm in bookmarks {
+        for mat in regex.find_iter(&bm.title) {
+            out.push(ExtendedSearchMatch {
+                source: SearchSource::Bookmark,
+                page_index: bm.page_index,
+                label: bm.title.clone(),
+                match_text: mat.as_str().to_string(),
+                context_snippet: make_context_snippet(&bm.title, mat.start(), mat.end()),
+            });
+        }
+        search_bookmarks_recursive(&bm.children, regex, out);
+    }
+}
+
+/// Searches across page text, bookmarks, annotations/comments, and form field values (FR-34.4).
+pub fn search_document_all_sources(
+    doc: &PdfDocument,
+    pattern: &str,
+    is_regex: bool,
+    case_sensitive: bool,
+    whole_word: bool,
+) -> Result<Vec<ExtendedSearchMatch>> {
+    let regex = build_search_regex(pattern, case_sensitive, whole_word, is_regex)?;
+    let mut results = Vec::new();
+
+    // 1. Page text
+    for m in search_document_with_options(doc, pattern, is_regex, case_sensitive, whole_word)? {
+        results.push(ExtendedSearchMatch {
+            source: SearchSource::PageText,
+            page_index: Some(m.page_index),
+            label: format!("Page {}", m.page_index + 1),
+            match_text: m.match_text,
+            context_snippet: m.context_snippet,
+        });
+    }
+
+    // 2. Bookmarks
+    if let Ok(bookmarks) = get_document_bookmarks(doc) {
+        search_bookmarks_recursive(&bookmarks, &regex, &mut results);
+    }
+
+    // 3. Annotations / Comments
+    if let Ok(comments) = get_document_comments(doc) {
+        for c in comments {
+            for mat in regex.find_iter(&c.contents) {
+                results.push(ExtendedSearchMatch {
+                    source: SearchSource::Annotation,
+                    page_index: Some(c.page_index),
+                    label: format!("{} ({})", c.comment_type, c.author),
+                    match_text: mat.as_str().to_string(),
+                    context_snippet: make_context_snippet(&c.contents, mat.start(), mat.end()),
+                });
+            }
+        }
+    }
+
+    // 4. Form fields (name + value)
+    if let Ok(fields) = get_form_fields(doc) {
+        for f in fields {
+            if let Some(ref val) = f.value {
+                for mat in regex.find_iter(val) {
+                    results.push(ExtendedSearchMatch {
+                        source: SearchSource::FormField,
+                        page_index: None,
+                        label: f.name.clone(),
+                        match_text: mat.as_str().to_string(),
+                        context_snippet: make_context_snippet(val, mat.start(), mat.end()),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(results)
+}
+
+fn collect_pdf_files(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) -> Result<()> {
+    let entries = std::fs::read_dir(dir)?;
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            if recursive {
+                collect_pdf_files(&path, true, out)?;
+            }
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("pdf"))
+            .unwrap_or(false)
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Searches across all `.pdf` files in a folder (optionally recursively) (FR-34.3).
+pub fn search_folder(
+    dir: impl AsRef<Path>,
+    recursive: bool,
+    pattern: &str,
+    is_regex: bool,
+    case_sensitive: bool,
+    whole_word: bool,
+) -> Result<Vec<FolderSearchMatch>> {
+    let root = dir.as_ref();
+    if !root.is_dir() {
+        return Err(PdfError::InvalidStructure(format!(
+            "Search directory does not exist or is not a folder: {}",
+            root.display()
+        )));
+    }
+    // Validate regex upfront even if folder is empty
+    let _ = build_search_regex(pattern, case_sensitive, whole_word, is_regex)?;
+
+    let mut files = Vec::new();
+    collect_pdf_files(root, recursive, &mut files)?;
+    files.sort();
+
+    let mut results = Vec::new();
+    for path in files {
+        match PdfDocument::load_from_file(&path) {
+            Ok(doc) => {
+                if let Ok(matches) = search_document_with_options(
+                    &doc,
+                    pattern,
+                    is_regex,
+                    case_sensitive,
+                    whole_word,
+                ) {
+                    for match_info in matches {
+                        results.push(FolderSearchMatch {
+                            path: path.clone(),
+                            match_info,
+                        });
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "Skipping unreadable PDF during folder search ({}): {}",
+                    path.display(),
+                    err
+                );
+            }
+        }
+    }
+    Ok(results)
+}
+
+/// Builds a [`FullTextIndex`] across all `.pdf` files in a directory (FR-34.6).
+pub fn build_folder_index(dir: impl AsRef<Path>, recursive: bool) -> Result<FullTextIndex> {
+    let root = dir.as_ref();
+    if !root.is_dir() {
+        return Err(PdfError::InvalidStructure(format!(
+            "Index directory does not exist or is not a folder: {}",
+            root.display()
+        )));
+    }
+    let mut files = Vec::new();
+    collect_pdf_files(root, recursive, &mut files)?;
+    files.sort();
+
+    let mut index = FullTextIndex::new();
+    for path in files {
+        match PdfDocument::load_from_file(&path) {
+            Ok(doc) => {
+                index.add_document(path.to_string_lossy().into_owned(), &doc)?;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "Skipping unreadable PDF during indexing ({}): {}",
+                    path.display(),
+                    err
+                );
+            }
+        }
+    }
+    Ok(index)
+}
+
+/// Finds occurrences where `term_a` and `term_b` appear within `max_word_distance` words of each other (FR-34.5).
+pub fn search_proximity(
+    doc: &PdfDocument,
+    term_a: &str,
+    term_b: &str,
+    max_word_distance: usize,
+    case_sensitive: bool,
+) -> Result<Vec<ProximityMatch>> {
+    let a = term_a.trim();
+    let b = term_b.trim();
+    if a.is_empty() || b.is_empty() {
+        return Err(PdfError::ParseError(
+            "Proximity search terms cannot be empty".into(),
+        ));
+    }
+
+    let eq = |word: &str, target: &str| -> bool {
+        if case_sensitive {
+            word == target
+        } else {
+            word.eq_ignore_ascii_case(target)
+        }
+    };
+
+    let mut results = Vec::new();
+    for page_idx in 0..doc.page_count() {
+        let text = extract_page_text(doc, page_idx)?;
+        let words = tokenize_words(&text);
+        let pos_a: Vec<usize> = words
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &(w, _, _))| if eq(w, a) { Some(i) } else { None })
+            .collect();
+        let pos_b: Vec<usize> = words
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &(w, _, _))| if eq(w, b) { Some(i) } else { None })
+            .collect();
+
+        for &ia in &pos_a {
+            for &ib in &pos_b {
+                if ia == ib {
+                    continue;
+                }
+                let dist = ia.abs_diff(ib);
+                if dist <= max_word_distance {
+                    let lo = ia.min(ib);
+                    let hi = ia.max(ib);
+                    let start = words[lo].1;
+                    let end = words[hi].2;
+                    results.push(ProximityMatch {
+                        page_index: page_idx,
+                        word_distance: dist,
+                        context_snippet: make_context_snippet(&text, start, end),
+                    });
+                }
+            }
+        }
+    }
+    Ok(results)
+}
+
 /// Replaces occurrences of a search pattern with replacement text on a specific page.
 ///
 /// Returns the number of replacements made.
-/// Conforms to ISO 32000-1 Section 7.3.4. Traceability: FR-04.8.
+/// Conforms to ISO 32000-1 Section 7.3.4. Traceability: FR-04.8, FR-34.7.
 pub fn find_and_replace_page(
     doc: &mut PdfDocument,
     page_index: usize,
@@ -249,7 +643,7 @@ pub fn find_and_replace_page(
 /// Replaces occurrences of a search pattern with replacement text across all pages in the document.
 ///
 /// Returns the total number of text replacements made.
-/// Conforms to ISO 32000-1 Section 7.3.4. Traceability: FR-04.8.
+/// Conforms to ISO 32000-1 Section 7.3.4. Traceability: FR-04.8, FR-34.7.
 pub fn find_and_replace(
     doc: &mut PdfDocument,
     pattern: &str,
@@ -286,7 +680,6 @@ fn replace_in_content_stream(data: &[u8], regex: &Regex, replacement: &str) -> (
         let b = data[i];
 
         if b == b'%' {
-            // PDF comment: copy verbatim until newline
             out.push(b);
             i += 1;
             while i < data.len() {
@@ -298,7 +691,6 @@ fn replace_in_content_stream(data: &[u8], regex: &Regex, replacement: &str) -> (
                 }
             }
         } else if b == b'(' {
-            // Literal string: scan with balanced parens
             let start = i;
             i += 1;
             let mut depth = 1;
@@ -317,7 +709,7 @@ fn replace_in_content_stream(data: &[u8], regex: &Regex, replacement: &str) -> (
                 i += 1;
             }
 
-            let end = i; // One past closing ')'
+            let end = i;
             let raw_inner = if end > start + 2 {
                 &data[start + 1..end - 1]
             } else {
@@ -338,14 +730,13 @@ fn replace_in_content_stream(data: &[u8], regex: &Regex, replacement: &str) -> (
                 out.extend_from_slice(&data[start..end]);
             }
         } else if b == b'<' && i + 1 < data.len() && data[i + 1] != b'<' {
-            // Hex string: scan until '>'
             let start = i;
             i += 1;
             while i < data.len() && data[i] != b'>' {
                 i += 1;
             }
             if i < data.len() {
-                i += 1; // Include '>'
+                i += 1;
             }
             let end = i;
             let raw_hex = if end > start + 2 {
@@ -467,6 +858,9 @@ fn hex_char_to_val(c: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ravpdf_annot::{add_annotation_to_page, Annotation, AnnotationType};
+    use ravpdf_core::outline::add_bookmark;
+    use ravpdf_forms::{add_form_field, FormField};
 
     #[test]
     fn test_find_and_replace_content_stream() {
@@ -521,5 +915,69 @@ mod tests {
             search_document_with_options(&doc, "cat", false, true, true).expect("whole word");
         assert_eq!(whole_word_matches.len(), 1);
         assert_eq!(whole_word_matches[0].match_text, "cat");
+    }
+
+    #[test]
+    fn test_search_all_sources_proximity_folder_and_index() {
+        let mut doc = PdfDocument::new();
+        doc.add_page_with_content(
+            612.0,
+            792.0,
+            b"BT /F1 12 Tf 72 720 Td (confidential contract signed today) Tj ET".to_vec(),
+        );
+        add_bookmark(&mut doc, "Confidential Summary", 0).expect("bookmark");
+        let mut note = Annotation::new(AnnotationType::Text, [10.0, 10.0, 30.0, 30.0]);
+        note.author = Some("Reviewer".into());
+        note.contents = Some("Mark confidential section".into());
+        add_annotation_to_page(&mut doc, 0, &note).expect("annot");
+        let mut field = FormField::new_text("status", [50.0, 50.0, 150.0, 70.0]);
+        field.value = Some("Confidential Draft".into());
+        add_form_field(&mut doc, 0, &field).expect("field");
+
+        let all = search_document_all_sources(&doc, "confidential", false, false, true)
+            .expect("all sources");
+        assert!(all.iter().any(|m| m.source == SearchSource::PageText));
+        assert!(all.iter().any(|m| m.source == SearchSource::Bookmark));
+        assert!(all.iter().any(|m| m.source == SearchSource::Annotation));
+        assert!(all.iter().any(|m| m.source == SearchSource::FormField));
+
+        let prox = search_proximity(&doc, "confidential", "signed", 2, false).expect("prox");
+        assert_eq!(prox.len(), 1);
+        assert_eq!(prox[0].word_distance, 2);
+        assert!(search_proximity(&doc, "confidential", "signed", 1, false)
+            .unwrap()
+            .is_empty());
+
+        // Folder search & full-text index round-trip
+        let tmp_dir =
+            std::env::temp_dir().join(format!("ravpdf_search_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let file_a = tmp_dir.join("a.pdf");
+        std::fs::write(&file_a, doc.to_bytes().unwrap()).unwrap();
+
+        let mut doc_b = PdfDocument::new();
+        doc_b.add_page_with_content(
+            612.0,
+            792.0,
+            b"BT /F1 12 Tf 72 720 Td (public appendix overview) Tj ET".to_vec(),
+        );
+        let file_b = tmp_dir.join("b.pdf");
+        std::fs::write(&file_b, doc_b.to_bytes().unwrap()).unwrap();
+
+        let folder_hits =
+            search_folder(&tmp_dir, false, "appendix", false, false, true).expect("folder search");
+        assert_eq!(folder_hits.len(), 1);
+        assert_eq!(folder_hits[0].path, file_b);
+
+        let idx = build_folder_index(&tmp_dir, false).expect("build index");
+        let json = idx.to_json().expect("serialize index");
+        let restored = FullTextIndex::from_json(&json).expect("deserialize index");
+        let hits = restored.search("confidential signed");
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].doc_id.ends_with("a.pdf"));
+        assert!(restored.search("confidential appendix").is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

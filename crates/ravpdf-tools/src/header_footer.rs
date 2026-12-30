@@ -5,10 +5,38 @@
 use chrono::Utc;
 use ravpdf_core::document::PdfDocument;
 use ravpdf_core::error::{PdfError, Result};
-use ravpdf_core::object::{Object, PdfDictionary, PdfName, PdfStream};
+use ravpdf_core::object::{Object, ObjectId, PdfDictionary, PdfName, PdfStream};
 use serde::{Deserialize, Serialize};
 
-/// Configuration for adding headers and footers to document pages.
+const HEADER_FOOTER_TAG: &str = "HeaderFooter";
+
+/// Page selection filter shared by Headers/Footers, Watermarks, and Bates Numbering (FR-18.1.4, FR-18.2.4).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PageSelection {
+    #[default]
+    All,
+    /// Odd-numbered 1-based pages (1, 3, 5, ...).
+    Odd,
+    /// Even-numbered 1-based pages (2, 4, 6, ...).
+    Even,
+    /// Specific 1-based page numbers.
+    Range(Vec<usize>),
+}
+
+impl PageSelection {
+    /// Returns true if the 0-based `page_index` matches this selection.
+    pub fn matches_page(&self, page_index: usize) -> bool {
+        let page_num = page_index + 1;
+        match self {
+            Self::All => true,
+            Self::Odd => page_num % 2 == 1,
+            Self::Even => page_num % 2 == 0,
+            Self::Range(pages) => pages.contains(&page_num),
+        }
+    }
+}
+
+/// Configuration for adding headers and footers to document pages (FR-18.1.1 - FR-18.1.3).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeaderFooterConfig {
     pub left_header: Option<String>,
@@ -42,27 +70,164 @@ impl Default for HeaderFooterConfig {
     }
 }
 
-/// Applies headers and footers to all pages in the document.
-pub fn apply_headers_and_footers(
+/// Extended options for Headers and Footers including font selection and page range filtering (FR-18.1.3 - FR-18.1.5).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeaderFooterOptions {
+    pub config: HeaderFooterConfig,
+    /// Standard PDF Type1 base font name (e.g., `Helvetica`, `Times-Roman`, `Courier`).
+    pub font_name: String,
+    pub pages: PageSelection,
+    pub title: Option<String>,
+    pub author: Option<String>,
+}
+
+impl Default for HeaderFooterOptions {
+    fn default() -> Self {
+        Self {
+            config: HeaderFooterConfig::default(),
+            font_name: "Helvetica".into(),
+            pages: PageSelection::All,
+            title: None,
+            author: None,
+        }
+    }
+}
+
+/// Removes all previously applied RavPDF header/footer content streams (FR-18.1.5).
+///
+/// Returns the number of header/footer streams removed.
+pub fn remove_headers_and_footers(doc: &mut PdfDocument) -> Result<usize> {
+    remove_tagged_streams(doc, HEADER_FOOTER_TAG)
+}
+
+/// Shared helper to unlink and delete content streams tagged with `/RavPdfTag /<tag>`.
+pub(crate) fn remove_tagged_streams(doc: &mut PdfDocument, tag: &str) -> Result<usize> {
+    let page_ids = doc.page_ids();
+    let mut removed_ids: Vec<ObjectId> = Vec::new();
+
+    for page_id in page_ids {
+        let is_tagged = |d: &PdfDocument, obj: &Object| -> bool {
+            d.resolve(obj)
+                .and_then(|o| o.as_stream())
+                .and_then(|s| s.dict.get_name("RavPdfTag"))
+                == Some(tag)
+        };
+
+        let contents_entry = doc
+            .get_object(page_id)
+            .and_then(Object::as_dict)
+            .and_then(|pd| pd.get("Contents"))
+            .cloned();
+
+        match contents_entry {
+            Some(Object::Reference(cid)) => {
+                if doc
+                    .get_object(cid)
+                    .and_then(Object::as_stream)
+                    .and_then(|s| s.dict.get_name("RavPdfTag"))
+                    == Some(tag)
+                {
+                    removed_ids.push(cid);
+                    if let Some(pd) = doc.get_object_mut(page_id).and_then(Object::as_dict_mut) {
+                        pd.remove("Contents");
+                    }
+                } else if let Some(arr) = doc
+                    .get_object(cid)
+                    .and_then(Object::as_array)
+                    .map(|a| a.to_vec())
+                {
+                    let mut kept = Vec::new();
+                    for item in arr {
+                        if is_tagged(doc, &item) {
+                            if let Some(rid) = item.as_reference() {
+                                removed_ids.push(rid);
+                            }
+                        } else {
+                            kept.push(item);
+                        }
+                    }
+                    if let Some(Object::Array(a)) = doc.get_object_mut(cid) {
+                        *a = kept;
+                    }
+                }
+            }
+            Some(Object::Array(arr)) => {
+                let mut kept = Vec::new();
+                for item in arr {
+                    if is_tagged(doc, &item) {
+                        if let Some(rid) = item.as_reference() {
+                            removed_ids.push(rid);
+                        }
+                    } else {
+                        kept.push(item);
+                    }
+                }
+                if let Some(pd) = doc.get_object_mut(page_id).and_then(Object::as_dict_mut) {
+                    if kept.is_empty() {
+                        pd.remove("Contents");
+                    } else {
+                        pd.insert("Contents", Object::Array(kept));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let removed_count = removed_ids.len();
+    for id in removed_ids {
+        doc.objects.remove(&id);
+    }
+    Ok(removed_count)
+}
+
+/// Replaces existing headers and footers with a new configuration (FR-18.1.5).
+pub fn update_headers_and_footers(
     doc: &mut PdfDocument,
-    config: &HeaderFooterConfig,
-    title: Option<&str>,
-    author: Option<&str>,
-) -> Result<()> {
+    options: &HeaderFooterOptions,
+) -> Result<usize> {
+    let _ = remove_headers_and_footers(doc)?;
+    apply_headers_and_footers_with_options(doc, options)
+}
+
+/// Applies headers and footers using extended font and page-range options (FR-18.1.1 - FR-18.1.4).
+///
+/// Returns the number of pages modified.
+pub fn apply_headers_and_footers_with_options(
+    doc: &mut PdfDocument,
+    options: &HeaderFooterOptions,
+) -> Result<usize> {
+    let config = &options.config;
+    if !config.font_size.is_finite() || config.font_size <= 0.0 {
+        return Err(PdfError::InvalidStructure(
+            "Header/footer font size must be positive".into(),
+        ));
+    }
+    let font_name = options.font_name.trim();
+    if font_name.is_empty() {
+        return Err(PdfError::InvalidStructure(
+            "Header/footer font name cannot be empty".into(),
+        ));
+    }
+
     let total_pages = doc.page_count();
     let date_str = Utc::now().format("%Y-%m-%d").to_string();
-    let title_str = title.unwrap_or("Document");
-    let author_str = author.unwrap_or("");
+    let title_str = options.title.as_deref().unwrap_or("Document");
+    let author_str = options.author.as_deref().unwrap_or("");
+    let page_ids = doc.page_ids();
+    let mut applied = 0;
 
-    for i in 0..total_pages {
-        let page_num = (i + 1).to_string();
-        let total_str = total_pages.to_string();
-
+    for (i, &page_id) in page_ids.iter().enumerate() {
+        if !options.pages.matches_page(i) {
+            continue;
+        }
         let page = match doc.get_page(i) {
             Some(p) => p,
             None => continue,
         };
 
+        let page_num = (i + 1).to_string();
+        let total_str = total_pages.to_string();
         let width = (page.crop_box[2] - page.crop_box[0]).abs();
         let height = (page.crop_box[3] - page.crop_box[1]).abs();
 
@@ -152,11 +317,12 @@ pub fn apply_headers_and_footers(
         let stream_bytes = commands.concat().into_bytes();
 
         let stream_id = doc.next_object_id();
-        let mut stream = PdfStream::with_plain_data(PdfDictionary::new(), stream_bytes);
+        let mut s_dict = PdfDictionary::new();
+        s_dict.insert("RavPdfTag", PdfName::new(HEADER_FOOTER_TAG));
+        let mut stream = PdfStream::with_plain_data(s_dict, stream_bytes);
         let _ = stream.compress_flate();
         doc.objects.insert(stream_id, Object::Stream(stream));
 
-        let page_id = doc.page_ids()[i];
         let page_obj = doc
             .objects
             .get_mut(&page_id)
@@ -165,7 +331,6 @@ pub fn apply_headers_and_footers(
             .as_dict_mut()
             .ok_or_else(|| PdfError::InvalidStructure("Expected page dictionary".into()))?;
 
-        // Link into page Contents
         match page_dict.get_mut("Contents") {
             Some(Object::Array(arr)) => {
                 arr.push(Object::Reference(stream_id));
@@ -182,7 +347,6 @@ pub fn apply_headers_and_footers(
             }
         }
 
-        // Ensure font in Resources
         let resources = page_dict
             .map
             .entry(PdfName::new("Resources"))
@@ -193,17 +357,34 @@ pub fn apply_headers_and_footers(
                 .entry(PdfName::new("Font"))
                 .or_insert_with(|| Object::Dictionary(PdfDictionary::new()));
             if let Object::Dictionary(fonts) = font_dict {
-                if !fonts.contains_key("F_HF") {
-                    let mut font_entry = PdfDictionary::new();
-                    font_entry.insert("Type", PdfName::new("Font"));
-                    font_entry.insert("Subtype", PdfName::new("Type1"));
-                    font_entry.insert("BaseFont", PdfName::new("Helvetica"));
-                    fonts.insert("F_HF", font_entry);
-                }
+                let mut font_entry = PdfDictionary::new();
+                font_entry.insert("Type", PdfName::new("Font"));
+                font_entry.insert("Subtype", PdfName::new("Type1"));
+                font_entry.insert("BaseFont", PdfName::new(font_name));
+                fonts.insert("F_HF", font_entry);
             }
         }
+        applied += 1;
     }
 
+    Ok(applied)
+}
+
+/// Applies headers and footers to all pages in the document (FR-18.1.1, FR-18.1.2).
+pub fn apply_headers_and_footers(
+    doc: &mut PdfDocument,
+    config: &HeaderFooterConfig,
+    title: Option<&str>,
+    author: Option<&str>,
+) -> Result<()> {
+    let options = HeaderFooterOptions {
+        config: config.clone(),
+        font_name: "Helvetica".into(),
+        pages: PageSelection::All,
+        title: title.map(ToOwned::to_owned),
+        author: author.map(ToOwned::to_owned),
+    };
+    let _ = apply_headers_and_footers_with_options(doc, &options)?;
     Ok(())
 }
 
@@ -270,5 +451,52 @@ mod tests {
         assert!(!p1_str.contains(" Td "));
         assert!(p1_str.contains("1 0 0 1 36.00 762.00 Tm (LH) Tj"));
         assert!(p1_str.contains("1 0 0 1 36.00 25.00 Tm (LF) Tj"));
+    }
+
+    #[test]
+    fn test_headers_footers_page_selection_update_and_remove() {
+        let mut doc = PdfDocument::new();
+        doc.add_blank_page(612.0, 792.0);
+        doc.add_blank_page(612.0, 792.0);
+        doc.add_blank_page(612.0, 792.0);
+
+        let opts = HeaderFooterOptions {
+            config: HeaderFooterConfig {
+                left_header: Some("ODD-HDR".into()),
+                center_footer: None,
+                ..Default::default()
+            },
+            font_name: "Times-Roman".into(),
+            pages: PageSelection::Odd,
+            title: Some("Spec".into()),
+            author: Some("QA".into()),
+        };
+
+        assert_eq!(
+            apply_headers_and_footers_with_options(&mut doc, &opts).expect("apply odd"),
+            2
+        );
+        assert!(String::from_utf8_lossy(&doc.get_page_content(0).unwrap()).contains("ODD-HDR"));
+        assert!(doc.get_page_content(1).unwrap_or_default().is_empty());
+        assert!(String::from_utf8_lossy(&doc.get_page_content(2).unwrap()).contains("ODD-HDR"));
+
+        let new_opts = HeaderFooterOptions {
+            config: HeaderFooterConfig {
+                right_footer: Some("UPDATED-<<Page>>".into()),
+                center_footer: None,
+                ..Default::default()
+            },
+            pages: PageSelection::Range(vec![2]),
+            ..Default::default()
+        };
+        assert_eq!(
+            update_headers_and_footers(&mut doc, &new_opts).expect("update"),
+            1
+        );
+        assert!(doc.get_page_content(0).unwrap_or_default().is_empty());
+        assert!(String::from_utf8_lossy(&doc.get_page_content(1).unwrap()).contains("UPDATED-2"));
+
+        assert_eq!(remove_headers_and_footers(&mut doc).expect("remove"), 1);
+        assert!(doc.get_page_content(1).unwrap_or_default().is_empty());
     }
 }
