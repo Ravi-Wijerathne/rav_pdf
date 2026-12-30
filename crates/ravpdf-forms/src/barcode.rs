@@ -161,72 +161,108 @@ pub fn encode_code128b_modules(data: &str) -> Result<Vec<bool>> {
     Ok(modules)
 }
 
-#[derive(Clone, Copy)]
 struct QrVersionSpec {
     version: usize,
     size: usize,
-    data_codewords: usize,
+    /// `(num_blocks, data_codewords_per_block)` groups.
+    groups: &'static [(usize, usize)],
     ecc_per_block: usize,
-    blocks: usize,
-    align_pos: Option<usize>,
+    align_coords: &'static [usize],
+    len_bits: usize,
     max_byte_len: usize,
 }
 
-/// ISO/IEC 18004 ECC Level L specs for Versions 1–6 (byte mode).
-const QR_SPECS_L: [QrVersionSpec; 6] = [
+/// ISO/IEC 18004 ECC Level L specs for Versions 1–10 (byte mode, up to 271 bytes).
+const QR_SPECS_L: [QrVersionSpec; 10] = [
     QrVersionSpec {
         version: 1,
         size: 21,
-        data_codewords: 19,
+        groups: &[(1, 19)],
         ecc_per_block: 7,
-        blocks: 1,
-        align_pos: None,
+        align_coords: &[],
+        len_bits: 8,
         max_byte_len: 17,
     },
     QrVersionSpec {
         version: 2,
         size: 25,
-        data_codewords: 34,
+        groups: &[(1, 34)],
         ecc_per_block: 10,
-        blocks: 1,
-        align_pos: Some(18),
+        align_coords: &[6, 18],
+        len_bits: 8,
         max_byte_len: 32,
     },
     QrVersionSpec {
         version: 3,
         size: 29,
-        data_codewords: 55,
+        groups: &[(1, 55)],
         ecc_per_block: 15,
-        blocks: 1,
-        align_pos: Some(22),
+        align_coords: &[6, 22],
+        len_bits: 8,
         max_byte_len: 53,
     },
     QrVersionSpec {
         version: 4,
         size: 33,
-        data_codewords: 80,
+        groups: &[(1, 80)],
         ecc_per_block: 20,
-        blocks: 1,
-        align_pos: Some(26),
+        align_coords: &[6, 26],
+        len_bits: 8,
         max_byte_len: 78,
     },
     QrVersionSpec {
         version: 5,
         size: 37,
-        data_codewords: 108,
+        groups: &[(1, 108)],
         ecc_per_block: 26,
-        blocks: 1,
-        align_pos: Some(30),
+        align_coords: &[6, 30],
+        len_bits: 8,
         max_byte_len: 106,
     },
     QrVersionSpec {
         version: 6,
         size: 41,
-        data_codewords: 136,
+        groups: &[(2, 68)],
         ecc_per_block: 18,
-        blocks: 2,
-        align_pos: Some(34),
+        align_coords: &[6, 34],
+        len_bits: 8,
         max_byte_len: 134,
+    },
+    QrVersionSpec {
+        version: 7,
+        size: 45,
+        groups: &[(2, 78)],
+        ecc_per_block: 20,
+        align_coords: &[6, 22, 38],
+        len_bits: 8,
+        max_byte_len: 154,
+    },
+    QrVersionSpec {
+        version: 8,
+        size: 49,
+        groups: &[(2, 97)],
+        ecc_per_block: 24,
+        align_coords: &[6, 24, 42],
+        len_bits: 8,
+        max_byte_len: 192,
+    },
+    QrVersionSpec {
+        version: 9,
+        size: 53,
+        groups: &[(2, 116)],
+        ecc_per_block: 30,
+        align_coords: &[6, 26, 46],
+        len_bits: 8,
+        max_byte_len: 230,
+    },
+    QrVersionSpec {
+        version: 10,
+        size: 57,
+        groups: &[(2, 68), (2, 69)],
+        ecc_per_block: 18,
+        align_coords: &[6, 28, 50],
+        len_bits: 16,
+        max_byte_len: 271,
     },
 ];
 
@@ -350,7 +386,143 @@ fn place_format(grid: &mut [Vec<bool>], fmt: u16) {
     }
 }
 
-/// Encodes `data` as an ISO/IEC 18004 QR Code matrix (byte mode, ECC Level L, Versions 1–6).
+fn qr_version_info_bits(version: usize) -> u32 {
+    let data = version as u32;
+    let mut rem = data << 12;
+    for i in (12..18).rev() {
+        if (rem >> i) & 1 != 0 {
+            rem ^= 0x1F25 << (i - 12); // x^12+x^11+x^10+x^9+x^8+x^5+x^2+1
+        }
+    }
+    (data << 12) | rem
+}
+
+fn place_version_info(reserved: &mut [Vec<Option<bool>>], version: usize) {
+    if version < 7 {
+        return;
+    }
+    let size = reserved.len();
+    let bits = qr_version_info_bits(version);
+    for i in 0..18 {
+        let dark = ((bits >> i) & 1) != 0;
+        let a = size - 11 + (i % 3);
+        let b = i / 3;
+        reserved[a][b] = Some(dark);
+        reserved[b][a] = Some(dark);
+    }
+}
+
+fn qr_mask_predicate(mask: u8, r: usize, c: usize) -> bool {
+    match mask {
+        0 => (r + c) % 2 == 0,
+        1 => r % 2 == 0,
+        2 => c % 3 == 0,
+        3 => (r + c) % 3 == 0,
+        4 => ((r / 2) + (c / 3)) % 2 == 0,
+        5 => ((r * c) % 2) + ((r * c) % 3) == 0,
+        6 => (((r * c) % 2) + ((r * c) % 3)) % 2 == 0,
+        _ => (((r + c) % 2) + ((r * c) % 3)) % 2 == 0,
+    }
+}
+
+#[allow(clippy::needless_range_loop)]
+fn score_qr_penalty(grid: &[Vec<bool>]) -> usize {
+    let n = grid.len();
+    let mut score = 0usize;
+    let mut dark_total = 0usize;
+
+    // Rule 1: runs of 5+ same-color modules in rows and columns
+    for row in grid.iter().take(n) {
+        let mut run = 1usize;
+        if row[0] {
+            dark_total += 1;
+        }
+        for c in 1..n {
+            if row[c] {
+                dark_total += 1;
+            }
+            if row[c] == row[c - 1] {
+                run += 1;
+                if run == 5 {
+                    score += 3;
+                } else if run > 5 {
+                    score += 1;
+                }
+            } else {
+                run = 1;
+            }
+        }
+    }
+    for c in 0..n {
+        let mut run = 1usize;
+        for r in 1..n {
+            if grid[r][c] == grid[r - 1][c] {
+                run += 1;
+                if run == 5 {
+                    score += 3;
+                } else if run > 5 {
+                    score += 1;
+                }
+            } else {
+                run = 1;
+            }
+        }
+    }
+
+    // Rule 2: 2x2 same-color blocks
+    for r in 0..(n - 1) {
+        for c in 0..(n - 1) {
+            let v = grid[r][c];
+            if grid[r][c + 1] == v && grid[r + 1][c] == v && grid[r + 1][c + 1] == v {
+                score += 3;
+            }
+        }
+    }
+
+    // Rule 3: finder-like 1:1:3:1:1 patterns
+    let pat_a = [
+        true, false, true, true, true, false, true, false, false, false, false,
+    ];
+    let pat_b = [
+        false, false, false, false, true, false, true, true, true, false, true,
+    ];
+    for row in grid.iter().take(n) {
+        for c in 0..=n.saturating_sub(11) {
+            let slice = &row[c..c + 11];
+            if slice == pat_a || slice == pat_b {
+                score += 40;
+            }
+        }
+    }
+    for c in 0..n {
+        for r in 0..=n.saturating_sub(11) {
+            let mut match_a = true;
+            let mut match_b = true;
+            for k in 0..11 {
+                if grid[r + k][c] != pat_a[k] {
+                    match_a = false;
+                }
+                if grid[r + k][c] != pat_b[k] {
+                    match_b = false;
+                }
+            }
+            if match_a || match_b {
+                score += 40;
+            }
+        }
+    }
+
+    // Rule 4: dark ratio deviation from 50%
+    let total = n * n;
+    let pct = (dark_total * 100) / total;
+    let prev_mult = (pct / 5) * 5;
+    let next_mult = prev_mult + 5;
+    let diff = prev_mult.abs_diff(50).min(next_mult.abs_diff(50));
+    score += (diff / 5) * 10;
+    score
+}
+
+/// Encodes `data` as an ISO/IEC 18004 QR Code matrix (byte mode, ECC Level L, Versions 1–10, optimal mask 0–7).
 pub fn encode_qr_matrix(data: &[u8]) -> Result<Vec<Vec<bool>>> {
     if data.is_empty() {
         return Err(PdfError::InvalidStructure(
@@ -362,27 +534,29 @@ pub fn encode_qr_matrix(data: &[u8]) -> Result<Vec<Vec<bool>>> {
         .find(|s| data.len() <= s.max_byte_len)
         .ok_or_else(|| {
             PdfError::InvalidStructure(format!(
-                "QR Code byte payload length {} exceeds Version 6 ECC-L capacity ({} bytes)",
+                "QR Code byte payload length {} exceeds Version 10 ECC-L capacity ({} bytes)",
                 data.len(),
                 QR_SPECS_L[QR_SPECS_L.len() - 1].max_byte_len
             ))
         })?;
 
-    // Build data bit stream: mode 0100 (byte), 8-bit length, payload, terminator, padding
-    let mut bits = Vec::with_capacity(spec.data_codewords * 8);
+    let total_data_codewords: usize = spec.groups.iter().map(|&(cnt, len)| cnt * len).sum();
+
+    // Build data bit stream: mode 0100 (byte), length (8 or 16 bits), payload, terminator, padding
+    let mut bits = Vec::with_capacity(total_data_codewords * 8);
     push_bits(&mut bits, 0b0100, 4);
-    push_bits(&mut bits, data.len() as u32, 8);
+    push_bits(&mut bits, data.len() as u32, spec.len_bits);
     for &b in data {
         push_bits(&mut bits, b as u32, 8);
     }
-    let total_data_bits = spec.data_codewords * 8;
+    let total_data_bits = total_data_codewords * 8;
     let term_len = (total_data_bits - bits.len()).min(4);
     push_bits(&mut bits, 0, term_len);
     while bits.len() % 8 != 0 {
         bits.push(false);
     }
 
-    let mut data_cw = Vec::with_capacity(spec.data_codewords);
+    let mut data_cw = Vec::with_capacity(total_data_codewords);
     for chunk in bits.chunks(8) {
         let mut byte = 0u8;
         for &b in chunk {
@@ -392,25 +566,33 @@ pub fn encode_qr_matrix(data: &[u8]) -> Result<Vec<Vec<bool>>> {
     }
     let pads = [0xECu8, 0x11u8];
     let mut pad_idx = 0;
-    while data_cw.len() < spec.data_codewords {
+    while data_cw.len() < total_data_codewords {
         data_cw.push(pads[pad_idx % 2]);
         pad_idx += 1;
     }
 
-    // Split into blocks, compute RS ECC, and interleave
-    let block_data_len = spec.data_codewords / spec.blocks;
-    let mut data_blocks = Vec::with_capacity(spec.blocks);
-    let mut ecc_blocks = Vec::with_capacity(spec.blocks);
-    for b in 0..spec.blocks {
-        let slice = &data_cw[b * block_data_len..(b + 1) * block_data_len];
-        ecc_blocks.push(rs_compute_ecc(slice, spec.ecc_per_block));
-        data_blocks.push(slice.to_vec());
+    // Split into blocks across groups, compute RS ECC, and interleave
+    let mut data_blocks: Vec<Vec<u8>> = Vec::new();
+    let mut ecc_blocks: Vec<Vec<u8>> = Vec::new();
+    let mut offset = 0usize;
+    let mut max_block_len = 0usize;
+    for &(block_count, block_len) in spec.groups {
+        max_block_len = max_block_len.max(block_len);
+        for _ in 0..block_count {
+            let slice = &data_cw[offset..offset + block_len];
+            offset += block_len;
+            ecc_blocks.push(rs_compute_ecc(slice, spec.ecc_per_block));
+            data_blocks.push(slice.to_vec());
+        }
     }
 
-    let mut all_cw = Vec::with_capacity(spec.data_codewords + spec.blocks * spec.ecc_per_block);
-    for i in 0..block_data_len {
+    let mut all_cw =
+        Vec::with_capacity(total_data_codewords + data_blocks.len() * spec.ecc_per_block);
+    for i in 0..max_block_len {
         for blk in &data_blocks {
-            all_cw.push(blk[i]);
+            if i < blk.len() {
+                all_cw.push(blk[i]);
+            }
         }
     }
     for i in 0..spec.ecc_per_block {
@@ -431,8 +613,16 @@ pub fn encode_qr_matrix(data: &[u8]) -> Result<Vec<Vec<bool>>> {
     place_finder(&mut reserved, 0, size - 7);
     place_finder(&mut reserved, size - 7, 0);
 
-    if let Some(pos) = spec.align_pos {
-        place_alignment(&mut reserved, pos, pos);
+    if !spec.align_coords.is_empty() {
+        let last = spec.align_coords[spec.align_coords.len() - 1];
+        for &ar in spec.align_coords {
+            for &ac in spec.align_coords {
+                if (ar == 6 && ac == 6) || (ar == 6 && ac == last) || (ar == last && ac == 6) {
+                    continue;
+                }
+                place_alignment(&mut reserved, ar, ac);
+            }
+        }
     }
 
     for (i, row) in reserved.iter_mut().enumerate().take(size - 8).skip(8) {
@@ -444,6 +634,9 @@ pub fn encode_qr_matrix(data: &[u8]) -> Result<Vec<Vec<bool>>> {
 
     // Dark module (ISO/IEC 18004 §7.8)
     reserved[4 * spec.version + 9][8] = Some(true);
+
+    // Version info blocks (Versions 7–10)
+    place_version_info(&mut reserved, spec.version);
 
     // Reserve format info cells temporarily as false
     for cell in reserved[8].iter_mut().take(9) {
@@ -463,45 +656,59 @@ pub fn encode_qr_matrix(data: &[u8]) -> Result<Vec<Vec<bool>>> {
         reserved[8][size - 8 + k] = Some(false);
     }
 
-    // Fill data bits in zig-zag order and apply mask 0: (row + col) % 2 == 0
-    let mut grid = vec![vec![false; size]; size];
-    for r in 0..size {
-        for c in 0..size {
-            if let Some(val) = reserved[r][c] {
-                grid[r][c] = val;
-            }
-        }
-    }
-
-    let mut bit_idx = 0usize;
-    let mut col = size as isize - 1;
-    let mut going_up = true;
-    while col > 0 {
-        if col == 6 {
-            col -= 1; // Skip vertical timing column
-        }
-        let rows: Vec<usize> = if going_up {
-            (0..size).rev().collect()
-        } else {
-            (0..size).collect()
-        };
-        for r in rows {
-            for dc in 0..2 {
-                let c = (col - dc) as usize;
-                if reserved[r][c].is_none() {
-                    let raw = bit_stream.get(bit_idx).copied().unwrap_or(false);
-                    bit_idx += 1;
-                    let masked = if (r + c) % 2 == 0 { !raw } else { raw };
-                    grid[r][c] = masked;
+    // Evaluate all 8 mask patterns and pick lowest penalty score (ISO/IEC 18004 §7.8.2)
+    let mut best_grid = Vec::new();
+    let mut best_score = usize::MAX;
+    for mask in 0u8..8u8 {
+        let mut grid = vec![vec![false; size]; size];
+        for r in 0..size {
+            for c in 0..size {
+                if let Some(val) = reserved[r][c] {
+                    grid[r][c] = val;
                 }
             }
         }
-        col -= 2;
-        going_up = !going_up;
+
+        let mut bit_idx = 0usize;
+        let mut col = size as isize - 1;
+        let mut going_up = true;
+        while col > 0 {
+            if col == 6 {
+                col -= 1;
+            }
+            let rows: Vec<usize> = if going_up {
+                (0..size).rev().collect()
+            } else {
+                (0..size).collect()
+            };
+            for r in rows {
+                for dc in 0..2 {
+                    let c = (col - dc) as usize;
+                    if reserved[r][c].is_none() {
+                        let raw = bit_stream.get(bit_idx).copied().unwrap_or(false);
+                        bit_idx += 1;
+                        let masked = if qr_mask_predicate(mask, r, c) {
+                            !raw
+                        } else {
+                            raw
+                        };
+                        grid[r][c] = masked;
+                    }
+                }
+            }
+            col -= 2;
+            going_up = !going_up;
+        }
+
+        place_format(&mut grid, qr_format_bits_l(mask));
+        let score = score_qr_penalty(&grid);
+        if score < best_score {
+            best_score = score;
+            best_grid = grid;
+        }
     }
 
-    place_format(&mut grid, qr_format_bits_l(0));
-    Ok(grid)
+    Ok(best_grid)
 }
 
 /// Generates a vector PDF Form XObject appearance stream (`/AP /N`) for a barcode widget (FR-11.1.8).
@@ -635,6 +842,16 @@ mod tests {
         // Version 6 multi-block interleaved RS test
         let v6 = encode_qr_matrix(&[b'X'; 120]).expect("qr v6");
         assert_eq!(v6.len(), 41);
+
+        // Version 7 BCH(18,6) version info exact check (ISO/IEC 18004 Annex D: V7 = 0x07C94)
+        assert_eq!(qr_version_info_bits(7), 0x07C94);
+        let v7 = encode_qr_matrix(&[b'A'; 145]).expect("qr v7");
+        assert_eq!(v7.len(), 45);
+
+        // Version 10 mixed RS block group lengths + 16-bit byte length indicator
+        let v10 = encode_qr_matrix(&[b'Z'; 260]).expect("qr v10");
+        assert_eq!(v10.len(), 57);
+        assert!(v10[49][8]); // Dark module at (4*10+9, 8)
 
         let qr_ap = generate_barcode_appearance(BarcodeSymbology::QrCode, "HELLO", 100.0, 100.0)
             .expect("qr ap");

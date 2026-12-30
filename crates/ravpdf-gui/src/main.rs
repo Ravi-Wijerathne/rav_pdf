@@ -64,32 +64,39 @@ use ravpdf_render::{pixmap_to_png, render_page, RenderOptions};
 use ravpdf_tools::perform_ocr_document;
 use ravpdf_tools::{
     add_3d_annotation, add_attachment, add_measurement_line_annotation, add_printer_marks,
-    add_rich_media_annotation, apply_batch_redactions, apply_bates_numbering,
-    apply_headers_and_footers, apply_ink_manager, apply_text_watermark, audit_accessibility,
-    audit_space_usage, batch_scan_to_pdf, calculate_area, calculate_distance, compare_documents,
-    convert_document_colors, convert_to_standard, create_pdf_from_rtf, create_portfolio,
-    embed_output_intent, execute_all_field_calculations, execute_batch, execute_preflight_fixup,
-    execute_script, export_comments_to_csv, export_page_to_image, export_to_csv_table,
-    export_to_html, export_to_plain_text, export_to_rtf, extract_all_text, find_and_replace,
+    add_rich_media_annotation, apply_batch_redactions, apply_bates_numbering_with_options,
+    apply_headers_and_footers, apply_ink_manager, apply_text_watermark_with_options,
+    audit_accessibility, audit_space_usage, batch_scan_to_pdf, build_folder_index, calculate_area,
+    calculate_distance, compare_documents, convert_document_colors, convert_to_pdfa_and_pdfua,
+    convert_to_standard, create_pdf_from_rtf, create_portfolio, embed_output_intent,
+    execute_all_field_calculations, execute_batch, execute_preflight_fixup, execute_script,
+    export_comments_to_csv, export_page_to_image, export_to_csv_table, export_to_html,
+    export_to_plain_text, export_to_rtf, extract_all_text, filter_comments, find_and_replace,
     find_and_replace_page, fix_document_language, fix_document_title, fix_ensure_tagged_pdf,
     fix_tab_order_to_structure, flatten_document_transparency, generate_postscript,
     generate_print_preview_layout, get_attachments, get_document_comments, get_document_inks,
     get_page_geospatial_viewports, get_portfolio, get_trap_presets, inspect_page_objects,
-    is_linearized, is_portfolio, linearize_document, merge_reviewer_annotations, optimize_document,
-    redact_pattern, remediate_all_automatic, remove_attachment, run_preflight, sanitize_document,
-    search_document, set_document_info, set_trap_presets, validate_standard_compliance,
-    AccessibilityReport, AccessibilityStatus, AreaUnit, BatchAction, BatchJob, BatchResult,
-    BookletBinding, ComparisonReport, ExportImageFormat, FileAttachment, HeaderFooterConfig,
-    InkManagerConfig, JsExecutionContext, LinearUnit, MediaContent, NUpCount, NUpOrder,
-    ObjectInspectionReport, OcrConfig, OcrDocumentResult, OcrOutputMode, OptimizationStats,
-    PlateSeparationConfig, PluginPermission, PluginRegistry, PortfolioItem, PortfolioLayout,
-    PreflightFixup, PreflightProfile, PreflightReport, PreflightSeverity, PrintJobConfig,
-    PrintLayoutMode, PrinterMarksConfig, RedactionAppearance, RenderingIntent, ReviewComment,
-    RichMediaActivation, RichMediaConfig, RichMediaDeactivation, SampleWatermarkPlugin,
-    SanitizeOptions, SanitizeReport, ScaleRatio, ScannerJobConfig, SearchMatch, SeparationAnalysis,
-    SnapOptions, SoftProofConfig, SpaceAudit, StandardConversionConfig, StandardFormat,
-    StandardIccProfile, StandardValidationReport, ThreeDConfig, ThreeDFormat, ThreeDLighting,
-    ThreeDRenderMode, ThreeDView, TransparencyFlattenConfig, TrapPreset,
+    is_linearized, is_portfolio, linearize_document, merge_reviewer_annotations,
+    optimize_document_to_bytes, optimize_document_with_options, redact_pattern,
+    remediate_all_automatic, remove_attachment, remove_watermarks, reply_to_comment, run_preflight,
+    sanitize_document, search_document_all_sources, search_document_with_options, search_folder,
+    search_proximity, set_comment_status, set_document_info, set_trap_presets, sort_comments,
+    validate_pdfa_and_pdfua, validate_standard_compliance, AccessibilityReport,
+    AccessibilityStatus, AreaUnit, BatchAction, BatchJob, BatchResult, BatesOptions, BatesPosition,
+    BookletBinding, CleanUpOptions, CommentFilter, CommentSortKey, ComparisonReport,
+    DiscardObjectsOptions, DiscardUserDataOptions, DownsampleMethod, ExportImageFormat,
+    FileAttachment, FullTextIndex, HeaderFooterConfig, ImageOptimizationOptions, InkManagerConfig,
+    JsExecutionContext, LinearUnit, MediaContent, NUpCount, NUpOrder, ObjectInspectionReport,
+    OcrConfig, OcrDocumentResult, OcrOutputMode, OptimizationOptions, OptimizationStats,
+    PageSelection, PlateSeparationConfig, PluginPermission, PluginRegistry, PortfolioItem,
+    PortfolioLayout, PreflightFixup, PreflightProfile, PreflightReport, PreflightSeverity,
+    PrintJobConfig, PrintLayoutMode, PrinterMarksConfig, RedactionAppearance, RenderingIntent,
+    ReviewComment, ReviewStatus, RichMediaActivation, RichMediaConfig, RichMediaDeactivation,
+    SampleWatermarkPlugin, SanitizeOptions, SanitizeReport, ScaleRatio, ScannerJobConfig,
+    SearchMatch, SeparationAnalysis, SnapOptions, SoftProofConfig, SpaceAudit,
+    StandardConversionConfig, StandardFormat, StandardIccProfile, StandardValidationReport,
+    TextWatermarkOptions, ThreeDConfig, ThreeDFormat, ThreeDLighting, ThreeDRenderMode, ThreeDView,
+    TransparencyFlattenConfig, TrapPreset, WatermarkLayer, WatermarkPosition,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -441,16 +448,26 @@ struct RavPdfApp {
     search_query: String,
     search_results: Vec<SearchMatch>,
     current_search_idx: usize,
+    show_advanced_search_dialog: bool,
+    adv_search_mode_idx: usize,
+    adv_search_proximity_term: String,
+    adv_search_max_distance: usize,
+    adv_search_folder_recursive: bool,
+    adv_search_results: Vec<(String, Option<usize>, String)>,
 
     // Dialog modals (FR-18)
     show_watermark_dialog: bool,
     watermark_text: String,
     watermark_opacity: f32,
+    watermark_layer_idx: usize,
+    watermark_pages_idx: usize,
+    watermark_vis_idx: usize,
 
     show_bates_dialog: bool,
     bates_prefix: String,
     bates_start: u32,
     bates_digits: usize,
+    bates_position_idx: usize,
 
     show_header_footer_dialog: bool,
     hf_config: HeaderFooterConfig,
@@ -487,6 +504,14 @@ struct RavPdfApp {
     // Optimization & Space Audit state (FR-25)
     show_optimize_dialog: bool,
     optimization_stats: Option<OptimizationStats>,
+    opt_use_objstm: bool,
+    opt_consolidate_dups: bool,
+    opt_discard_tags: bool,
+    opt_discard_comments: bool,
+    opt_discard_form_data: bool,
+    opt_discard_thumbnails: bool,
+    opt_downsample_enabled: bool,
+    opt_target_dpi: f64,
     show_space_audit_dialog: bool,
     space_audit: Option<SpaceAudit>,
 
@@ -623,9 +648,14 @@ struct RavPdfApp {
     export_pages_all: bool,
     export_pages_range: String,
 
-    // Collaboration & Comments state (FR-31)
+    // Collaboration & Comments state (FR-08.3, FR-31)
     show_comments_summary_dialog: bool,
     comments_list: Vec<ReviewComment>,
+    comments_filter_author: String,
+    comments_filter_status: String,
+    comments_sort_idx: usize,
+    comments_reply_target: Option<ravpdf_core::object::ObjectId>,
+    comments_reply_text: String,
     show_merge_comments_dialog: bool,
 
     // Measurement & Geospatial state (FR-26)
@@ -715,6 +745,7 @@ struct RavPdfApp {
     standards_remove_js: bool,
     standards_remove_enc: bool,
     standards_convert_cmyk: bool,
+    standards_with_pdfua: bool,
     standards_validation_report: Option<StandardValidationReport>,
 
     // In-Place Text Editor dialog state (FR-04.1 - FR-04.5, FR-04.12)
@@ -949,6 +980,12 @@ impl Default for RavPdfApp {
             search_query: String::new(),
             search_results: Vec::new(),
             current_search_idx: 0,
+            show_advanced_search_dialog: false,
+            adv_search_mode_idx: 0,
+            adv_search_proximity_term: String::new(),
+            adv_search_max_distance: 5,
+            adv_search_folder_recursive: false,
+            adv_search_results: Vec::new(),
 
             search_replace_mode: false,
             search_replace_text: String::new(),
@@ -1024,11 +1061,15 @@ impl Default for RavPdfApp {
             show_watermark_dialog: false,
             watermark_text: "CONFIDENTIAL".into(),
             watermark_opacity: 0.3,
+            watermark_layer_idx: 0,
+            watermark_pages_idx: 0,
+            watermark_vis_idx: 0,
 
             show_bates_dialog: false,
             bates_prefix: "DOC".into(),
             bates_start: 1,
             bates_digits: 6,
+            bates_position_idx: 0,
 
             show_header_footer_dialog: false,
             hf_config: HeaderFooterConfig::default(),
@@ -1059,6 +1100,14 @@ impl Default for RavPdfApp {
 
             show_optimize_dialog: false,
             optimization_stats: None,
+            opt_use_objstm: false,
+            opt_consolidate_dups: false,
+            opt_discard_tags: false,
+            opt_discard_comments: false,
+            opt_discard_form_data: false,
+            opt_discard_thumbnails: false,
+            opt_downsample_enabled: false,
+            opt_target_dpi: 150.0,
             show_space_audit_dialog: false,
             space_audit: None,
 
@@ -1108,6 +1157,11 @@ impl Default for RavPdfApp {
 
             show_comments_summary_dialog: false,
             comments_list: Vec::new(),
+            comments_filter_author: String::new(),
+            comments_filter_status: String::new(),
+            comments_sort_idx: 0,
+            comments_reply_target: None,
+            comments_reply_text: String::new(),
             show_merge_comments_dialog: false,
 
             show_measure_scale_dialog: false,
@@ -1183,6 +1237,7 @@ impl Default for RavPdfApp {
             standards_remove_js: true,
             standards_remove_enc: true,
             standards_convert_cmyk: false,
+            standards_with_pdfua: false,
             standards_validation_report: None,
 
             show_text_editor_dialog: false,
@@ -1932,11 +1987,12 @@ impl RavPdfApp {
 
         let search_matches = if let Some(tab) = self.active_tab() {
             if !self.search_query.trim().is_empty() {
-                search_document(
+                search_document_with_options(
                     &tab.doc,
                     &self.search_query,
                     self.search_is_regex,
                     self.search_case_sensitive,
+                    self.search_whole_word,
                 )
                 .ok()
             } else {
@@ -4448,6 +4504,13 @@ impl RavPdfApp {
 
                 ui.separator();
                 ui.checkbox(&mut self.search_replace_mode, "Replace Mode");
+                if ui
+                    .button("Advanced...")
+                    .on_hover_text("Search bookmarks/comments/forms, proximity, folder, or full-text index (FR-34)")
+                    .clicked()
+                {
+                    self.show_advanced_search_dialog = true;
+                }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
@@ -9122,17 +9185,99 @@ impl RavPdfApp {
                         ui.label("Opacity (0.05 - 1.0):");
                         ui.add(egui::Slider::new(&mut self.watermark_opacity, 0.05..=1.0));
                     });
+                    ui.horizontal(|ui| {
+                        ui.label("Layer:");
+                        egui::ComboBox::from_id_salt("wm_layer")
+                            .selected_text(if self.watermark_layer_idx == 1 {
+                                "Behind Page"
+                            } else {
+                                "In Front"
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.watermark_layer_idx, 0, "In Front");
+                                ui.selectable_value(
+                                    &mut self.watermark_layer_idx,
+                                    1,
+                                    "Behind Page",
+                                );
+                            });
+                        ui.label("Pages:");
+                        egui::ComboBox::from_id_salt("wm_pages")
+                            .selected_text(match self.watermark_pages_idx {
+                                1 => "Odd Only",
+                                2 => "Even Only",
+                                _ => "All Pages",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.watermark_pages_idx, 0, "All Pages");
+                                ui.selectable_value(&mut self.watermark_pages_idx, 1, "Odd Only");
+                                ui.selectable_value(&mut self.watermark_pages_idx, 2, "Even Only");
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Visibility:");
+                        egui::ComboBox::from_id_salt("wm_vis")
+                            .selected_text(match self.watermark_vis_idx {
+                                1 => "Print Only",
+                                2 => "Screen Only",
+                                _ => "Screen & Print",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.watermark_vis_idx,
+                                    0,
+                                    "Screen & Print",
+                                );
+                                ui.selectable_value(&mut self.watermark_vis_idx, 1, "Print Only");
+                                ui.selectable_value(&mut self.watermark_vis_idx, 2, "Screen Only");
+                            });
+                    });
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if ui.button("Apply Watermark").clicked() {
-                            let text = self.watermark_text.clone();
-                            let opacity = self.watermark_opacity;
+                            let opts = TextWatermarkOptions {
+                                text: self.watermark_text.clone(),
+                                opacity: self.watermark_opacity,
+                                angle_degrees: 45.0,
+                                font_size: 54.0,
+                                position: WatermarkPosition::Center,
+                                layer: if self.watermark_layer_idx == 1 {
+                                    WatermarkLayer::Behind
+                                } else {
+                                    WatermarkLayer::InFront
+                                },
+                                pages: match self.watermark_pages_idx {
+                                    1 => PageSelection::Odd,
+                                    2 => PageSelection::Even,
+                                    _ => PageSelection::All,
+                                },
+                                appear_on_screen: self.watermark_vis_idx != 1,
+                                appear_when_printed: self.watermark_vis_idx != 2,
+                                ..Default::default()
+                            };
                             if let Some(tab) = self.active_tab_mut() {
-                                let _ =
-                                    apply_text_watermark(&mut tab.doc, &text, opacity, 45.0, 54.0);
-                                tab.is_modified = true;
-                                tab.invalidate_render();
-                                self.status_message = "Applied watermark to document".into();
+                                match apply_text_watermark_with_options(&mut tab.doc, &opts) {
+                                    Ok(count) => {
+                                        tab.is_modified = true;
+                                        tab.invalidate_render();
+                                        self.status_message =
+                                            format!("Applied watermark to {} page(s)", count);
+                                    }
+                                    Err(e) => {
+                                        self.status_message = format!("Watermark error: {}", e);
+                                    }
+                                }
+                            }
+                            close = true;
+                        }
+                        if ui.button("Remove Existing").clicked() {
+                            if let Some(tab) = self.active_tab_mut() {
+                                if let Ok(removed) = remove_watermarks(&mut tab.doc) {
+                                    tab.is_modified = removed > 0;
+                                    tab.invalidate_render();
+                                    self.status_message =
+                                        format!("Removed {} watermark stream(s)", removed);
+                                }
                             }
                             close = true;
                         }
@@ -9166,18 +9311,63 @@ impl RavPdfApp {
                         ui.label("Digit Count:");
                         ui.add(egui::Slider::new(&mut self.bates_digits, 3..=10));
                     });
+                    ui.horizontal(|ui| {
+                        ui.label("Position:");
+                        egui::ComboBox::from_id_salt("bates_pos")
+                            .selected_text(match self.bates_position_idx {
+                                1 => "Bottom Center",
+                                2 => "Bottom Left",
+                                3 => "Top Right",
+                                4 => "Top Center",
+                                5 => "Top Left",
+                                _ => "Bottom Right",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.bates_position_idx,
+                                    0,
+                                    "Bottom Right",
+                                );
+                                ui.selectable_value(
+                                    &mut self.bates_position_idx,
+                                    1,
+                                    "Bottom Center",
+                                );
+                                ui.selectable_value(&mut self.bates_position_idx, 2, "Bottom Left");
+                                ui.selectable_value(&mut self.bates_position_idx, 3, "Top Right");
+                                ui.selectable_value(&mut self.bates_position_idx, 4, "Top Center");
+                                ui.selectable_value(&mut self.bates_position_idx, 5, "Top Left");
+                            });
+                    });
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if ui.button("Apply Bates Numbering").clicked() {
-                            let prefix = self.bates_prefix.clone();
-                            let start = self.bates_start;
-                            let digits = self.bates_digits;
+                            let opts = BatesOptions {
+                                prefix: self.bates_prefix.clone(),
+                                start_num: self.bates_start,
+                                digits: self.bates_digits,
+                                position: match self.bates_position_idx {
+                                    1 => BatesPosition::BottomCenter,
+                                    2 => BatesPosition::BottomLeft,
+                                    3 => BatesPosition::TopRight,
+                                    4 => BatesPosition::TopCenter,
+                                    5 => BatesPosition::TopLeft,
+                                    _ => BatesPosition::BottomRight,
+                                },
+                                ..Default::default()
+                            };
                             if let Some(tab) = self.active_tab_mut() {
-                                let _ =
-                                    apply_bates_numbering(&mut tab.doc, &prefix, start, digits, "");
-                                tab.is_modified = true;
-                                tab.invalidate_render();
-                                self.status_message = "Applied Bates numbering".into();
+                                match apply_bates_numbering_with_options(&mut tab.doc, &opts) {
+                                    Ok(next) => {
+                                        tab.is_modified = true;
+                                        tab.invalidate_render();
+                                        self.status_message =
+                                            format!("Applied Bates numbering (next: {})", next);
+                                    }
+                                    Err(e) => {
+                                        self.status_message = format!("Bates error: {}", e);
+                                    }
+                                }
                             }
                             close = true;
                         }
@@ -9876,22 +10066,40 @@ impl RavPdfApp {
             }
         }
 
-        // 10. PDF Optimizer / Reduce File Size Dialog (FR-25.1)
+        // 10. PDF Optimizer / Reduce File Size Dialog (FR-25.1 - FR-25.11)
         if self.show_optimize_dialog {
             let mut close = false;
             let mut apply = false;
+            let mut save_as = false;
             egui::Window::new("Reduce File Size & Optimize")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label("Optimizes document streams using Flate compression and removes orphaned objects.");
+                    ui.label("Optimizes document streams, images, duplicate resources, and unused PDF objects.");
                     ui.add_space(6.0);
 
                     if let Some(tab) = self.active_tab() {
                         let cur_len = tab.doc.to_bytes().map(|b| b.len()).unwrap_or(0);
                         ui.label(format!("Current File Size: {:.1} KB ({} bytes)", cur_len as f64 / 1024.0, cur_len));
                     }
+
+                    ui.group(|ui| {
+                        ui.checkbox(&mut self.opt_downsample_enabled, "Downsample images (Bilinear, 8-bpc)");
+                        if self.opt_downsample_enabled {
+                            ui.horizontal(|ui| {
+                                ui.label("Target DPI:");
+                                ui.add(egui::DragValue::new(&mut self.opt_target_dpi).range(72.0..=600.0));
+                            });
+                        }
+                        ui.checkbox(&mut self.opt_consolidate_dups, "Consolidate duplicate streams");
+                        ui.checkbox(&mut self.opt_use_objstm, "Use PDF 1.5+ /ObjStm & /XRef streams (Save As)");
+                        ui.separator();
+                        ui.checkbox(&mut self.opt_discard_thumbnails, "Discard page thumbnails");
+                        ui.checkbox(&mut self.opt_discard_tags, "Discard structure tags");
+                        ui.checkbox(&mut self.opt_discard_comments, "Discard comments/markup");
+                        ui.checkbox(&mut self.opt_discard_form_data, "Discard form field values");
+                    });
 
                     if let Some(ref stats) = self.optimization_stats {
                         ui.separator();
@@ -9905,6 +10113,12 @@ impl RavPdfApp {
                         )).strong().color(Color32::from_rgb(46, 160, 67)));
                         ui.label(format!("Streams Compressed: {}", stats.streams_compressed));
                         ui.label(format!("Orphaned Objects Discarded: {}", stats.objects_removed));
+                        if stats.images_downsampled > 0 {
+                            ui.label(format!("Images Downsampled: {}", stats.images_downsampled));
+                        }
+                        if stats.duplicates_consolidated > 0 {
+                            ui.label(format!("Duplicates Consolidated: {}", stats.duplicates_consolidated));
+                        }
                     }
 
                     ui.add_space(10.0);
@@ -9914,10 +10128,20 @@ impl RavPdfApp {
                                 "{} Optimize Document",
                                 egui_phosphor::regular::LIGHTNING
                             ))
-                            .on_hover_text("Compress streams and remove unused PDF objects")
+                            .on_hover_text("Apply selected optimizations to open document")
                             .clicked()
                         {
                             apply = true;
+                        }
+                        if ui
+                            .button(format!(
+                                "{} Save Optimized As...",
+                                egui_phosphor::regular::FLOPPY_DISK
+                            ))
+                            .on_hover_text("Optimize and write to disk (including /ObjStm & /XRef streams)")
+                            .clicked()
+                        {
+                            save_as = true;
                         }
                         if ui
                             .button(format!("{} Close", egui_phosphor::regular::X))
@@ -9929,9 +10153,40 @@ impl RavPdfApp {
                     });
                 });
 
+            let opts = OptimizationOptions {
+                images: if self.opt_downsample_enabled {
+                    ImageOptimizationOptions {
+                        target_dpi: self.opt_target_dpi,
+                        threshold_dpi: self.opt_target_dpi * 1.25,
+                        method: DownsampleMethod::Bilinear,
+                        recompress_flate: true,
+                    }
+                } else {
+                    ImageOptimizationOptions::default()
+                },
+                flatten_transparency: None,
+                discard_objects: DiscardObjectsOptions {
+                    remove_thumbnails: self.opt_discard_thumbnails,
+                    remove_document_tags: self.opt_discard_tags,
+                    ..Default::default()
+                },
+                discard_user_data: DiscardUserDataOptions {
+                    remove_comments: self.opt_discard_comments,
+                    remove_form_data: self.opt_discard_form_data,
+                    remove_unreferenced_objects: true,
+                    ..Default::default()
+                },
+                clean_up: CleanUpOptions {
+                    compress_streams: true,
+                    consolidate_duplicate_resources: self.opt_consolidate_dups,
+                    use_object_streams: self.opt_use_objstm,
+                    ..Default::default()
+                },
+            };
+
             if apply {
                 if let Some(tab) = self.active_tab_mut() {
-                    match optimize_document(&mut tab.doc) {
+                    match optimize_document_with_options(&mut tab.doc, &opts) {
                         Ok(stats) => {
                             tab.is_modified = true;
                             tab.invalidate_render();
@@ -9943,6 +10198,34 @@ impl RavPdfApp {
                         }
                         Err(e) => {
                             self.status_message = format!("Optimization error: {}", e);
+                        }
+                    }
+                }
+            }
+            if save_as {
+                if let Some(dest) = rfd::FileDialog::new()
+                    .add_filter("PDF Document", &["pdf"])
+                    .save_file()
+                {
+                    if let Some(tab) = self.active_tab_mut() {
+                        match optimize_document_to_bytes(&mut tab.doc, &opts).and_then(
+                            |(bytes, stats)| {
+                                std::fs::write(&dest, bytes)?;
+                                Ok(stats)
+                            },
+                        ) {
+                            Ok(stats) => {
+                                tab.invalidate_render();
+                                self.status_message = format!(
+                                    "Saved optimized PDF ({:.1}% reduction) to {}",
+                                    stats.reduction_percent(),
+                                    dest.display()
+                                );
+                                self.optimization_stats = Some(stats);
+                            }
+                            Err(e) => {
+                                self.status_message = format!("Optimization save error: {}", e);
+                            }
                         }
                     }
                 }
@@ -11943,17 +12226,56 @@ impl RavPdfApp {
             let mut close = false;
             let mut do_csv = false;
 
+            let mut status_update: Option<(ravpdf_core::object::ObjectId, ReviewStatus)> = None;
+            let mut reply_submit: Option<(ravpdf_core::object::ObjectId, String)> = None;
             egui::Window::new("Comments & Review Summary")
                 .collapsible(false)
                 .resizable(true)
-                .default_size([600.0, 420.0])
+                .default_size([620.0, 480.0])
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
                     ui.label("Review markup, sticky notes, annotations, and reviewer comments in document.");
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Author:");
+                        ui.add(egui::TextEdit::singleline(&mut self.comments_filter_author).desired_width(100.0));
+                        ui.label("Status:");
+                        ui.add(egui::TextEdit::singleline(&mut self.comments_filter_status).desired_width(90.0));
+                        ui.label("Sort:");
+                        egui::ComboBox::from_id_salt("comments_sort_key")
+                            .selected_text(match self.comments_sort_idx {
+                                1 => "Date",
+                                2 => "Author",
+                                3 => "Type",
+                                _ => "Page",
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut self.comments_sort_idx, 0, "Page");
+                                ui.selectable_value(&mut self.comments_sort_idx, 1, "Date");
+                                ui.selectable_value(&mut self.comments_sort_idx, 2, "Author");
+                                ui.selectable_value(&mut self.comments_sort_idx, 3, "Type");
+                            });
+                    });
+                    ui.add_space(4.0);
+
+                    let filter = CommentFilter {
+                        author: (!self.comments_filter_author.trim().is_empty())
+                            .then(|| self.comments_filter_author.trim().to_string()),
+                        status: (!self.comments_filter_status.trim().is_empty())
+                            .then(|| self.comments_filter_status.trim().to_string()),
+                        ..Default::default()
+                    };
+                    let mut visible = filter_comments(&self.comments_list, &filter);
+                    let sort_key = match self.comments_sort_idx {
+                        1 => CommentSortKey::Date,
+                        2 => CommentSortKey::Author,
+                        3 => CommentSortKey::Type,
+                        _ => CommentSortKey::Page,
+                    };
+                    sort_comments(&mut visible, sort_key, true);
 
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("Total Comments: {}", self.comments_list.len())).strong());
+                        ui.label(RichText::new(format!("Showing {} of {} Comments", visible.len(), self.comments_list.len())).strong());
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
                                 .button(format!(
@@ -11969,14 +12291,14 @@ impl RavPdfApp {
                     });
                     ui.separator();
 
-                    if self.comments_list.is_empty() {
+                    if visible.is_empty() {
                         ui.vertical_centered(|ui| {
                             ui.add_space(20.0);
-                            ui.weak("No annotations or comments found in current document.");
+                            ui.weak("No matching annotations or comments found.");
                         });
                     } else {
                         ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                            for (idx, c) in self.comments_list.iter().enumerate() {
+                            for (idx, c) in visible.iter().enumerate() {
                                 egui::Frame::none()
                                     .fill(Color32::from_rgb(22, 28, 38))
                                     .stroke(Stroke::new(1.0_f32, Color32::from_gray(60)))
@@ -11984,8 +12306,14 @@ impl RavPdfApp {
                                     .inner_margin(egui::Margin::same(8.0))
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
+                                            if c.in_reply_to.is_some() {
+                                                ui.label(RichText::new("↳ Reply").color(Color32::from_rgb(160, 174, 192)).size(11.0));
+                                            }
                                             ui.label(RichText::new(format!("#{}. Page {}", idx + 1, c.page_index + 1)).strong());
                                             ui.label(RichText::new(format!("Type: {}", c.comment_type)).color(Color32::from_rgb(66, 153, 225)).size(11.0));
+                                            if let Some(ref st) = c.status {
+                                                ui.label(RichText::new(format!("[{}]", st)).color(Color32::from_rgb(46, 204, 113)).size(11.0));
+                                            }
                                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                 ui.label(RichText::new(&c.author).italics().size(11.0));
                                             });
@@ -11993,6 +12321,44 @@ impl RavPdfApp {
                                         if !c.contents.is_empty() {
                                             ui.add_space(2.0);
                                             ui.label(&c.contents);
+                                        }
+                                        if let Some(annot_id) = c.id {
+                                            ui.horizontal(|ui| {
+                                                if ui.small_button("Reply").clicked() {
+                                                    self.comments_reply_target = Some(annot_id);
+                                                    self.comments_reply_text.clear();
+                                                }
+                                                if ui.small_button("Resolve").clicked() {
+                                                    status_update = Some((annot_id, ReviewStatus::Resolved));
+                                                }
+                                                if ui.small_button("Accept").clicked() {
+                                                    status_update = Some((annot_id, ReviewStatus::Accepted));
+                                                }
+                                                if ui.small_button("Reject").clicked() {
+                                                    status_update = Some((annot_id, ReviewStatus::Rejected));
+                                                }
+                                            });
+                                            if self.comments_reply_target == Some(annot_id) {
+                                                ui.horizontal(|ui| {
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(&mut self.comments_reply_text)
+                                                            .desired_width(260.0)
+                                                            .hint_text("Write threaded reply..."),
+                                                    );
+                                                    if ui.small_button("Send").clicked()
+                                                        && !self.comments_reply_text.trim().is_empty()
+                                                    {
+                                                        reply_submit = Some((
+                                                            annot_id,
+                                                            self.comments_reply_text.trim().to_string(),
+                                                        ));
+                                                    }
+                                                    if ui.small_button("Cancel").clicked() {
+                                                        self.comments_reply_target = None;
+                                                        self.comments_reply_text.clear();
+                                                    }
+                                                });
+                                            }
                                         }
                                     });
                                 ui.add_space(4.0);
@@ -12010,6 +12376,32 @@ impl RavPdfApp {
                     }
                 });
 
+            if let Some((parent_id, text)) = reply_submit {
+                if let Some(tab) = self.active_tab_mut() {
+                    match reply_to_comment(&mut tab.doc, parent_id, "Reviewer", &text) {
+                        Ok(_) => {
+                            tab.is_modified = true;
+                            self.comments_list =
+                                get_document_comments(&tab.doc).unwrap_or_default();
+                            self.comments_reply_target = None;
+                            self.comments_reply_text.clear();
+                            self.status_message = "Added threaded comment reply".into();
+                        }
+                        Err(e) => {
+                            self.status_message = format!("Reply error: {}", e);
+                        }
+                    }
+                }
+            }
+            if let Some((annot_id, st)) = status_update {
+                if let Some(tab) = self.active_tab_mut() {
+                    if let Ok(()) = set_comment_status(&mut tab.doc, annot_id, st) {
+                        tab.is_modified = true;
+                        self.comments_list = get_document_comments(&tab.doc).unwrap_or_default();
+                    }
+                }
+            }
+
             if do_csv {
                 if let Some(dest) = rfd::FileDialog::new()
                     .add_filter("CSV File", &["csv"])
@@ -12026,6 +12418,227 @@ impl RavPdfApp {
 
             if close {
                 self.show_comments_summary_dialog = false;
+            }
+        }
+
+        // 19b. Advanced Search & Full-Text Index Dialog (FR-34.3 - FR-34.6)
+        if self.show_advanced_search_dialog {
+            let mut close = false;
+            let mut run_all_sources = false;
+            let mut run_proximity = false;
+            let mut run_folder = false;
+            let mut run_build_index = false;
+            let mut run_query_index = false;
+            let mut jump_to_page: Option<usize> = None;
+
+            egui::Window::new("Advanced Search & Index")
+                .collapsible(false)
+                .resizable(true)
+                .default_size([560.0, 420.0])
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Query:");
+                        ui.add(egui::TextEdit::singleline(&mut self.search_query).desired_width(240.0));
+                        ui.checkbox(&mut self.search_case_sensitive, "Case");
+                        ui.checkbox(&mut self.search_whole_word, "Word");
+                        ui.checkbox(&mut self.search_is_regex, "Regex");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.adv_search_mode_idx, 0, "All Sources");
+                        ui.selectable_value(&mut self.adv_search_mode_idx, 1, "Proximity");
+                        ui.selectable_value(&mut self.adv_search_mode_idx, 2, "Folder / Index");
+                    });
+                    ui.separator();
+
+                    match self.adv_search_mode_idx {
+                        0 => {
+                            ui.label("Searches page text, bookmarks, comments/annotations, and form field values.");
+                            if ui.button("Search Active Document (All Sources)").clicked() {
+                                run_all_sources = true;
+                            }
+                        }
+                        1 => {
+                            ui.horizontal(|ui| {
+                                ui.label("Near Term:");
+                                ui.text_edit_singleline(&mut self.adv_search_proximity_term);
+                                ui.label("Max Words:");
+                                ui.add(egui::DragValue::new(&mut self.adv_search_max_distance).range(1..=100));
+                            });
+                            if ui.button("Run Proximity Search").clicked() {
+                                run_proximity = true;
+                            }
+                        }
+                        _ => {
+                            ui.checkbox(&mut self.adv_search_folder_recursive, "Include subdirectories");
+                            ui.horizontal(|ui| {
+                                if ui.button("Search Folder...").clicked() {
+                                    run_folder = true;
+                                }
+                                if ui.button("Build Index JSON...").clicked() {
+                                    run_build_index = true;
+                                }
+                                if ui.button("Query Index JSON...").clicked() {
+                                    run_query_index = true;
+                                }
+                            });
+                        }
+                    }
+
+                    ui.separator();
+                    ui.label(RichText::new(format!("Results ({})", self.adv_search_results.len())).strong());
+                    ScrollArea::vertical().max_height(210.0).show(ui, |ui| {
+                        for (label, page_opt, snippet) in &self.adv_search_results {
+                            ui.horizontal(|ui| {
+                                if let Some(pg) = page_opt {
+                                    if ui.small_button(format!("P{}", pg + 1)).clicked() {
+                                        jump_to_page = Some(*pg);
+                                    }
+                                }
+                                ui.label(RichText::new(label).strong().size(11.0));
+                                ui.label(snippet);
+                            });
+                        }
+                    });
+                    ui.add_space(6.0);
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+
+            if let Some(pg) = jump_to_page {
+                self.record_page_navigation(pg);
+            }
+            if run_all_sources && !self.search_query.trim().is_empty() {
+                if let Some(tab) = self.active_tab() {
+                    match search_document_all_sources(
+                        &tab.doc,
+                        &self.search_query,
+                        self.search_is_regex,
+                        self.search_case_sensitive,
+                        self.search_whole_word,
+                    ) {
+                        Ok(hits) => {
+                            self.adv_search_results = hits
+                                .into_iter()
+                                .map(|h| {
+                                    (
+                                        format!("{:?}: {}", h.source, h.label),
+                                        h.page_index,
+                                        h.context_snippet,
+                                    )
+                                })
+                                .collect();
+                        }
+                        Err(e) => self.status_message = format!("Search error: {}", e),
+                    }
+                }
+            }
+            if run_proximity
+                && !self.search_query.trim().is_empty()
+                && !self.adv_search_proximity_term.trim().is_empty()
+            {
+                if let Some(tab) = self.active_tab() {
+                    match search_proximity(
+                        &tab.doc,
+                        &self.search_query,
+                        &self.adv_search_proximity_term,
+                        self.adv_search_max_distance,
+                        self.search_case_sensitive,
+                    ) {
+                        Ok(hits) => {
+                            self.adv_search_results = hits
+                                .into_iter()
+                                .map(|h| {
+                                    (
+                                        format!("dist {}", h.word_distance),
+                                        Some(h.page_index),
+                                        h.context_snippet,
+                                    )
+                                })
+                                .collect();
+                        }
+                        Err(e) => self.status_message = format!("Proximity error: {}", e),
+                    }
+                }
+            }
+            if run_folder && !self.search_query.trim().is_empty() {
+                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                    match search_folder(
+                        &folder,
+                        self.adv_search_folder_recursive,
+                        &self.search_query,
+                        self.search_is_regex,
+                        self.search_case_sensitive,
+                        self.search_whole_word,
+                    ) {
+                        Ok(hits) => {
+                            self.adv_search_results = hits
+                                .into_iter()
+                                .map(|h| {
+                                    (
+                                        h.path
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_default(),
+                                        Some(h.match_info.page_index),
+                                        h.match_info.context_snippet,
+                                    )
+                                })
+                                .collect();
+                        }
+                        Err(e) => self.status_message = format!("Folder search error: {}", e),
+                    }
+                }
+            }
+            if run_build_index {
+                if let (Some(folder), Some(dest)) = (
+                    rfd::FileDialog::new().pick_folder(),
+                    rfd::FileDialog::new()
+                        .add_filter("JSON", &["json"])
+                        .save_file(),
+                ) {
+                    match build_folder_index(&folder, self.adv_search_folder_recursive).and_then(
+                        |idx| {
+                            let json = idx.to_json()?;
+                            std::fs::write(&dest, json)?;
+                            Ok((idx.documents.len(), idx.postings.len()))
+                        },
+                    ) {
+                        Ok((docs, terms)) => {
+                            self.status_message = format!(
+                                "Built index ({} PDFs, {} terms) -> {}",
+                                docs,
+                                terms,
+                                dest.display()
+                            );
+                        }
+                        Err(e) => self.status_message = format!("Index build error: {}", e),
+                    }
+                }
+            }
+            if run_query_index && !self.search_query.trim().is_empty() {
+                if let Some(idx_path) = rfd::FileDialog::new()
+                    .add_filter("JSON", &["json"])
+                    .pick_file()
+                {
+                    match std::fs::read_to_string(&idx_path)
+                        .map_err(ravpdf_core::error::PdfError::Io)
+                        .and_then(|j| FullTextIndex::from_json(&j))
+                    {
+                        Ok(idx) => {
+                            self.adv_search_results = idx
+                                .search(&self.search_query)
+                                .into_iter()
+                                .map(|h| (h.doc_id, Some(h.page_index), "Indexed match".into()))
+                                .collect();
+                        }
+                        Err(e) => self.status_message = format!("Index query error: {}", e),
+                    }
+                }
+            }
+            if close {
+                self.show_advanced_search_dialog = false;
             }
         }
 
@@ -14583,6 +15196,10 @@ impl RavPdfApp {
                             &mut self.standards_convert_cmyk,
                             "Convert all colors to CMYK (mandatory for PDF/X-1a)",
                         );
+                        ui.checkbox(
+                            &mut self.standards_with_pdfua,
+                            "Enforce simultaneous PDF/A + PDF/UA-1 compliance (FR-22.7)",
+                        );
                     });
 
                     ui.add_space(6.0);
@@ -14673,7 +15290,11 @@ impl RavPdfApp {
 
             if execute_validate {
                 if let Some(tab) = self.active_tab() {
-                    let rep = validate_standard_compliance(&tab.doc, std_enum);
+                    let rep = if self.standards_with_pdfua && std_enum.is_pdf_a() {
+                        validate_pdfa_and_pdfua(&tab.doc, std_enum)
+                    } else {
+                        validate_standard_compliance(&tab.doc, std_enum)
+                    };
                     self.standards_validation_report = Some(rep);
                 }
             }
@@ -14702,11 +15323,26 @@ impl RavPdfApp {
                     embed_output_intent: true,
                     embed_xmp_metadata: true,
                 };
+                let use_dual = self.standards_with_pdfua && std_enum.is_pdf_a();
                 let result = if let Some(tab) = self.active_tab_mut() {
-                    match convert_to_standard(&mut tab.doc, &cfg) {
+                    let conv_res = if use_dual {
+                        convert_to_pdfa_and_pdfua(
+                            &mut tab.doc,
+                            &cfg,
+                            "Accessible Document",
+                            "en-US",
+                        )
+                    } else {
+                        convert_to_standard(&mut tab.doc, &cfg)
+                    };
+                    match conv_res {
                         Ok(rep) => {
                             tab.is_modified = true;
-                            let val = validate_standard_compliance(&tab.doc, std_enum);
+                            let val = if use_dual {
+                                validate_pdfa_and_pdfua(&tab.doc, std_enum)
+                            } else {
+                                validate_standard_compliance(&tab.doc, std_enum)
+                            };
                             Ok((rep.actions_applied.len(), val))
                         }
                         Err(e) => Err(e.to_string()),
