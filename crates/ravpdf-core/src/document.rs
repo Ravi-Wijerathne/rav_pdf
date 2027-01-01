@@ -9,6 +9,7 @@ use crate::writer::PdfWriter;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Standard ISO paper dimensions in points (1 point = 1/72 inch).
 pub mod paper_sizes {
@@ -41,8 +42,9 @@ pub struct PdfDocument {
     pub info_id: Option<ObjectId>,
     pub objects: BTreeMap<ObjectId, Object>,
     pub trailer: PdfDictionary,
-    /// Verbatim byte buffer of the opened PDF (for incremental saves conforming to DR-02.5 / NFR-03.5)
-    pub original_bytes: Option<Vec<u8>>,
+    /// Verbatim byte buffer of the opened PDF shared via `Arc` so cloning `PdfDocument`
+    /// (e.g. copy-on-write edits) does not duplicate multi-megabyte file buffers (DR-02.5 / NFR-03.5).
+    pub original_bytes: Option<Arc<[u8]>>,
     /// Byte offset of the previous startxref in `original_bytes`
     pub prev_startxref: Option<usize>,
     /// Set of ObjectIds modified or created since the document was loaded
@@ -174,7 +176,7 @@ impl PdfDocument {
             info_id,
             objects,
             trailer,
-            original_bytes: Some(pdf_data.to_vec()),
+            original_bytes: Some(Arc::from(pdf_data)),
             prev_startxref: Some(startxref_offset),
             dirty_objects: BTreeSet::new(),
         })
@@ -287,6 +289,12 @@ impl PdfDocument {
     /// Retrieves structured information for the page at 0-based `index`.
     pub fn get_page(&self, index: usize) -> Option<Page> {
         let page_ids = self.page_ids();
+        self.get_page_from_ids(&page_ids, index)
+    }
+
+    /// Retrieves structured page information using a precomputed `page_ids` slice,
+    /// avoiding O(N^2) `/Pages` tree walks when iterating through all pages (NFR-01.7, NFR-01.9).
+    pub fn get_page_from_ids(&self, page_ids: &[ObjectId], index: usize) -> Option<Page> {
         let page_id = *page_ids.get(index)?;
         let page_dict = self.get_object(page_id)?.as_dict()?;
 
@@ -431,10 +439,14 @@ impl PdfDocument {
         let page = self.get_page(index).ok_or_else(|| {
             PdfError::InvalidStructure(format!("Page index {} out of bounds", index))
         })?;
+        self.get_page_content_for_page(&page)
+    }
 
+    /// Extracts and decodes the concatenated content stream for an already-resolved [`Page`].
+    pub fn get_page_content_for_page(&self, page: &Page) -> Result<Vec<u8>> {
         let mut full_content = Vec::new();
 
-        for content_id in page.contents_ids {
+        for &content_id in &page.contents_ids {
             if let Some(obj) = self.get_object(content_id) {
                 if let Some(stream) = obj.as_stream() {
                     let decoded = stream.decode()?;
@@ -593,7 +605,7 @@ impl PdfDocument {
         let (_, new_trailer) = parser.parse_xref_and_trailer(new_startxref)?;
         self.prev_startxref = Some(new_startxref);
         self.trailer = new_trailer;
-        self.original_bytes = Some(updated_bytes.clone());
+        self.original_bytes = Some(Arc::from(updated_bytes.as_slice()));
         self.dirty_objects.clear();
 
         Ok(updated_bytes)

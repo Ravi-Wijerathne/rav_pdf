@@ -77,21 +77,30 @@ impl FullTextIndex {
         Self::default()
     }
 
-    /// Indexes all extracted text pages from `doc` under `doc_id`.
+    /// Indexes all extracted text pages from `doc` under `doc_id` in parallel using Rayon (FR-34.6, NFR-01.9).
     pub fn add_document(&mut self, doc_id: impl Into<String>, doc: &PdfDocument) -> Result<()> {
+        use rayon::prelude::*;
+
         let doc_idx = self.documents.len();
         self.documents.push(doc_id.into());
-        for page_idx in 0..doc.page_count() {
-            let text = extract_page_text(doc, page_idx)?;
-            let mut seen_terms = BTreeSet::new();
-            for (word, _, _) in tokenize_words(&text) {
-                let norm = word.to_lowercase();
-                if seen_terms.insert(norm.clone()) {
-                    self.postings
-                        .entry(norm)
-                        .or_default()
-                        .push((doc_idx, page_idx));
+        let page_ids = doc.page_ids();
+        let page_terms: Vec<(usize, BTreeSet<String>)> = (0..page_ids.len())
+            .into_par_iter()
+            .filter_map(|page_idx| {
+                let text = extract_page_text_with_ids(doc, &page_ids, page_idx).ok()?;
+                let mut seen_terms = BTreeSet::new();
+                for (word, _, _) in tokenize_words(&text) {
+                    seen_terms.insert(word.to_lowercase());
                 }
+                Some((page_idx, seen_terms))
+            })
+            .collect();
+        for (page_idx, terms) in page_terms {
+            for norm in terms {
+                self.postings
+                    .entry(norm)
+                    .or_default()
+                    .push((doc_idx, page_idx));
             }
         }
         Ok(())
@@ -145,16 +154,25 @@ impl FullTextIndex {
 
 /// Extracts all legible text from a single page's content stream.
 pub fn extract_page_text(doc: &PdfDocument, page_index: usize) -> Result<String> {
-    let content_bytes = doc.get_page_content(page_index).unwrap_or_default();
+    let page_ids = doc.page_ids();
+    extract_page_text_with_ids(doc, &page_ids, page_index)
+}
+
+/// Extracts text using a precomputed `page_ids` slice, avoiding O(N^2) `/Pages` tree walks (NFR-01.9).
+pub fn extract_page_text_with_ids(
+    doc: &PdfDocument,
+    page_ids: &[ravpdf_core::object::ObjectId],
+    page_index: usize,
+) -> Result<String> {
+    let Some(page) = doc.get_page_from_ids(page_ids, page_index) else {
+        return Ok(String::new());
+    };
+    let content_bytes = doc.get_page_content_for_page(&page).unwrap_or_default();
     if content_bytes.is_empty() {
         return Ok(String::new());
     }
 
-    let fonts = if let Some(page) = doc.get_page(page_index) {
-        FontEncodingInfo::load_page_fonts(doc, page.resources.as_ref())
-    } else {
-        std::collections::HashMap::new()
-    };
+    let fonts = FontEncodingInfo::load_page_fonts(doc, page.resources.as_ref());
 
     let mut lexer = Lexer::new(&content_bytes);
     let mut page_text = String::new();
@@ -243,13 +261,18 @@ pub fn extract_page_text(doc: &PdfDocument, page_index: usize) -> Result<String>
     Ok(page_text.trim().to_string())
 }
 
-/// Extracts all text across the entire document.
+/// Extracts all text across the entire document in parallel (NFR-01.9).
 pub fn extract_all_text(doc: &PdfDocument) -> Result<String> {
-    let mut full_doc_text = String::new();
-    let total_pages = doc.page_count();
+    use rayon::prelude::*;
 
-    for i in 0..total_pages {
-        let page_text = extract_page_text(doc, i)?;
+    let page_ids = doc.page_ids();
+    let pages: Vec<String> = (0..page_ids.len())
+        .into_par_iter()
+        .map(|i| extract_page_text_with_ids(doc, &page_ids, i).unwrap_or_default())
+        .collect();
+
+    let mut full_doc_text = String::new();
+    for page_text in pages {
         if !page_text.is_empty() {
             if !full_doc_text.is_empty() {
                 full_doc_text.push_str("\n\n--- Page Break ---\n\n");
@@ -316,8 +339,8 @@ pub fn build_search_regex(
         .map_err(|e| PdfError::ParseError(format!("Invalid search regex: {}", e)))
 }
 
-/// Searches for occurrences of a string or regular expression across all document pages,
-/// with optional whole-word matching (FR-34.1, FR-34.2).
+/// Searches for occurrences of a string or regular expression across all document pages
+/// in parallel using Rayon, with optional whole-word matching (FR-34.1, FR-34.2, NFR-01.9).
 pub fn search_document_with_options(
     doc: &PdfDocument,
     pattern: &str,
@@ -325,22 +348,29 @@ pub fn search_document_with_options(
     case_sensitive: bool,
     whole_word: bool,
 ) -> Result<Vec<SearchMatch>> {
-    let mut matches = Vec::new();
+    use rayon::prelude::*;
+
     let regex = build_search_regex(pattern, case_sensitive, whole_word, is_regex)?;
-    let total_pages = doc.page_count();
+    let page_ids = doc.page_ids();
 
-    for page_idx in 0..total_pages {
-        let text = extract_page_text(doc, page_idx)?;
-        for mat in regex.find_iter(&text) {
-            matches.push(SearchMatch {
-                page_index: page_idx,
-                match_text: mat.as_str().to_string(),
-                context_snippet: make_context_snippet(&text, mat.start(), mat.end()),
-            });
-        }
-    }
+    let per_page: Vec<Vec<SearchMatch>> = (0..page_ids.len())
+        .into_par_iter()
+        .map(|page_idx| {
+            let Ok(text) = extract_page_text_with_ids(doc, &page_ids, page_idx) else {
+                return Vec::new();
+            };
+            regex
+                .find_iter(&text)
+                .map(|mat| SearchMatch {
+                    page_index: page_idx,
+                    match_text: mat.as_str().to_string(),
+                    context_snippet: make_context_snippet(&text, mat.start(), mat.end()),
+                })
+                .collect()
+        })
+        .collect();
 
-    Ok(matches)
+    Ok(per_page.into_iter().flatten().collect())
 }
 
 /// Searches for occurrences of a string or regular expression across all document pages.

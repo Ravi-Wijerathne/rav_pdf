@@ -18,8 +18,15 @@
 //! - NFR-05.1 (Usability, modern UI conventions)
 
 mod i18n;
+mod jobs;
 mod prefs;
+mod render_worker;
 mod tab;
+mod theme;
+mod types;
+
+use theme::setup_custom_theme;
+use types::*;
 
 use eframe::egui::{
     self, Align, Align2, Button, Color32, FontId, Key, Layout, Pos2, Rect, RichText, ScrollArea,
@@ -40,7 +47,7 @@ use ravpdf_core::document::{paper_sizes, PdfDocument};
 use ravpdf_core::object::ObjectId;
 use ravpdf_core::outline::{add_bookmark, Bookmark};
 use ravpdf_crypto::{
-    create_signature_field, encrypt_document_with_algorithm, get_document_signatures,
+    create_signature_field, encrypt_document_with_algorithm,
     sign_pdf_document_advanced, DigitalId, DocMdpPermission, EncryptionAlgorithm, Permissions,
     SignatureStatus, SigningOptions,
 };
@@ -58,30 +65,29 @@ use ravpdf_edit::{
 };
 use ravpdf_forms::{
     add_form_field, apply_auto_detected_fields, apply_page_tab_order, auto_detect_form_fields,
-    delete_form_field, export_form_data, flatten_form, get_form_fields, get_page_form_fields,
+    delete_form_field, export_form_data, flatten_form, get_form_fields,
     import_form_data, set_form_field_value, update_form_field_properties, update_form_field_rect,
     BarcodeSymbology, FormDataFormat, FormField, FormFieldType, TabOrder,
 };
 use ravpdf_render::{pixmap_to_png, render_page, RenderOptions};
-use ravpdf_tools::perform_ocr_document;
 use ravpdf_tools::{
     add_3d_annotation, add_attachment, add_measurement_line_annotation, add_printer_marks,
     add_rich_media_annotation, apply_batch_redactions, apply_bates_numbering_with_options,
     apply_headers_and_footers, apply_ink_manager, apply_text_watermark_with_options,
-    audit_accessibility, audit_space_usage, batch_scan_to_pdf, build_folder_index, calculate_area,
+    audit_accessibility, audit_space_usage, batch_scan_to_pdf, calculate_area,
     calculate_distance, compare_documents, convert_document_colors, convert_to_pdfa_and_pdfua,
     convert_to_standard, create_pdf_from_rtf, create_portfolio, embed_output_intent,
-    execute_all_field_calculations, execute_batch, execute_preflight_fixup, execute_script,
+    execute_all_field_calculations, execute_preflight_fixup, execute_script,
     export_comments_to_csv, export_page_to_image, export_to_csv_table, export_to_html,
     export_to_plain_text, export_to_rtf, extract_all_text, filter_comments, find_and_replace,
     find_and_replace_page, fix_document_language, fix_document_title, fix_ensure_tagged_pdf,
     fix_tab_order_to_structure, flatten_document_transparency, generate_postscript,
-    generate_print_preview_layout, get_attachments, get_document_comments, get_document_inks,
+    generate_print_preview_layout, get_document_comments, get_document_inks,
     get_page_geospatial_viewports, get_portfolio, get_trap_presets, inspect_page_objects,
     is_linearized, is_portfolio, linearize_document, merge_reviewer_annotations,
     optimize_document_to_bytes, optimize_document_with_options, redact_pattern,
     remediate_all_automatic, remove_attachment, remove_watermarks, reply_to_comment, run_preflight,
-    sanitize_document, search_document_all_sources, search_document_with_options, search_folder,
+    sanitize_document, search_document_all_sources,
     search_proximity, set_comment_status, set_document_info, set_trap_presets, sort_comments,
     validate_pdfa_and_pdfua, validate_standard_compliance, AccessibilityReport,
     AccessibilityStatus, AreaUnit, BatchAction, BatchJob, BatchResult, BatesOptions, BatesPosition,
@@ -103,223 +109,6 @@ use ravpdf_tools::{
 use std::collections::HashSet;
 use std::path::PathBuf;
 use tab::DocumentTab;
-
-/// Action triggered on a page from the thumbnail sidebar (FR-01.2.3, FR-06).
-#[derive(Debug, Clone, Copy)]
-enum PageAction {
-    Select(usize),
-    Rotate(usize),
-    Delete(usize),
-    Duplicate(usize),
-    Crop(usize),
-    MoveUp(usize),
-    MoveDown(usize),
-    Extract(usize),
-}
-
-/// Action triggered on pages in Organize Pages grid mode (FR-06.1 - FR-06.11).
-#[derive(Debug, Clone, Copy)]
-enum OrganizeAction {
-    InsertBlank,
-    RotateCW,
-    RotateCCW,
-    Extract,
-    Duplicate,
-    Delete,
-    SingleRotate(usize, i64),
-    SingleDelete(usize),
-    MoveLeft(usize),
-    MoveRight(usize),
-}
-
-/// Parses 1-based page range string (e.g. "1-2, 3, 5-6") into 0-based index pairs (start, end) inclusive (FR-07.3).
-fn parse_page_ranges(input: &str, total_pages: usize) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
-    for part in input.split(',') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        if let Some((start_s, end_s)) = part.split_once('-') {
-            if let (Ok(s), Ok(e)) = (
-                start_s.trim().parse::<usize>(),
-                end_s.trim().parse::<usize>(),
-            ) {
-                if s >= 1 && e >= s && s <= total_pages {
-                    let end_bounded = e.min(total_pages);
-                    ranges.push((s - 1, end_bounded - 1));
-                }
-            }
-        } else if let Ok(p) = part.parse::<usize>() {
-            if p >= 1 && p <= total_pages {
-                ranges.push((p - 1, p - 1));
-            }
-        }
-    }
-    ranges
-}
-
-#[derive(Debug, PartialEq, Clone, Copy)]
-enum SidebarTab {
-    Thumbnails,
-    Bookmarks,
-    Destinations,
-    Annotations,
-    Layers,
-    Attachments,
-    Signatures,
-    Forms,
-    Properties,
-    Search,
-    Accessibility,
-}
-
-#[derive(Debug, PartialEq, Clone, Copy, Default)]
-pub enum GuiLanguage {
-    #[default]
-    English,
-    German,
-    French,
-    Spanish,
-    Japanese,
-    Chinese,
-    Arabic,
-}
-
-impl GuiLanguage {
-    /// Returns the BCP-47 locale identifier backing this language's Fluent bundle (NFR-09.2).
-    pub fn locale_tag(&self) -> &'static str {
-        match self {
-            GuiLanguage::English => "en-US",
-            GuiLanguage::German => "de",
-            GuiLanguage::French => "fr",
-            GuiLanguage::Spanish => "es",
-            GuiLanguage::Japanese => "ja",
-            GuiLanguage::Chinese => "zh-CN",
-            GuiLanguage::Arabic => "ar",
-        }
-    }
-
-    /// Returns whether this language uses right-to-left base direction (NFR-09.3).
-    pub fn is_rtl(&self) -> bool {
-        i18n::is_rtl_locale(self.locale_tag())
-    }
-
-    /// Looks up a localized UI string from the Project Fluent `.ftl` bundles (NFR-09.2, NFR-09.5).
-    /// Applies UAX #9 visual bidi reordering for RTL locales (NFR-09.3).
-    pub fn tr(&self, key: &str) -> String {
-        let s = i18n::translate(self.locale_tag(), key);
-        if self.is_rtl() {
-            i18n::reorder_bidi_visual(&s)
-        } else {
-            s
-        }
-    }
-}
-
-/// Category tabs for primary toolbar (EI-01.2, NFR-05.1).
-#[derive(Debug, PartialEq, Clone, Copy, Default)]
-pub enum ToolbarCategory {
-    #[default]
-    View,
-    Annotate,
-    Edit,
-    Forms,
-    Tools,
-}
-
-#[derive(Debug, PartialEq, Clone, Copy)]
-enum ActiveTool {
-    Select,
-    Hand,
-    Loupe,
-    MarqueeZoom,
-    StickyNote,
-    Highlight,
-    Underline,
-    Squiggly,
-    StrikeOut,
-    Rectangle,
-    Circle,
-    Line,
-    Polygon,
-    Polyline,
-    Pencil,
-    Eraser,
-    Text,
-    Typewriter,
-    Callout,
-    Link,
-    Redact,
-    MeasureDistance,
-    MeasureArea,
-    FormField(FormFieldType),
-}
-
-/// Page display layout mode conforming to FR-01.2.2 and FR-06.1.
-#[derive(Debug, PartialEq, Clone, Copy)]
-pub enum PageViewMode {
-    SinglePage,
-    ContinuousScroll,
-    TwoPageFacing,
-    TwoPageContinuous,
-    OrganizePages,
-}
-
-/// Represents an active or selected annotation on the canvas conforming to FR-08.3 and FR-09.12.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SelectedAnnotation {
-    pub id: ObjectId,
-    pub page_index: usize,
-    pub annot_type: AnnotationType,
-    pub rect: [f64; 4],
-    pub contents: Option<String>,
-    pub author: Option<String>,
-    pub color: Option<(f32, f32, f32)>,
-    pub opacity: f32,
-    pub is_dragging: bool,
-    pub drag_start_rect: [f64; 4],
-    pub drag_start_pointer: Pos2,
-}
-
-/// Represents an active or selected interactive form field on the canvas conforming to FR-11.1 - FR-11.3.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SelectedFormField {
-    pub id: ObjectId,
-    pub page_index: usize,
-    pub field_type: FormFieldType,
-    pub name: String,
-    pub value: Option<String>,
-    pub tooltip: Option<String>,
-    pub default_value: Option<String>,
-    pub rect: [f64; 4],
-    pub read_only: bool,
-    pub required: bool,
-    pub font_size: Option<f32>,
-    pub text_color: Option<[f32; 3]>,
-    pub is_dragging: bool,
-    pub drag_start_rect: [f64; 4],
-    pub drag_start_pointer: Pos2,
-}
-
-/// Represents a marked redaction region awaiting irreversible execution conforming to FR-15.1, FR-15.6.
-#[derive(Debug, Clone, PartialEq)]
-pub struct MarkedRedaction {
-    pub id: usize,
-    pub page_index: usize,
-    pub rect: [f64; 4],
-    pub appearance: RedactionAppearance,
-}
-
-/// State for interactive linear and box text selection conforming to FR-01.1.2, FR-04.6, and FR-04.7.
-#[derive(Debug, Clone, Default)]
-pub struct TextSelectionState {
-    pub is_selecting: bool,
-    pub start_pos: Option<Pos2>,
-    pub current_pos: Option<Pos2>,
-    pub selected_text: String,
-    pub selected_spans: Vec<TextSpan>,
-}
 
 struct RavPdfApp {
     tabs: Vec<DocumentTab>,
@@ -830,6 +619,17 @@ struct RavPdfApp {
     current_language: GuiLanguage,
     // Platform-appropriate persistent preferences (NFR-06.4)
     app_prefs: prefs::AppPreferences,
+    // Background multi-threaded PDF render pool (NFR-01.3, NFR-01.4, NFR-01.6)
+    render_pool: render_worker::RenderWorkerPool,
+    // Non-blocking background job runner for search, indexing, OCR, and batch tools (EI-01.8)
+    job_manager: jobs::BackgroundJobManager,
+    // Previous-frame canvas ScrollArea state for zero-lag zoom-to-cursor
+    last_canvas_scroll_id: Option<egui::Id>,
+    last_canvas_viewport: Option<Rect>,
+    last_canvas_scroll_offset: Vec2,
+    last_canvas_avail_w: f32,
+    // Cached per-(tab_id, doc_revision, page_index) geospatial badge check for status bar
+    cached_geospatial: Option<(usize, u64, usize, bool)>,
 }
 
 impl Default for RavPdfApp {
@@ -872,6 +672,13 @@ impl Default for RavPdfApp {
             recovery_files: rec_files,
             current_language: GuiLanguage::default(),
             app_prefs: loaded_prefs,
+            render_pool: render_worker::RenderWorkerPool::new(),
+            job_manager: jobs::BackgroundJobManager::new(),
+            last_canvas_scroll_id: None,
+            last_canvas_viewport: None,
+            last_canvas_scroll_offset: Vec2::ZERO,
+            last_canvas_avail_w: 800.0,
+            cached_geospatial: None,
 
             search_bar_open: false,
             search_query: String::new(),
@@ -1377,10 +1184,9 @@ impl RavPdfApp {
         self.active_tab_idx.and_then(|idx| self.tabs.get_mut(idx))
     }
 
-    /// Opens a PDF document from a file path into a new tab (FR-01.4.1).
+    /// Opens a PDF document from a file path into a new tab using memory-mapped single-pass loading (FR-01.4.1, NFR-01.1).
     pub fn open_file(&mut self, path: PathBuf) {
-        let raw_bytes = std::fs::read(&path).ok();
-        match PdfDocument::load_from_file(&path) {
+        match PdfDocument::load_from_file_mmap(&path) {
             Ok(doc) => {
                 let file_name = path
                     .file_name()
@@ -1395,7 +1201,7 @@ impl RavPdfApp {
                 let initial_zoom = self.app_prefs.default_zoom.clamp(0.25, 8.0);
                 tab.zoom = initial_zoom;
                 tab.target_zoom = initial_zoom;
-                tab.raw_file_bytes = raw_bytes;
+                tab.raw_file_bytes = None; // Reuses doc.original_bytes without double-buffering
                 self.tabs.push(tab);
                 self.active_tab_idx = Some(self.tabs.len() - 1);
 
@@ -1491,7 +1297,8 @@ impl RavPdfApp {
     /// Closes a tab by index.
     pub fn close_tab(&mut self, idx: usize) {
         if idx < self.tabs.len() {
-            self.tabs.remove(idx);
+            let removed = self.tabs.remove(idx);
+            self.render_pool.cancel_tab(removed.id);
             if self.tabs.is_empty() {
                 self.active_tab_idx = None;
                 self.status_message = "Ready • No document open".into();
@@ -1997,33 +1804,28 @@ impl RavPdfApp {
         }
     }
 
-    /// Executes full-text search on the active document (FR-34.1).
-    fn execute_search(&mut self) {
+    /// Executes full-text search asynchronously on the active document (FR-34.1, EI-01.8, NFR-01.9).
+    fn execute_search(&mut self, ctx: &egui::Context) {
         self.search_results.clear();
         self.current_search_idx = 0;
 
-        let search_matches = if let Some(tab) = self.active_tab() {
-            if !self.search_query.trim().is_empty() {
-                search_document_with_options(
-                    &tab.doc,
-                    &self.search_query,
-                    self.search_is_regex,
-                    self.search_case_sensitive,
-                    self.search_whole_word,
-                )
-                .ok()
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some(matches) = search_matches {
-            self.search_results = matches;
-            if let Some(first) = self.search_results.first() {
-                let page_idx = first.page_index;
-                self.record_page_navigation(page_idx);
-            }
+        if self.search_query.trim().is_empty() {
+            return;
+        }
+        if let Some(tab) = self.active_tab() {
+            let tab_id = tab.id;
+            let doc = tab.doc.snapshot();
+            let pattern = self.search_query.clone();
+            self.job_manager.spawn_search(
+                ctx,
+                tab_id,
+                doc,
+                pattern,
+                self.search_is_regex,
+                self.search_case_sensitive,
+                self.search_whole_word,
+            );
+            self.status_message = "Searching document...".into();
         }
     }
 
@@ -2068,7 +1870,7 @@ impl RavPdfApp {
     /// Handles keyboard shortcuts (FR-01.2.1, FR-01.3.1, FR-01.3.2, FR-34.1).
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
         let has_doc = self.active_tab().is_some();
-        let total_pages = self.active_tab().map(|t| t.doc.page_count()).unwrap_or(0);
+        let total_pages = self.active_tab().map(|t| t.page_count()).unwrap_or(0);
         let current_page = self.active_tab().map(|t| t.current_page).unwrap_or(0);
         let wants_kb = ctx.wants_keyboard_input();
         let screen = ctx.screen_rect();
@@ -2145,12 +1947,14 @@ impl RavPdfApp {
             {
                 if let Some(tab) = self.active_tab_mut() {
                     tab.target_zoom = (tab.target_zoom * 1.25).min(64.0);
+                    tab.mark_zoom_changed();
                     ctx.request_repaint();
                 }
             }
             if i.modifiers.ctrl && i.key_pressed(Key::Minus) && has_doc {
                 if let Some(tab) = self.active_tab_mut() {
                     tab.target_zoom = (tab.target_zoom / 1.25).max(0.01);
+                    tab.mark_zoom_changed();
                     ctx.request_repaint();
                 }
             }
@@ -2173,7 +1977,7 @@ impl RavPdfApp {
                 if let Some(tab) = self.active_tab_mut() {
                     tab.zoom = 1.0;
                     tab.target_zoom = 1.0;
-                    tab.invalidate_render();
+                    tab.last_zoom_change_at = None;
                     ctx.request_repaint();
                 }
             }
@@ -2791,7 +2595,7 @@ impl RavPdfApp {
                         if let Some(tab) = self.active_tab_mut() {
                             tab.zoom = 1.0;
                             tab.target_zoom = 1.0;
-                            tab.invalidate_render();
+                            tab.last_zoom_change_at = None;
                         }
                         ui.close_menu();
                     }
@@ -2812,6 +2616,9 @@ impl RavPdfApp {
                         .clicked()
                     {
                         self.page_view_mode = PageViewMode::SinglePage;
+                        if let Some(tab) = self.active_tab() {
+                            self.render_pool.cancel_tab_continuous(tab.id);
+                        }
                         ui.close_menu();
                     }
                     if ui
@@ -3525,7 +3332,7 @@ impl RavPdfApp {
     /// Renders primary categorized toolbar (EI-01.2, NFR-05.1, NFR-05.6).
     fn render_toolbar(&mut self, ctx: &egui::Context) {
         let has_doc = self.active_tab().is_some();
-        let total_pages = self.active_tab().map(|t| t.doc.page_count()).unwrap_or(0);
+        let total_pages = self.active_tab().map(|t| t.page_count()).unwrap_or(0);
         let current_page = self.active_tab().map(|t| t.current_page).unwrap_or(0);
         let can_prev = has_doc && current_page > 0;
         let can_next = has_doc && current_page + 1 < total_pages;
@@ -3776,6 +3583,7 @@ impl RavPdfApp {
                     {
                         if let Some(tab) = self.active_tab_mut() {
                             tab.target_zoom = (tab.target_zoom * 1.2).min(64.0);
+                            tab.mark_zoom_changed();
                             ctx.request_repaint();
                         }
                     }
@@ -3795,6 +3603,7 @@ impl RavPdfApp {
                     {
                         if let Some(tab) = self.active_tab_mut() {
                             tab.target_zoom = (tab.target_zoom / 1.2).max(0.01);
+                            tab.mark_zoom_changed();
                             ctx.request_repaint();
                         }
                     }
@@ -3947,6 +3756,9 @@ impl RavPdfApp {
                             .clicked()
                         {
                             self.page_view_mode = PageViewMode::SinglePage;
+                            if let Some(tab) = self.active_tab() {
+                                self.render_pool.cancel_tab_continuous(tab.id);
+                            }
                         }
                         if ui
                             .add_enabled(
@@ -4507,7 +4319,7 @@ impl RavPdfApp {
                         .on_hover_text("Execute search (Enter)")
                         .clicked()
                 {
-                    self.execute_search();
+                    self.execute_search(ctx);
                 }
 
                 if !self.search_results.is_empty() {
@@ -4800,17 +4612,17 @@ impl RavPdfApp {
                         });
                         ui.add_space(4.0);
 
-                        let total_pages = self.active_tab().map(|t| t.doc.page_count()).unwrap_or(0);
+                        let total_pages = self.active_tab().map(|t| t.page_count()).unwrap_or(0);
                         let mut page_action = None;
 
                         ScrollArea::vertical().show(ui, |ui| {
+                            let sb_viewport = ui.clip_rect().expand2(Vec2::new(0.0, 240.0));
                             for i in 0..total_pages {
-                                let (thumb_tex, is_selected) = if let Some(tab) = self.active_tab_mut() {
-                                    let tex = tab.get_or_render_thumbnail(ctx, i);
-                                    let selected = tab.current_page == i;
-                                    (tex, selected)
+                                let (pw, ph, is_selected) = if let Some(tab) = self.active_tab() {
+                                    let (w, h) = tab.get_page_dim(i);
+                                    (w, h, tab.current_page == i)
                                 } else {
-                                    (None, false)
+                                    (612.0, 792.0, false)
                                 };
 
                                 let stroke = if is_selected {
@@ -4826,6 +4638,24 @@ impl RavPdfApp {
 
                                 let card_avail_w = ui.available_width();
                                 let target_w = (card_avail_w - 24.0).clamp(130.0, 180.0);
+                                let aspect = if pw > 0.0 { ph / pw } else { 1.33 };
+                                let target_h = target_w * aspect;
+                                let est_card_h = target_h + 62.0;
+                                let est_rect = Rect::from_min_size(
+                                    ui.cursor().min,
+                                    Vec2::new(card_avail_w.max(target_w), est_card_h),
+                                );
+                                if !est_rect.intersects(sb_viewport) {
+                                    ui.allocate_space(Vec2::new(target_w, est_card_h));
+                                    continue;
+                                }
+
+                                let thumb_tex = if let Some(tab_idx) = self.active_tab_idx {
+                                    self.tabs[tab_idx]
+                                        .request_thumbnail_async(&mut self.render_pool, i)
+                                } else {
+                                    None
+                                };
 
                                 egui::Frame::none()
                                     .fill(bg)
@@ -4853,12 +4683,8 @@ impl RavPdfApp {
 
                                             ui.add_space(2.0);
 
-                                            // Thumbnail Image Button
+                                            // Thumbnail Image Button (exact aspect placeholder avoids layout jumps)
                                             if let Some(tex) = thumb_tex {
-                                                let (w, h) = (tex.size()[0] as f32, tex.size()[1] as f32);
-                                                let aspect = if w > 0.0 { h / w } else { 1.33 };
-                                                let target_h = target_w * aspect;
-
                                                 let img_btn = egui::ImageButton::new(
                                                     egui::Image::new(&tex)
                                                         .fit_to_exact_size(Vec2::new(target_w, target_h)),
@@ -4867,11 +4693,19 @@ impl RavPdfApp {
                                                     page_action = Some(PageAction::Select(i));
                                                 }
                                             } else {
-                                                let label = ui.selectable_label(
-                                                    is_selected,
-                                                    format!("Page {}", i + 1),
+                                                let (r, resp) = ui.allocate_exact_size(
+                                                    Vec2::new(target_w, target_h),
+                                                    egui::Sense::click(),
                                                 );
-                                                if label.clicked() {
+                                                ui.painter().rect_filled(r, 3.0, Color32::from_rgb(38, 38, 44));
+                                                ui.painter().text(
+                                                    r.center(),
+                                                    Align2::CENTER_CENTER,
+                                                    format!("Page {}", i + 1),
+                                                    FontId::proportional(11.0),
+                                                    Color32::from_gray(150),
+                                                );
+                                                if resp.clicked() {
                                                     page_action = Some(PageAction::Select(i));
                                                 }
                                             }
@@ -5459,7 +5293,10 @@ impl RavPdfApp {
 
                         ui.separator();
 
-                        let attachments = self.active_tab().and_then(|tab| get_attachments(&tab.doc).ok()).unwrap_or_default();
+                        let attachments = self
+                            .active_tab_mut()
+                            .map(|tab| tab.get_cached_attachments().to_vec())
+                            .unwrap_or_default();
                         if attachments.is_empty() {
                             ui.weak("(No embedded attachments in this document)");
                         } else {
@@ -5545,10 +5382,8 @@ impl RavPdfApp {
                         ui.separator();
 
                         let signatures = self
-                            .active_tab()
-                            .and_then(|tab| {
-                                get_document_signatures(&tab.doc, tab.raw_file_bytes.as_deref()).ok()
-                            })
+                            .active_tab_mut()
+                            .map(|tab| tab.get_cached_signatures().to_vec())
                             .unwrap_or_default();
                         if signatures.is_empty() {
                             ui.weak("(No digital signatures detected in this document)");
@@ -5943,7 +5778,7 @@ impl RavPdfApp {
                         ui.separator();
 
                         if let Some(tab) = self.active_tab_mut() {
-                            let layers = tab.get_document_layers();
+                            let layers = tab.get_cached_layers().to_vec();
                             if layers.is_empty() {
                                 ui.add_space(20.0);
                                 ui.weak("No Optional Content Groups (Layers) in this document.");
@@ -6030,22 +5865,51 @@ impl RavPdfApp {
 
     /// Renders bottom status bar (EI-01.5).
     fn render_status_bar(&mut self, ctx: &egui::Context) {
+        let geo_key = self
+            .active_tab()
+            .map(|t| (t.id, t.doc_revision, t.current_page));
+        let has_geo = if let Some((tid, rev, pg)) = geo_key {
+            if let Some((ctid, crev, cpg, val)) = self.cached_geospatial {
+                if ctid == tid && crev == rev && cpg == pg {
+                    val
+                } else {
+                    let val = self
+                        .active_tab()
+                        .map(|t| !get_page_geospatial_viewports(&t.doc, pg).unwrap_or_default().is_empty())
+                        .unwrap_or(false);
+                    self.cached_geospatial = Some((tid, rev, pg, val));
+                    val
+                }
+            } else {
+                let val = self
+                    .active_tab()
+                    .map(|t| !get_page_geospatial_viewports(&t.doc, pg).unwrap_or_default().is_empty())
+                    .unwrap_or(false);
+                self.cached_geospatial = Some((tid, rev, pg, val));
+                val
+            }
+        } else {
+            false
+        };
+
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
+                if self.job_manager.active_count > 0 {
+                    ui.spinner();
+                    if let Some(ref lbl) = self.job_manager.active_label {
+                        ui.label(lbl);
+                    }
+                    ui.separator();
+                }
                 ui.label(&self.status_message);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some(tab) = self.active_tab() {
                         ui.label(format!("Zoom: {:.0}%", tab.zoom * 100.0));
                         ui.separator();
-                        if let Some(p) = tab.doc.get_page(tab.current_page) {
-                            let w = (p.crop_box[2] - p.crop_box[0]).abs();
-                            let h = (p.crop_box[3] - p.crop_box[1]).abs();
-                            ui.label(format!("{:.1} x {:.1} pt", w, h));
-                            ui.separator();
-                        }
-                        let viewports = get_page_geospatial_viewports(&tab.doc, tab.current_page)
-                            .unwrap_or_default();
-                        if !viewports.is_empty() {
+                        let (w, h) = tab.get_page_dim(tab.current_page);
+                        ui.label(format!("{:.1} x {:.1} pt", w, h));
+                        ui.separator();
+                        if has_geo {
                             ui.label(
                                 RichText::new(format!(
                                     "{} Geospatial PDF (WGS84)",
@@ -6077,8 +5941,8 @@ impl RavPdfApp {
     }
 
     /// Renders the multi-column Organize Pages grid view conforming to FR-06.1 - FR-06.11.
-    fn render_organize_pages_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let total_pages = self.active_tab().map(|t| t.doc.page_count()).unwrap_or(0);
+    fn render_organize_pages_grid(&mut self, ui: &mut egui::Ui, _ctx: &egui::Context) {
+        let total_pages = self.active_tab().map(|t| t.page_count()).unwrap_or(0);
         let mut organize_action: Option<OrganizeAction> = None;
 
         ui.vertical(|ui| {
@@ -6253,15 +6117,22 @@ impl RavPdfApp {
 
                                             ui.add_space(3.0);
 
-                                            // Thumbnail
-                                            let tex_opt = if let Some(tab) = self.active_tab_mut() {
-                                                tab.get_or_render_thumbnail(ctx, page_idx)
+                                            // Thumbnail (lazy async load only when card is near viewport)
+                                            let target_w = card_w - 12.0;
+                                            let target_h = target_w * 1.35;
+                                            let thumb_rect = Rect::from_min_size(
+                                                ui.cursor().min,
+                                                Vec2::new(target_w, target_h),
+                                            );
+                                            let tex_opt = if ui.is_rect_visible(thumb_rect.expand2(Vec2::new(0.0, 200.0))) {
+                                                if let Some(tab_idx) = self.active_tab_idx {
+                                                    self.tabs[tab_idx].request_thumbnail_async(&mut self.render_pool, page_idx)
+                                                } else {
+                                                    None
+                                                }
                                             } else {
                                                 None
                                             };
-
-                                            let target_w = card_w - 12.0;
-                                            let target_h = target_w * 1.35;
 
                                             if let Some(tex) = tex_opt {
                                                 let img_resp = ui.add(egui::ImageButton::new(
@@ -6540,12 +6411,13 @@ impl RavPdfApp {
 
     /// Renders dual-pane split-view mode allowing inspection of two separate pages simultaneously (FR-01.3.5).
     fn render_split_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let total_pages = self.active_tab().map(|t| t.doc.page_count()).unwrap_or(0);
+        let total_pages = self.active_tab().map(|t| t.page_count()).unwrap_or(0);
         if total_pages == 0 {
             return;
         }
 
         let left_page = self.active_tab().map(|t| t.current_page).unwrap_or(0);
+        let zoom = self.active_tab().map(|t| t.zoom).unwrap_or(1.0_f32);
         let right_page = self
             .split_view_second_page
             .min(total_pages.saturating_sub(1));
@@ -6602,20 +6474,21 @@ impl RavPdfApp {
                 .id_salt("split_left_scroll")
                 .auto_shrink([false, false])
                 .show(col0, |ui| {
-                    let tex_opt = if let Some(tab) = self.active_tab_mut() {
-                        tab.get_or_render_continuous_page(ctx, left_page)
+                    let (pw, ph) = self.get_page_dim(left_page);
+                    let size = Vec2::new(pw * zoom, ph * zoom);
+                    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        rect.expand(2.0),
+                        0.0,
+                        Color32::from_black_alpha(40),
+                    );
+                    ui.painter().rect_filled(rect, 0.0, Color32::WHITE);
+                    let tex_opt = if let Some(tab_idx) = self.active_tab_idx {
+                        self.tabs[tab_idx].get_continuous_page_async(ctx, &mut self.render_pool, left_page)
                     } else {
                         None
                     };
                     if let Some(tex) = tex_opt {
-                        let size = tex.size_vec2() / ctx.pixels_per_point();
-                        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                        ui.painter().rect_filled(
-                            rect.expand(2.0),
-                            0.0,
-                            Color32::from_black_alpha(40),
-                        );
-                        ui.painter().rect_filled(rect, 0.0, Color32::WHITE);
                         ui.painter().image(
                             tex.id(),
                             rect,
@@ -6653,20 +6526,21 @@ impl RavPdfApp {
                 .id_salt("split_right_scroll")
                 .auto_shrink([false, false])
                 .show(col1, |ui| {
-                    let tex_opt = if let Some(tab) = self.active_tab_mut() {
-                        tab.get_or_render_continuous_page(ctx, right_page)
+                    let (pw, ph) = self.get_page_dim(right_page);
+                    let size = Vec2::new(pw * zoom, ph * zoom);
+                    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        rect.expand(2.0),
+                        0.0,
+                        Color32::from_black_alpha(40),
+                    );
+                    ui.painter().rect_filled(rect, 0.0, Color32::WHITE);
+                    let tex_opt = if let Some(tab_idx) = self.active_tab_idx {
+                        self.tabs[tab_idx].get_continuous_page_async(ctx, &mut self.render_pool, right_page)
                     } else {
                         None
                     };
                     if let Some(tex) = tex_opt {
-                        let size = tex.size_vec2() / ctx.pixels_per_point();
-                        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                        ui.painter().rect_filled(
-                            rect.expand(2.0),
-                            0.0,
-                            Color32::from_black_alpha(40),
-                        );
-                        ui.painter().rect_filled(rect, 0.0, Color32::WHITE);
                         ui.painter().image(
                             tex.id(),
                             rect,
@@ -6698,7 +6572,7 @@ impl RavPdfApp {
 
     /// Renders Two-Page Facing View (spreads side-by-side) with optional cover page (FR-01.2.2).
     fn render_two_page_facing(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let total_pages = self.active_tab().map(|t| t.doc.page_count()).unwrap_or(0);
+        let total_pages = self.active_tab().map(|t| t.page_count()).unwrap_or(0);
         if total_pages == 0 {
             return;
         }
@@ -6784,8 +6658,8 @@ impl RavPdfApp {
                         );
                         ui.painter().rect_filled(rect_l, 0.0_f32, Color32::WHITE);
 
-                        let tex_l = if let Some(tab) = self.active_tab_mut() {
-                            tab.get_or_render_continuous_page(ctx, left_idx)
+                        let tex_l = if let Some(tab_idx) = self.active_tab_idx {
+                            self.tabs[tab_idx].get_continuous_page_async(ctx, &mut self.render_pool, left_idx)
                         } else {
                             None
                         };
@@ -6835,8 +6709,8 @@ impl RavPdfApp {
                             );
                             ui.painter().rect_filled(rect_r, 0.0_f32, Color32::WHITE);
 
-                            let tex_r = if let Some(tab) = self.active_tab_mut() {
-                                tab.get_or_render_continuous_page(ctx, r_idx)
+                            let tex_r = if let Some(tab_idx) = self.active_tab_idx {
+                                self.tabs[tab_idx].get_continuous_page_async(ctx, &mut self.render_pool, r_idx)
                             } else {
                                 None
                             };
@@ -6865,7 +6739,7 @@ impl RavPdfApp {
 
     /// Renders Two-Page Continuous Scroll View (FR-01.2.2).
     fn render_two_page_continuous(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let total_pages = self.active_tab().map(|t| t.doc.page_count()).unwrap_or(0);
+        let total_pages = self.active_tab().map(|t| t.page_count()).unwrap_or(0);
         if total_pages == 0 {
             return;
         }
@@ -6901,13 +6775,40 @@ impl RavPdfApp {
 
         let mut visible_in_focus = None;
 
-        ScrollArea::vertical()
+        // Precompute cumulative Y offsets for O(log N) virtualized scrolling (NFR-01.7).
+        const TWO_ROW_OVERHEAD: f32 = 38.0;
+        let mut offsets = Vec::with_capacity(spreads.len() + 1);
+        offsets.push(0.0_f32);
+        for &(left_idx, right_opt) in &spreads {
+            let (_, ph_l) = self.get_page_dim(left_idx);
+            let h_r = right_opt.map(|r| self.get_page_dim(r).1).unwrap_or(0.0);
+            let row_h = (ph_l.max(h_r) * zoom) + TWO_ROW_OVERHEAD;
+            offsets.push(offsets.last().copied().unwrap_or(0.0) + row_h);
+        }
+        let total_content_h = offsets.last().copied().unwrap_or(0.0);
+
+        let out = ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let viewport = ui.clip_rect();
-                let prefetch_rect = viewport.expand2(Vec2::new(0.0, 1000.0));
-                ui.add_space(12.0_f32);
-                for (left_idx, right_opt) in spreads {
+            .show_viewport(ui, |ui, local_viewport| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let prefetch_min_y = (local_viewport.min.y - 900.0).max(0.0);
+                let prefetch_max_y = local_viewport.max.y + 900.0;
+                let first = offsets
+                    .partition_point(|&y| y < prefetch_min_y)
+                    .saturating_sub(1);
+                let last = offsets
+                    .partition_point(|&y| y <= prefetch_max_y)
+                    .min(spreads.len());
+                let vp_center_y = local_viewport.center().y;
+
+                if offsets[first] > 0.0 {
+                    ui.allocate_space(Vec2::new(1.0, offsets[first]));
+                }
+
+                for row_idx in first..last {
+                    let (left_idx, right_opt) = spreads[row_idx];
+                    let row_top = offsets[row_idx];
+                    let row_bot = offsets[row_idx + 1];
                     let (pw_l, ph_l) = self.get_page_dim(left_idx);
                     let size_l = Vec2::new(pw_l * zoom, ph_l * zoom);
 
@@ -6927,150 +6828,147 @@ impl RavPdfApp {
                     let avail_w = ui.available_width();
                     let offset_x = ((avail_w - total_spread_w) * 0.5_f32).max(16.0_f32);
 
-                    ui.horizontal(|ui| {
-                        ui.add_space(offset_x);
+                    let max_page_h = size_l.y.max(size_r.y);
+                    ui.allocate_ui(Vec2::new(avail_w.max(total_spread_w + 32.0), max_page_h + TWO_ROW_OVERHEAD), |ui| {
+                        ui.add_space(18.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(offset_x);
 
-                        // Left Page
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(format!("Page {}", left_idx + 1))
-                                    .size(11.0_f32)
-                                    .weak(),
-                            );
-                            ui.add_space(2.0_f32);
-
-                            let (rect_l, resp_l) =
-                                ui.allocate_exact_size(size_l, egui::Sense::click_and_drag());
-
-                            ui.painter().rect_filled(
-                                rect_l
-                                    .translate(Vec2::new(0.0_f32, 4.0_f32))
-                                    .expand(6.0_f32),
-                                4.0_f32,
-                                Color32::from_black_alpha(20),
-                            );
-                            ui.painter().rect_filled(
-                                rect_l
-                                    .translate(Vec2::new(0.0_f32, 2.0_f32))
-                                    .expand(3.0_f32),
-                                2.0_f32,
-                                Color32::from_black_alpha(35),
-                            );
-                            ui.painter().rect_filled(rect_l, 0.0_f32, Color32::WHITE);
-
-                            let is_l_near = rect_l.intersects(prefetch_rect);
-                            let tex_l = if is_l_near {
-                                if let Some(tab) = self.active_tab_mut() {
-                                    tab.get_or_render_continuous_page(ctx, left_idx)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            };
-                            if let Some(tex) = tex_l {
-                                ui.painter().image(
-                                    tex.id(),
-                                    rect_l,
-                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0_f32, 1.0_f32)),
-                                    Color32::WHITE,
-                                );
-                            } else if !is_l_near {
-                                ui.painter().text(
-                                    rect_l.center(),
-                                    Align2::CENTER_CENTER,
-                                    format!("Page {}", left_idx + 1),
-                                    FontId::proportional(18.0),
-                                    Color32::from_gray(180),
-                                );
-                            }
-
-                            let is_center_page = rect_l.min.y <= viewport.center().y
-                                && rect_l.max.y >= viewport.center().y;
-                            if is_center_page
-                                || (ui.is_rect_visible(rect_l) && visible_in_focus.is_none())
-                            {
-                                visible_in_focus = Some(left_idx);
-                            }
-
-                            if resp_l.clicked() {
-                                if let Some(tab) = self.active_tab_mut() {
-                                    tab.current_page = left_idx;
-                                    tab.page_input_buffer = (left_idx + 1).to_string();
-                                }
-                            }
-                        });
-
-                        // Right Page
-                        if let Some(r_idx) = right_opt {
-                            ui.add_space(gutter);
+                            // Left Page
                             ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(format!("Page {}", r_idx + 1))
-                                        .size(11.0_f32)
-                                        .weak(),
-                                );
+                                ui.allocate_ui(Vec2::new(size_l.x, 18.0), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("Page {}", left_idx + 1))
+                                            .size(11.0_f32)
+                                            .weak(),
+                                    );
+                                });
                                 ui.add_space(2.0_f32);
 
-                                let (rect_r, resp_r) =
-                                    ui.allocate_exact_size(size_r, egui::Sense::click_and_drag());
+                                let (rect_l, resp_l) =
+                                    ui.allocate_exact_size(size_l, egui::Sense::click_and_drag());
 
-                                ui.painter().rect_filled(
-                                    rect_r
-                                        .translate(Vec2::new(0.0_f32, 4.0_f32))
-                                        .expand(6.0_f32),
-                                    4.0_f32,
-                                    Color32::from_black_alpha(20),
-                                );
-                                ui.painter().rect_filled(
-                                    rect_r
-                                        .translate(Vec2::new(0.0_f32, 2.0_f32))
-                                        .expand(3.0_f32),
-                                    2.0_f32,
-                                    Color32::from_black_alpha(35),
-                                );
-                                ui.painter().rect_filled(rect_r, 0.0_f32, Color32::WHITE);
+                                let is_l_visible = ui.is_rect_visible(rect_l);
+                                if is_l_visible {
+                                    ui.painter().rect_filled(
+                                        rect_l
+                                            .translate(Vec2::new(0.0_f32, 4.0_f32))
+                                            .expand(6.0_f32),
+                                        4.0_f32,
+                                        Color32::from_black_alpha(20),
+                                    );
+                                    ui.painter().rect_filled(
+                                        rect_l
+                                            .translate(Vec2::new(0.0_f32, 2.0_f32))
+                                            .expand(3.0_f32),
+                                        2.0_f32,
+                                        Color32::from_black_alpha(35),
+                                    );
+                                    ui.painter().rect_filled(rect_l, 0.0_f32, Color32::WHITE);
+                                }
 
-                                let is_r_near = rect_r.intersects(prefetch_rect);
-                                let tex_r = if is_r_near {
-                                    if let Some(tab) = self.active_tab_mut() {
-                                        tab.get_or_render_continuous_page(ctx, r_idx)
-                                    } else {
-                                        None
-                                    }
+                                let tex_l = if let Some(tab_idx) = self.active_tab_idx {
+                                    self.tabs[tab_idx].get_continuous_page_async(ctx, &mut self.render_pool, left_idx)
                                 } else {
                                     None
                                 };
-                                if let Some(tex) = tex_r {
-                                    ui.painter().image(
-                                        tex.id(),
-                                        rect_r,
-                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0_f32, 1.0_f32)),
-                                        Color32::WHITE,
-                                    );
-                                } else if !is_r_near {
-                                    ui.painter().text(
-                                        rect_r.center(),
-                                        Align2::CENTER_CENTER,
-                                        format!("Page {}", r_idx + 1),
-                                        FontId::proportional(18.0),
-                                        Color32::from_gray(180),
-                                    );
+                                if is_l_visible {
+                                    if let Some(tex) = tex_l {
+                                        ui.painter().image(
+                                            tex.id(),
+                                            rect_l,
+                                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0_f32, 1.0_f32)),
+                                            Color32::WHITE,
+                                        );
+                                    }
                                 }
 
-                                if resp_r.clicked() {
+                                if (row_top <= vp_center_y && row_bot >= vp_center_y)
+                                    || (is_l_visible && visible_in_focus.is_none())
+                                {
+                                    visible_in_focus = Some(left_idx);
+                                }
+
+                                if resp_l.clicked() {
                                     if let Some(tab) = self.active_tab_mut() {
-                                        tab.current_page = r_idx;
-                                        tab.page_input_buffer = (r_idx + 1).to_string();
+                                        tab.current_page = left_idx;
+                                        tab.page_input_buffer = (left_idx + 1).to_string();
                                     }
                                 }
                             });
-                        }
-                    });
 
-                    ui.add_space(18.0_f32);
+                            // Right Page
+                            if let Some(r_idx) = right_opt {
+                                ui.add_space(gutter);
+                                ui.vertical(|ui| {
+                                    ui.allocate_ui(Vec2::new(size_r.x, 18.0), |ui| {
+                                        ui.label(
+                                            RichText::new(format!("Page {}", r_idx + 1))
+                                                .size(11.0_f32)
+                                                .weak(),
+                                        );
+                                    });
+                                    ui.add_space(2.0_f32);
+
+                                    let (rect_r, resp_r) =
+                                        ui.allocate_exact_size(size_r, egui::Sense::click_and_drag());
+
+                                    let is_r_visible = ui.is_rect_visible(rect_r);
+                                    if is_r_visible {
+                                        ui.painter().rect_filled(
+                                            rect_r
+                                                .translate(Vec2::new(0.0_f32, 4.0_f32))
+                                                .expand(6.0_f32),
+                                            4.0_f32,
+                                            Color32::from_black_alpha(20),
+                                        );
+                                        ui.painter().rect_filled(
+                                            rect_r
+                                                .translate(Vec2::new(0.0_f32, 2.0_f32))
+                                                .expand(3.0_f32),
+                                            2.0_f32,
+                                            Color32::from_black_alpha(35),
+                                        );
+                                        ui.painter().rect_filled(rect_r, 0.0_f32, Color32::WHITE);
+                                    }
+
+                                    let tex_r = if let Some(tab_idx) = self.active_tab_idx {
+                                        self.tabs[tab_idx].get_continuous_page_async(ctx, &mut self.render_pool, r_idx)
+                                    } else {
+                                        None
+                                    };
+                                    if is_r_visible {
+                                        if let Some(tex) = tex_r {
+                                            ui.painter().image(
+                                                tex.id(),
+                                                rect_r,
+                                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0_f32, 1.0_f32)),
+                                                Color32::WHITE,
+                                            );
+                                        }
+                                    }
+
+                                    if resp_r.clicked() {
+                                        if let Some(tab) = self.active_tab_mut() {
+                                            tab.current_page = r_idx;
+                                            tab.page_input_buffer = (r_idx + 1).to_string();
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    });
+                }
+
+                let bottom_pad = (total_content_h - offsets[last]).max(0.0);
+                if bottom_pad > 0.0 {
+                    ui.allocate_space(Vec2::new(1.0, bottom_pad));
                 }
             });
+        self.last_canvas_scroll_id = Some(out.id);
+        self.last_canvas_viewport = Some(out.inner_rect);
+        self.last_canvas_scroll_offset = out.state.offset;
+        self.last_canvas_avail_w = out.inner_rect.width();
 
         if let Some(vis) = visible_in_focus {
             if let Some(tab) = self.active_tab_mut() {
@@ -7090,64 +6988,111 @@ impl RavPdfApp {
                 return;
             }
 
-            // Ensure current active tab page texture is rendered
+            // 1. Handle Trackpad Pinch-to-Zoom & Cmd/Ctrl+Scroll FIRST (zero 1-frame latency, zero double-smoothing).
+            let (zoom_delta, cmd_or_ctrl, raw_scroll_y, pointer_pos) = ctx.input(|i| {
+                (
+                    i.zoom_delta(),
+                    i.modifiers.command || i.modifiers.ctrl,
+                    i.raw_scroll_delta.y,
+                    i.pointer.hover_pos(),
+                )
+            });
+
+            let mut applied_zoom_factor = 1.0_f32;
+            if (zoom_delta - 1.0).abs() > 0.0005 {
+                applied_zoom_factor = zoom_delta;
+            } else if cmd_or_ctrl && raw_scroll_y.abs() > 0.0 {
+                applied_zoom_factor = (raw_scroll_y * 0.003).exp().clamp(0.5, 2.0);
+            }
+
+            let mut zoom_changed_pair: Option<(f32, f32)> = None;
+            if (applied_zoom_factor - 1.0).abs() > 0.0005
+                && self.page_view_mode != PageViewMode::OrganizePages
+            {
+                // Prevent ScrollArea from scrolling simultaneously on platforms that emit both.
+                if cmd_or_ctrl {
+                    ctx.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+                }
+                if let Some(tab) = self.active_tab_mut() {
+                    let old_zoom = tab.zoom;
+                    // Apply egui's already-smoothed zoom_delta directly to both zoom and target_zoom
+                    // to eliminate double exponential lag (NFR-01.6).
+                    let new_zoom = (old_zoom * applied_zoom_factor).clamp(0.01, 64.0);
+                    tab.zoom = new_zoom;
+                    tab.target_zoom = new_zoom;
+                    tab.mark_zoom_changed();
+                    if (new_zoom - old_zoom).abs() > 1e-5 {
+                        zoom_changed_pair = Some((old_zoom, new_zoom));
+                    }
+                }
+            }
+
+            // Smooth animation strictly for discrete toolbar/keyboard zoom jumps (Ctrl++/Ctrl+-).
+            // Never calls invalidate_render(); existing GPU textures scale smoothly at 60-120+ FPS.
+            if let Some(tab) = self.active_tab_mut() {
+                let diff = tab.target_zoom - tab.zoom;
+                if diff.abs() > 0.0005 {
+                    let old_zoom = tab.zoom;
+                    let dt = ctx.input(|i| i.stable_dt).min(0.1);
+                    let lerp_factor = 1.0 - (-22.0 * dt).exp();
+                    tab.zoom += diff * lerp_factor;
+                    if (tab.target_zoom - tab.zoom).abs() < 0.001 {
+                        tab.zoom = tab.target_zoom;
+                    }
+                    tab.mark_zoom_changed();
+                    if (tab.zoom - old_zoom).abs() > 1e-5 {
+                        zoom_changed_pair = Some((old_zoom, tab.zoom));
+                    }
+                    ctx.request_repaint();
+                }
+            }
+
+            // Anchor scroll position so zooming keeps the document point under the cursor stationary.
+            if let (Some((old_zoom, new_zoom)), Some(scroll_id), Some(viewport)) = (
+                zoom_changed_pair,
+                self.last_canvas_scroll_id,
+                self.last_canvas_viewport,
+            ) {
+                let anchor_ptr = pointer_pos
+                    .filter(|p| viewport.contains(*p))
+                    .unwrap_or_else(|| viewport.center());
+                if let Some(mut state) = egui::scroll_area::State::load(ctx, scroll_id) {
+                    if self.page_view_mode == PageViewMode::SinglePage && !self.split_view_enabled {
+                        if let Some(tab) = self.active_tab() {
+                            let (pw, _) = tab.get_page_dim(tab.current_page);
+                            let avail_w = self.last_canvas_avail_w.max(viewport.width());
+                            let old_offset_x = ((avail_w - pw * old_zoom) * 0.5_f32).max(16.0_f32);
+                            let new_offset_x = ((avail_w - pw * new_zoom) * 0.5_f32).max(16.0_f32);
+                            let local_ptr = anchor_ptr - viewport.min;
+                            let page_pt_x = (state.offset.x + local_ptr.x - old_offset_x) / old_zoom;
+                            let page_pt_y = (state.offset.y + local_ptr.y - 16.0_f32) / old_zoom;
+                            state.offset.x = (page_pt_x * new_zoom + new_offset_x - local_ptr.x).max(0.0);
+                            state.offset.y = (page_pt_y * new_zoom + 16.0_f32 - local_ptr.y).max(0.0);
+                            state.store(ctx, scroll_id);
+                        }
+                    } else if matches!(
+                        self.page_view_mode,
+                        PageViewMode::ContinuousScroll | PageViewMode::TwoPageContinuous
+                    ) && !self.split_view_enabled
+                    {
+                        let ratio = new_zoom / old_zoom;
+                        let local_y = (anchor_ptr.y - viewport.min.y).clamp(0.0, viewport.height());
+                        state.offset.y = ((state.offset.y + local_y) * ratio - local_y).max(0.0);
+                        state.store(ctx, scroll_id);
+                    }
+                }
+            }
+
             let soft_proof = if self.soft_proof_active {
                 Some(self.soft_proof_config.clone())
             } else {
                 None
             };
-
-            if self.show_output_preview_dialog {
-                let plate_cfg = self.plate_config.clone();
-                let analysis = if let Some(tab) = self.active_tab_mut() {
-                    tab.ensure_page_rendered_with_plate(ctx, Some(&plate_cfg), soft_proof.as_ref())
-                } else {
-                    None
-                };
-                if analysis.is_some() {
-                    self.separation_analysis = analysis;
-                }
-            } else if self.page_view_mode == PageViewMode::SinglePage {
-                if let Some(tab) = self.active_tab_mut() {
-                    let _ = tab.ensure_page_rendered_with_plate(ctx, None, soft_proof.as_ref());
-                }
-            }
-
-            // macOS Trackpad Pinch-to-Zoom & Cmd/Ctrl+Scroll Zoom (FR-01.3.1, NFR-05, NFR-06)
-            let zoom_delta = ctx.input(|i| i.zoom_delta());
-            let cmd_or_ctrl = ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
-            let scroll_delta_y = ctx.input(|i| i.raw_scroll_delta.y);
-
-            let mut applied_zoom_factor = 1.0_f32;
-            if (zoom_delta - 1.0).abs() > 0.002 {
-                applied_zoom_factor = zoom_delta;
-            } else if cmd_or_ctrl && scroll_delta_y.abs() > 0.0 {
-                applied_zoom_factor = 1.0 + (scroll_delta_y * 0.005).clamp(-0.4, 0.4);
-            }
-
-            if (applied_zoom_factor - 1.0).abs() > 0.002
-                && self.page_view_mode != PageViewMode::OrganizePages
-            {
-                if let Some(tab) = self.active_tab_mut() {
-                    tab.target_zoom = (tab.target_zoom * applied_zoom_factor).clamp(0.01, 64.0);
-                    ctx.request_repaint();
-                }
-            }
-
-            // Smooth animated pinch zoom interpolation (critically damped exponential spring)
-            if let Some(tab) = self.active_tab_mut() {
-                let diff = tab.target_zoom - tab.zoom;
-                if diff.abs() > 0.0005 {
-                    let dt = ctx.input(|i| i.stable_dt).min(0.1);
-                    let lerp_factor = 1.0 - (-18.0 * dt).exp();
-                    tab.zoom += diff * lerp_factor;
-                    if (tab.target_zoom - tab.zoom).abs() < 0.001 {
-                        tab.zoom = tab.target_zoom;
-                        tab.invalidate_render();
-                    }
-                    ctx.request_repaint();
-                }
-            }
+            let plate_cfg_opt = if self.show_output_preview_dialog {
+                Some(self.plate_config.clone())
+            } else {
+                None
+            };
 
             // View Mode check: Organize Pages Visual Grid Mode (FR-06.1 - FR-06.11)
             if self.page_view_mode == PageViewMode::OrganizePages {
@@ -7173,112 +7118,144 @@ impl RavPdfApp {
                 return;
             }
 
-            // View Mode check: Continuous Scroll Mode (FR-01.2.2)
+            // View Mode check: Continuous Scroll Mode (FR-01.2.2) — virtualized O(log N) layout (NFR-01.7)
             if self.page_view_mode == PageViewMode::ContinuousScroll {
-                let total_pages = self.active_tab().map(|t| t.doc.page_count()).unwrap_or(0);
+                let total_pages = self.active_tab().map(|t| t.page_count()).unwrap_or(0);
                 let zoom = self.active_tab().map(|t| t.zoom).unwrap_or(1.0);
                 let mut visible_in_focus = None;
 
-                ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let viewport = ui.clip_rect();
-                        let prefetch_rect = viewport.expand2(Vec2::new(0.0, 1000.0));
+                const PAGE_ITEM_OVERHEAD: f32 = 42.0; // 8 top + 18 label + 2 gap + 14 bottom
+                let mut offsets = Vec::with_capacity(total_pages + 1);
+                offsets.push(0.0_f32);
+                for page_idx in 0..total_pages {
+                    let (_, ph) = self.get_page_dim(page_idx);
+                    offsets.push(offsets.last().copied().unwrap_or(0.0) + ph * zoom + PAGE_ITEM_OVERHEAD);
+                }
+                let total_content_h = offsets.last().copied().unwrap_or(0.0);
 
-                        for page_idx in 0..total_pages {
+                let out = ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show_viewport(ui, |ui, local_viewport| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let prefetch_min_y = (local_viewport.min.y - 900.0).max(0.0);
+                        let prefetch_max_y = local_viewport.max.y + 900.0;
+                        let first = offsets
+                            .partition_point(|&y| y < prefetch_min_y)
+                            .saturating_sub(1);
+                        let last = offsets
+                            .partition_point(|&y| y <= prefetch_max_y)
+                            .min(total_pages);
+                        let vp_center_y = local_viewport.center().y;
+
+                        if offsets[first] > 0.0 {
+                            ui.allocate_space(Vec2::new(1.0, offsets[first]));
+                        }
+
+                        for page_idx in first..last {
+                            let row_top = offsets[page_idx];
+                            let row_bot = offsets[page_idx + 1];
                             let (pw, ph) = self.get_page_dim(page_idx);
                             let page_pixel_size = Vec2::new(pw * zoom, ph * zoom);
 
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(8.0);
-                                ui.label(RichText::new(format!("Page {} of {}", page_idx + 1, total_pages)).size(11.0).weak());
-                                ui.add_space(2.0);
+                            ui.allocate_ui(
+                                Vec2::new(ui.available_width().max(page_pixel_size.x + 16.0), page_pixel_size.y + PAGE_ITEM_OVERHEAD),
+                                |ui| {
+                                    ui.vertical_centered(|ui| {
+                                        ui.add_space(8.0);
+                                        ui.allocate_ui(Vec2::new(page_pixel_size.x, 18.0), |ui| {
+                                            ui.label(RichText::new(format!("Page {} of {}", page_idx + 1, total_pages)).size(11.0).weak());
+                                        });
+                                        ui.add_space(2.0);
 
-                                let (rect, response) = ui.allocate_exact_size(page_pixel_size, egui::Sense::click_and_drag());
+                                        let (rect, response) = ui.allocate_exact_size(page_pixel_size, egui::Sense::click_and_drag());
+                                        let is_visible = ui.is_rect_visible(rect);
 
-                                ui.painter().rect_filled(rect.expand(2.0), 0.0, Color32::from_black_alpha(40));
-                                ui.painter().rect_filled(rect, 0.0, Color32::WHITE);
+                                        if is_visible {
+                                            ui.painter().rect_filled(rect.expand(2.0), 0.0, Color32::from_black_alpha(40));
+                                            ui.painter().rect_filled(rect, 0.0, Color32::WHITE);
+                                        }
 
-                                let is_near_view = rect.intersects(prefetch_rect);
-                                let tex_opt = if is_near_view {
-                                    if let Some(tab) = self.active_tab_mut() {
-                                        tab.get_or_render_continuous_page(ctx, page_idx)
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                };
+                                        let tex_opt = if let Some(tab_idx) = self.active_tab_idx {
+                                            self.tabs[tab_idx].get_continuous_page_async(ctx, &mut self.render_pool, page_idx)
+                                        } else {
+                                            None
+                                        };
 
-                                if let Some(tex) = tex_opt {
-                                    ui.painter().image(
-                                        tex.id(),
-                                        rect,
-                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                        Color32::WHITE,
-                                    );
-                                } else if !is_near_view {
-                                    ui.painter().text(
-                                        rect.center(),
-                                        Align2::CENTER_CENTER,
-                                        format!("Page {}", page_idx + 1),
-                                        FontId::proportional(18.0),
-                                        Color32::from_gray(180),
-                                    );
-                                }
+                                        if is_visible {
+                                            if let Some(tex) = tex_opt {
+                                                ui.painter().image(
+                                                    tex.id(),
+                                                    rect,
+                                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                                    Color32::WHITE,
+                                                );
+                                            }
+                                        }
 
-                                let is_center_page = rect.min.y <= viewport.center().y && rect.max.y >= viewport.center().y;
-                                if is_center_page || (ui.is_rect_visible(rect) && visible_in_focus.is_none()) {
-                                    visible_in_focus = Some(page_idx);
-                                }
+                                        if (row_top <= vp_center_y && row_bot >= vp_center_y)
+                                            || (is_visible && visible_in_focus.is_none())
+                                        {
+                                            visible_in_focus = Some(page_idx);
+                                        }
 
-                                if response.clicked() {
-                                    if let Some(pos) = response.interact_pointer_pos() {
-                                        let local_x = ((pos.x - rect.min.x) / zoom) as f64;
-                                        let local_y = ((rect.max.y - pos.y) / zoom) as f64;
-                                        match self.active_tool {
-                                            ActiveTool::StickyNote => {
-                                                if let Some(tab) = self.active_tab_mut() {
-                                                    let annot = Annotation::new(
-                                                        AnnotationType::Text,
-                                                        [local_x, local_y, local_x + 30.0, local_y + 30.0],
-                                                    );
-                                                    let _ = add_annotation_to_page(&mut tab.doc, page_idx, &annot);
-                                                    tab.is_modified = true;
-                                                    tab.invalidate_render();
-                                                    self.status_message = format!("Added sticky note to page {}", page_idx + 1);
+                                        if response.clicked() {
+                                            if let Some(pos) = response.interact_pointer_pos() {
+                                                let local_x = ((pos.x - rect.min.x) / zoom) as f64;
+                                                let local_y = ((rect.max.y - pos.y) / zoom) as f64;
+                                                match self.active_tool {
+                                                    ActiveTool::StickyNote => {
+                                                        if let Some(tab) = self.active_tab_mut() {
+                                                            let annot = Annotation::new(
+                                                                AnnotationType::Text,
+                                                                [local_x, local_y, local_x + 30.0, local_y + 30.0],
+                                                            );
+                                                            let _ = add_annotation_to_page(&mut tab.doc, page_idx, &annot);
+                                                            tab.is_modified = true;
+                                                            tab.invalidate_render();
+                                                            self.status_message = format!("Added sticky note to page {}", page_idx + 1);
+                                                        }
+                                                    }
+                                                    ActiveTool::Text => {
+                                                        self.free_text_coords = Some([local_x, local_y, local_x + 120.0, local_y + 24.0]);
+                                                        self.free_text_content.clear();
+                                                        self.show_free_text_dialog = true;
+                                                    }
+                                                    ActiveTool::Typewriter => {
+                                                        self.typewriter_pos_x = local_x;
+                                                        self.typewriter_pos_y = local_y;
+                                                        self.show_typewriter_dialog = true;
+                                                    }
+                                                    ActiveTool::Callout => {
+                                                        self.callout_box_x = local_x;
+                                                        self.callout_box_y = local_y;
+                                                        self.callout_box_w = 160.0;
+                                                        self.callout_box_h = 40.0;
+                                                        self.callout_leader_x = local_x - 50.0;
+                                                        self.callout_leader_y = local_y - 40.0;
+                                                        self.callout_knee_x = local_x - 15.0;
+                                                        self.callout_knee_y = local_y - 10.0;
+                                                        self.show_callout_dialog = true;
+                                                    }
+                                                    _ => {}
                                                 }
                                             }
-                                            ActiveTool::Text => {
-                                                self.free_text_coords = Some([local_x, local_y, local_x + 120.0, local_y + 24.0]);
-                                                self.free_text_content.clear();
-                                                self.show_free_text_dialog = true;
-                                            }
-                                            ActiveTool::Typewriter => {
-                                                self.typewriter_pos_x = local_x;
-                                                self.typewriter_pos_y = local_y;
-                                                self.show_typewriter_dialog = true;
-                                            }
-                                            ActiveTool::Callout => {
-                                                self.callout_box_x = local_x;
-                                                self.callout_box_y = local_y;
-                                                self.callout_box_w = 160.0;
-                                                self.callout_box_h = 40.0;
-                                                self.callout_leader_x = local_x - 50.0;
-                                                self.callout_leader_y = local_y - 40.0;
-                                                self.callout_knee_x = local_x - 15.0;
-                                                self.callout_knee_y = local_y - 10.0;
-                                                self.show_callout_dialog = true;
-                                            }
-                                            _ => {}
                                         }
-                                    }
-                                }
 
-                                ui.add_space(14.0);
-                            });
+                                        ui.add_space(14.0);
+                                    });
+                                },
+                            );
+                        }
+
+                        let bottom_pad = (total_content_h - offsets[last]).max(0.0);
+                        if bottom_pad > 0.0 {
+                            ui.allocate_space(Vec2::new(1.0, bottom_pad));
                         }
                     });
+                self.last_canvas_scroll_id = Some(out.id);
+                self.last_canvas_viewport = Some(out.inner_rect);
+                self.last_canvas_scroll_offset = out.state.offset;
+                self.last_canvas_avail_w = out.inner_rect.width();
 
                 if let Some(vis) = visible_in_focus {
                     if let Some(tab) = self.active_tab_mut() {
@@ -7291,19 +7268,14 @@ impl RavPdfApp {
                 return;
             }
 
-            // Read properties of current active page
-            let (page_size, page_h, zoom) = {
+            // Read properties of current active page; ALWAYS size from pw*zoom, ph*zoom so GPU scales smoothly during zoom.
+            let (page_size, page_h, zoom, current_page) = {
                 let tab = self.active_tab().unwrap();
                 let (pw, ph) = tab.get_page_dim(tab.current_page);
-                let tex_size = tab
-                    .page_texture
-                    .as_ref()
-                    .map(|t| t.size_vec2() / ctx.pixels_per_point())
-                    .unwrap_or_else(|| Vec2::new(pw * tab.zoom, ph * tab.zoom));
-                (tex_size, ph, tab.zoom)
+                (Vec2::new(pw * tab.zoom, ph * tab.zoom), ph, tab.zoom, tab.current_page)
             };
 
-            ScrollArea::both()
+            let single_out = ScrollArea::both()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     if page_size.x <= 0.0 || page_size.y <= 0.0 {
@@ -7321,6 +7293,34 @@ impl RavPdfApp {
                         })
                         .inner;
 
+                    // Compute normalized visible rect for viewport-clipped high-zoom region rendering.
+                    let clip = ui.clip_rect().intersect(rect);
+                    let visible_page_uv = if clip.is_positive() && rect.width() > 0.0 && rect.height() > 0.0 {
+                        Some(Rect::from_min_max(
+                            Pos2::new(
+                                ((clip.min.x - rect.min.x) / rect.width()).clamp(0.0, 1.0),
+                                ((clip.min.y - rect.min.y) / rect.height()).clamp(0.0, 1.0),
+                            ),
+                            Pos2::new(
+                                ((clip.max.x - rect.min.x) / rect.width()).clamp(0.0, 1.0),
+                                ((clip.max.y - rect.min.y) / rect.height()).clamp(0.0, 1.0),
+                            ),
+                        ))
+                    } else {
+                        None
+                    };
+
+                    // Queue async background render (debounced during active zoom, immediate on settle/page switch).
+                    if let Some(tab_idx) = self.active_tab_idx {
+                        self.tabs[tab_idx].request_main_page_render(
+                            ctx,
+                            &mut self.render_pool,
+                            plate_cfg_opt.as_ref(),
+                            soft_proof.as_ref(),
+                            visible_page_uv,
+                        );
+                    }
+
                     // 1. Draw page background and soft drop shadow
                     ui.painter().rect_filled(
                         rect.translate(Vec2::new(0.0_f32, 4.0_f32)).expand(6.0_f32),
@@ -7334,25 +7334,115 @@ impl RavPdfApp {
                     );
                     ui.painter().rect_filled(rect, 0.0_f32, Color32::WHITE);
 
-                    // 2. Paint raster page texture
+                    // 2. Paint cached full-page base fallback (when high-zoom tiles/region or reload is active),
+                    //    then paint crisp 512x512 tiles or main/region texture mapped to exact sub-rects.
                     if let Some(tab) = self.active_tab() {
-                        if let Some(ref tex) = tab.page_texture {
-                            ui.painter().image(
-                                tex.id(),
-                                rect,
-                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
+                        let base_matches = tab.base_page_meta.as_ref().is_some_and(|m| {
+                            m.page_index == tab.current_page
+                                && m.rotation == tab.rotation
+                                && m.doc_revision == tab.doc_revision
+                        });
+                        let active_tile_q = tab.active_tile_scale_q;
+                        let main_is_region = tab
+                            .page_texture_meta
+                            .as_ref()
+                            .is_some_and(|m| m.region.is_some());
+
+                        if base_matches
+                            && (active_tile_q.is_some()
+                                || tab.page_texture.is_none()
+                                || main_is_region)
+                        {
+                            if let Some(ref base_tex) = tab.base_page_texture {
+                                ui.painter().image(
+                                    base_tex.id(),
+                                    rect,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            }
+                        }
+
+                        let mut drew_any_tile = false;
+                        if let Some(scale_q) = active_tile_q {
+                            for (&(pg, _tx, _ty, sq), tile) in &tab.tile_entries {
+                                if pg == tab.current_page
+                                    && sq == scale_q
+                                    && tile.doc_revision == tab.doc_revision
+                                    && tile.rotation == tab.rotation
+                                {
+                                    let fw = tile.full_page_size_px.0.max(1) as f32;
+                                    let fh = tile.full_page_size_px.1.max(1) as f32;
+                                    let x0 = tile.region.x as f32 / fw;
+                                    let y0 = tile.region.y as f32 / fh;
+                                    let x1 = tile.region.x.saturating_add(tile.region.width) as f32 / fw;
+                                    let y1 = tile.region.y.saturating_add(tile.region.height) as f32 / fh;
+                                    let tile_rect = Rect::from_min_max(
+                                        Pos2::new(
+                                            rect.min.x + x0 * rect.width(),
+                                            rect.min.y + y0 * rect.height(),
+                                        ),
+                                        Pos2::new(
+                                            rect.min.x + x1 * rect.width(),
+                                            rect.min.y + y1 * rect.height(),
+                                        ),
+                                    );
+                                    if tile_rect.intersects(ui.clip_rect()) {
+                                        ui.painter().image(
+                                            tile.handle.id(),
+                                            tile_rect,
+                                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                            Color32::WHITE,
+                                        );
+                                        drew_any_tile = true;
+                                    }
+                                }
+                            }
+                        }
+
+                        if !drew_any_tile && (active_tile_q.is_none() || !base_matches) {
+                            if let Some(ref tex) = tab.page_texture {
+                                let draw_rect = if let Some(ref meta) = tab.page_texture_meta {
+                                    if let Some(reg) = meta.region {
+                                        let fw = meta.full_page_size_px.0.max(1) as f32;
+                                        let fh = meta.full_page_size_px.1.max(1) as f32;
+                                        let x0 = reg.x as f32 / fw;
+                                        let y0 = reg.y as f32 / fh;
+                                        let x1 = (reg.x.saturating_add(reg.width)) as f32 / fw;
+                                        let y1 = (reg.y.saturating_add(reg.height)) as f32 / fh;
+                                        Rect::from_min_max(
+                                            Pos2::new(
+                                                rect.min.x + x0 * rect.width(),
+                                                rect.min.y + y0 * rect.height(),
+                                            ),
+                                            Pos2::new(
+                                                rect.min.x + x1 * rect.width(),
+                                                rect.min.y + y1 * rect.height(),
+                                            ),
+                                        )
+                                    } else {
+                                        rect
+                                    }
+                                } else {
+                                    rect
+                                };
+                                ui.painter().image(
+                                    tex.id(),
+                                    draw_rect,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            }
                         }
                     }
 
-                    // 3. Interactive Form Fields Overlay (FR-11.2)
-                    let current_page = self.active_tab().map(|t| t.current_page).unwrap_or(0);
+                    // 3. Interactive Form Fields Overlay (FR-11.2) — cached per (doc_revision, page_index)
                     let mut field_updates: Vec<(ravpdf_core::object::ObjectId, String)> = Vec::new();
 
-                    if let Some(tab) = self.active_tab() {
-                        if let Ok(fields) = get_page_form_fields(&tab.doc, current_page) {
-                            for field in fields {
+                    if let Some(tab_idx) = self.active_tab_idx {
+                        let tab = &mut self.tabs[tab_idx];
+                        let fields = tab.get_cached_form_fields(current_page);
+                        for field in fields {
                                 if let Some(field_id) = field.id {
                                     // Convert PDF coordinates (origin bottom-left) to canvas screen space
                                     let x_min = rect.min.x + (field.rect[0] as f32) * zoom;
@@ -7530,13 +7620,14 @@ impl RavPdfApp {
                                 }
                             }
                         }
-                    }
 
-                    // 3b. Interactive Hyperlinks Overlay (FR-20.1, FR-20.2)
+                    // 3b. Interactive Hyperlinks Overlay (FR-20.1, FR-20.2) — cached per (doc_revision, page_index)
                     let mut jump_target_page: Option<usize> = None;
-                    if let Some(tab) = self.active_tab() {
-                        if let Ok(annots) = get_page_annotations(&tab.doc, current_page) {
-                            for annot in annots {
+                    if let Some(tab_idx) = self.active_tab_idx {
+                        let tab = &mut self.tabs[tab_idx];
+                        let tab_doc = tab.doc.snapshot();
+                        let annots = tab.get_cached_annotations(current_page);
+                        for annot in annots {
                                 if let AnnotationType::Link { ref action, border_width, .. } = annot.annot_type {
                                     let x_min = rect.min.x + (annot.rect[0] as f32) * zoom;
                                     let x_max = rect.min.x + (annot.rect[2] as f32) * zoom;
@@ -7576,11 +7667,9 @@ impl RavPdfApp {
                                                 ui.label(format!("{} Destination: {}", egui_phosphor::regular::ARROW_RIGHT, n));
                                             });
                                             if resp.clicked() {
-                                                if let Some(tab) = self.active_tab() {
-                                                    if let Ok(dests) = get_named_destinations(&tab.doc) {
-                                                        if let Some(d) = dests.iter().find(|d| d.name == *n) {
-                                                            jump_target_page = Some(d.page_index);
-                                                        }
+                                                if let Ok(dests) = get_named_destinations(&tab_doc) {
+                                                    if let Some(d) = dests.iter().find(|d| d.name == *n) {
+                                                        jump_target_page = Some(d.page_index);
                                                     }
                                                 }
                                             }
@@ -7623,12 +7712,11 @@ impl RavPdfApp {
                                 }
                             }
                         }
-                    }
 
                     if let Some(target) = jump_target_page {
                         let in_bounds = self
                             .active_tab()
-                            .is_some_and(|tab| target < tab.doc.page_count());
+                            .is_some_and(|tab| target < tab.page_count());
                         if in_bounds {
                             self.record_page_navigation(target);
                         }
@@ -7912,36 +8000,32 @@ impl RavPdfApp {
                                 self.active_pencil_points.push(pos);
                             } else if self.active_tool == ActiveTool::Select {
                                 let mut hit_annot = None;
-                                if let Some(tab) = self.active_tab() {
-                                    if let Ok(annots) = get_page_annotations(&tab.doc, current_page) {
-                                        for a in annots {
-                                            let ax1 = rect.min.x + (a.rect[0] as f32) * zoom;
-                                            let ax2 = rect.min.x + (a.rect[2] as f32) * zoom;
-                                            let ay1 = rect.min.y + (page_h - a.rect[3] as f32) * zoom;
-                                            let ay2 = rect.min.y + (page_h - a.rect[1] as f32) * zoom;
-                                            let a_rect = Rect::from_min_max(Pos2::new(ax1.min(ax2), ay1.min(ay2)), Pos2::new(ax1.max(ax2), ay1.max(ay2))).expand(4.0);
-                                            if a_rect.contains(pos) {
-                                                hit_annot = Some(a);
-                                                break;
-                                            }
+                                if let Some(tab) = self.active_tab_mut() {
+                                    for a in tab.get_cached_annotations(current_page) {
+                                        let ax1 = rect.min.x + (a.rect[0] as f32) * zoom;
+                                        let ax2 = rect.min.x + (a.rect[2] as f32) * zoom;
+                                        let ay1 = rect.min.y + (page_h - a.rect[3] as f32) * zoom;
+                                        let ay2 = rect.min.y + (page_h - a.rect[1] as f32) * zoom;
+                                        let a_rect = Rect::from_min_max(Pos2::new(ax1.min(ax2), ay1.min(ay2)), Pos2::new(ax1.max(ax2), ay1.max(ay2))).expand(4.0);
+                                        if a_rect.contains(pos) {
+                                            hit_annot = Some(a.clone());
+                                            break;
                                         }
                                     }
                                 }
 
                                 let mut hit_field = None;
                                 if !self.form_test_mode && hit_annot.is_none() {
-                                    if let Some(tab) = self.active_tab() {
-                                        if let Ok(fields) = get_page_form_fields(&tab.doc, current_page) {
-                                            for f in fields {
-                                                let fx1 = rect.min.x + (f.rect[0] as f32) * zoom;
-                                                let fx2 = rect.min.x + (f.rect[2] as f32) * zoom;
-                                                let fy1 = rect.min.y + (page_h - f.rect[3] as f32) * zoom;
-                                                let fy2 = rect.min.y + (page_h - f.rect[1] as f32) * zoom;
-                                                let f_rect = Rect::from_min_max(Pos2::new(fx1.min(fx2), fy1.min(fy2)), Pos2::new(fx1.max(fx2), fy1.max(fy2))).expand(4.0);
-                                                if f_rect.contains(pos) {
-                                                    hit_field = Some(f);
-                                                    break;
-                                                }
+                                    if let Some(tab) = self.active_tab_mut() {
+                                        for f in tab.get_cached_form_fields(current_page) {
+                                            let fx1 = rect.min.x + (f.rect[0] as f32) * zoom;
+                                            let fx2 = rect.min.x + (f.rect[2] as f32) * zoom;
+                                            let fy1 = rect.min.y + (page_h - f.rect[3] as f32) * zoom;
+                                            let fy2 = rect.min.y + (page_h - f.rect[1] as f32) * zoom;
+                                            let f_rect = Rect::from_min_max(Pos2::new(fx1.min(fx2), fy1.min(fy2)), Pos2::new(fx1.max(fx2), fy1.max(fy2))).expand(4.0);
+                                            if f_rect.contains(pos) {
+                                                hit_field = Some(f.clone());
+                                                break;
                                             }
                                         }
                                     }
@@ -8156,7 +8240,16 @@ impl RavPdfApp {
                                 );
 
                                 if let Some(tab) = self.active_tab() {
-                                    if let Some(ref tex) = tab.page_texture {
+                                    let loupe_tex = if tab
+                                        .page_texture_meta
+                                        .as_ref()
+                                        .is_some_and(|m| m.region.is_none())
+                                    {
+                                        tab.page_texture.as_ref()
+                                    } else {
+                                        tab.base_page_texture.as_ref().or(tab.page_texture.as_ref())
+                                    };
+                                    if let Some(tex) = loupe_tex {
                                         let loupe_rect = Rect::from_center_size(ptr_pos, Vec2::splat(radius * 2.0));
                                         ui.painter().image(
                                             tex.id(),
@@ -8495,7 +8588,7 @@ impl RavPdfApp {
                                             let target_zoom = (tab.zoom * factor).clamp(0.01_f32, 64.0_f32);
                                             tab.zoom = target_zoom;
                                             tab.target_zoom = target_zoom;
-                                            tab.invalidate_render();
+                                            tab.last_zoom_change_at = None;
                                             self.status_message = format!(
                                                 "Marquee zoom: {:.0}%",
                                                 target_zoom * 100.0_f32
@@ -8811,36 +8904,32 @@ impl RavPdfApp {
                                     }
                                     if !pill_clicked {
                                         let mut hit_annot = None;
-                                        if let Some(tab) = self.active_tab() {
-                                            if let Ok(annots) = get_page_annotations(&tab.doc, current_page) {
-                                                for a in annots {
-                                                    let ax1 = rect.min.x + (a.rect[0] as f32) * zoom;
-                                                    let ax2 = rect.min.x + (a.rect[2] as f32) * zoom;
-                                                    let ay1 = rect.min.y + (page_h - a.rect[3] as f32) * zoom;
-                                                    let ay2 = rect.min.y + (page_h - a.rect[1] as f32) * zoom;
-                                                    let a_rect = Rect::from_min_max(Pos2::new(ax1.min(ax2), ay1.min(ay2)), Pos2::new(ax1.max(ax2), ay1.max(ay2))).expand(4.0);
-                                                    if a_rect.contains(pos) {
-                                                        hit_annot = Some(a);
-                                                        break;
-                                                    }
+                                        if let Some(tab) = self.active_tab_mut() {
+                                            for a in tab.get_cached_annotations(current_page) {
+                                                let ax1 = rect.min.x + (a.rect[0] as f32) * zoom;
+                                                let ax2 = rect.min.x + (a.rect[2] as f32) * zoom;
+                                                let ay1 = rect.min.y + (page_h - a.rect[3] as f32) * zoom;
+                                                let ay2 = rect.min.y + (page_h - a.rect[1] as f32) * zoom;
+                                                let a_rect = Rect::from_min_max(Pos2::new(ax1.min(ax2), ay1.min(ay2)), Pos2::new(ax1.max(ax2), ay1.max(ay2))).expand(4.0);
+                                                if a_rect.contains(pos) {
+                                                    hit_annot = Some(a.clone());
+                                                    break;
                                                 }
                                             }
                                         }
 
                                         let mut hit_field = None;
                                         if hit_annot.is_none() {
-                                            if let Some(tab) = self.active_tab() {
-                                                if let Ok(fields) = get_page_form_fields(&tab.doc, current_page) {
-                                                    for f in fields {
-                                                        let fx1 = rect.min.x + (f.rect[0] as f32) * zoom;
-                                                        let fx2 = rect.min.x + (f.rect[2] as f32) * zoom;
-                                                        let fy1 = rect.min.y + (page_h - f.rect[3] as f32) * zoom;
-                                                        let fy2 = rect.min.y + (page_h - f.rect[1] as f32) * zoom;
-                                                        let f_rect = Rect::from_min_max(Pos2::new(fx1.min(fx2), fy1.min(fy2)), Pos2::new(fx1.max(fx2), fy1.max(fy2))).expand(4.0);
-                                                        if f_rect.contains(pos) {
-                                                            hit_field = Some(f);
-                                                            break;
-                                                        }
+                                            if let Some(tab) = self.active_tab_mut() {
+                                                for f in tab.get_cached_form_fields(current_page) {
+                                                    let fx1 = rect.min.x + (f.rect[0] as f32) * zoom;
+                                                    let fx2 = rect.min.x + (f.rect[2] as f32) * zoom;
+                                                    let fy1 = rect.min.y + (page_h - f.rect[3] as f32) * zoom;
+                                                    let fy2 = rect.min.y + (page_h - f.rect[1] as f32) * zoom;
+                                                    let f_rect = Rect::from_min_max(Pos2::new(fx1.min(fx2), fy1.min(fy2)), Pos2::new(fx1.max(fx2), fy1.max(fy2))).expand(4.0);
+                                                    if f_rect.contains(pos) {
+                                                        hit_field = Some(f.clone());
+                                                        break;
                                                     }
                                                 }
                                             }
@@ -9069,6 +9158,10 @@ impl RavPdfApp {
                         }
                     }
                 });
+            self.last_canvas_scroll_id = Some(single_out.id);
+            self.last_canvas_viewport = Some(single_out.inner_rect);
+            self.last_canvas_scroll_offset = single_out.state.offset;
+            self.last_canvas_avail_w = single_out.inner_rect.width();
         });
     }
 
@@ -10843,12 +10936,8 @@ impl RavPdfApp {
                         output_directory: out_dir.clone(),
                         actions,
                     };
-                    let result = execute_batch(&job);
-                    self.status_message = format!(
-                        "Batch execution finished: {}/{} succeeded",
-                        result.successful_files, result.total_files
-                    );
-                    self.batch_result = Some(result);
+                    self.job_manager.spawn_batch(ctx, job);
+                    self.status_message = "Running batch action in background...".into();
                 }
             }
             if close {
@@ -11223,7 +11312,7 @@ impl RavPdfApp {
                                     embed_ltv,
                                 };
                                 match sign_pdf_document_advanced(
-                                    tab.doc.clone(),
+                                    (*tab.doc).clone(),
                                     curr,
                                     &digital_id,
                                     &opts,
@@ -11231,7 +11320,7 @@ impl RavPdfApp {
                                     Ok(signed_bytes) => {
                                         match PdfDocument::load_from_bytes(&signed_bytes) {
                                             Ok(new_doc) => {
-                                                tab.doc = new_doc;
+                                                *tab.doc = new_doc;
                                                 tab.raw_file_bytes = Some(signed_bytes);
                                                 tab.is_modified = true;
                                                 tab.invalidate_render();
@@ -12668,31 +12757,16 @@ impl RavPdfApp {
             }
             if run_folder && !self.search_query.trim().is_empty() {
                 if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                    match search_folder(
-                        &folder,
+                    self.job_manager.spawn_folder_search(
+                        ctx,
+                        folder,
                         self.adv_search_folder_recursive,
-                        &self.search_query,
+                        self.search_query.clone(),
                         self.search_is_regex,
                         self.search_case_sensitive,
                         self.search_whole_word,
-                    ) {
-                        Ok(hits) => {
-                            self.adv_search_results = hits
-                                .into_iter()
-                                .map(|h| {
-                                    (
-                                        h.path
-                                            .file_name()
-                                            .map(|n| n.to_string_lossy().into_owned())
-                                            .unwrap_or_default(),
-                                        Some(h.match_info.page_index),
-                                        h.match_info.context_snippet,
-                                    )
-                                })
-                                .collect();
-                        }
-                        Err(e) => self.status_message = format!("Folder search error: {}", e),
-                    }
+                    );
+                    self.status_message = "Searching folder in background...".into();
                 }
             }
             if run_build_index {
@@ -12702,23 +12776,13 @@ impl RavPdfApp {
                         .add_filter("JSON", &["json"])
                         .save_file(),
                 ) {
-                    match build_folder_index(&folder, self.adv_search_folder_recursive).and_then(
-                        |idx| {
-                            let json = idx.to_json()?;
-                            std::fs::write(&dest, json)?;
-                            Ok((idx.documents.len(), idx.postings.len()))
-                        },
-                    ) {
-                        Ok((docs, terms)) => {
-                            self.status_message = format!(
-                                "Built index ({} PDFs, {} terms) -> {}",
-                                docs,
-                                terms,
-                                dest.display()
-                            );
-                        }
-                        Err(e) => self.status_message = format!("Index build error: {}", e),
-                    }
+                    self.job_manager.spawn_build_index(
+                        ctx,
+                        folder,
+                        self.adv_search_folder_recursive,
+                        dest,
+                    );
+                    self.status_message = "Building search index in background...".into();
                 }
             }
             if run_query_index && !self.search_query.trim().is_empty() {
@@ -14502,36 +14566,21 @@ impl RavPdfApp {
                     preserve_appearance: true,
                 };
 
-                let ocr_outcome = if let Some(tab) = self.active_tab_mut() {
+                if let Some(tab) = self.active_tab() {
                     let page_range = if all_pages {
                         None
                     } else {
                         Some(vec![tab.current_page])
                     };
-                    let outcome = perform_ocr_document(&mut tab.doc, &cfg, page_range.as_deref());
-                    if outcome.is_ok() {
-                        tab.is_modified = true;
-                        tab.invalidate_render();
-                    }
-                    Some(outcome)
-                } else {
-                    None
-                };
-
-                if let Some(outcome) = ocr_outcome {
-                    match outcome {
-                        Ok(res) => {
-                            self.status_message = format!(
-                                "OCR completed: {} words recognized across {} page(s)",
-                                res.total_words,
-                                res.pages.len()
-                            );
-                            self.ocr_result = Some(res);
-                        }
-                        Err(e) => {
-                            self.status_message = format!("OCR failed: {}", e);
-                        }
-                    }
+                    self.job_manager.spawn_ocr(
+                        ctx,
+                        tab.id,
+                        tab.doc_revision,
+                        tab.doc.snapshot(),
+                        cfg,
+                        page_range,
+                    );
+                    self.status_message = "Running OCR in background...".into();
                 }
             }
 
@@ -18252,6 +18301,113 @@ impl RavPdfApp {
             }
         }
     }
+    fn drain_render_results(&mut self, ctx: &egui::Context) {
+        let results = self.render_pool.drain_results();
+        for res in results {
+            let tab_id = res.slot.tab_id;
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                let analysis = tab.install_render_result(ctx, res);
+                if analysis.is_some() && self.active_tab().is_some_and(|t| t.id == tab_id) {
+                    self.separation_analysis = analysis;
+                }
+            }
+        }
+    }
+    fn drain_background_jobs(&mut self) {
+        let completed = self.job_manager.drain();
+        for item in completed {
+            match item {
+                jobs::BackgroundJobResult::Search {
+                    tab_id,
+                    job_id,
+                    result,
+                } => {
+                    if job_id != self.job_manager.latest_search_job_id {
+                        continue;
+                    }
+                    if self.active_tab().is_some_and(|t| t.id == tab_id) {
+                        match result {
+                            Ok(matches) => {
+                                let count = matches.len();
+                                self.search_results = matches;
+                                self.current_search_idx = 0;
+                                if let Some(first) = self.search_results.first() {
+                                    let page_idx = first.page_index;
+                                    self.record_page_navigation(page_idx);
+                                }
+                                self.status_message = format!("Found {} match(es)", count);
+                            }
+                            Err(e) => self.status_message = format!("Search error: {}", e),
+                        }
+                    }
+                }
+                jobs::BackgroundJobResult::FolderSearch { result, .. } => match result {
+                    Ok(hits) => {
+                        let count = hits.len();
+                        self.adv_search_results = hits
+                            .into_iter()
+                            .map(|h| {
+                                (
+                                    h.path
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_default(),
+                                    Some(h.match_info.page_index),
+                                    h.match_info.context_snippet,
+                                )
+                            })
+                            .collect();
+                        self.status_message = format!("Folder search found {} match(es)", count);
+                    }
+                    Err(e) => self.status_message = format!("Folder search error: {}", e),
+                },
+                jobs::BackgroundJobResult::BuildIndex { dest, result, .. } => match result {
+                    Ok((docs, terms)) => {
+                        self.status_message = format!(
+                            "Built index ({} PDFs, {} terms) -> {}",
+                            docs,
+                            terms,
+                            dest.display()
+                        );
+                    }
+                    Err(e) => self.status_message = format!("Index build error: {}", e),
+                },
+                jobs::BackgroundJobResult::Ocr {
+                    tab_id,
+                    base_doc_revision,
+                    result,
+                    ..
+                } => match result {
+                    Ok((new_doc, res)) => {
+                        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                            if tab.doc_revision == base_doc_revision {
+                                *tab.doc = new_doc;
+                                tab.is_modified = true;
+                                tab.invalidate_render();
+                                self.status_message = format!(
+                                    "OCR completed: {} words recognized across {} page(s)",
+                                    res.total_words,
+                                    res.pages.len()
+                                );
+                                self.ocr_result = Some(res);
+                            } else {
+                                self.status_message =
+                                    "OCR finished, but document was edited in the meantime; result discarded".into();
+                            }
+                        }
+                    }
+                    Err(e) => self.status_message = format!("OCR failed: {}", e),
+                },
+                jobs::BackgroundJobResult::Batch { result, .. } => {
+                    self.status_message = format!(
+                        "Batch execution finished: {}/{} succeeded",
+                        result.successful_files, result.total_files
+                    );
+                    self.batch_result = Some(result);
+                }
+            }
+        }
+    }
 }
 
 impl eframe::App for RavPdfApp {
@@ -18263,8 +18419,10 @@ impl eframe::App for RavPdfApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Enforce window title header strictly as "RAV PDF"
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title("RAV PDF".to_string()));
+        // Register UI context with background workers and apply any finished renders/jobs immediately.
+        self.render_pool.set_context(ctx);
+        self.drain_render_results(ctx);
+        self.drain_background_jobs();
 
         // 0. Intercept Window Close if there are unsaved changes (NFR-03.1, NFR-03.2)
         if ctx.input(|i| i.viewport().close_requested()) {
@@ -18321,108 +18479,6 @@ impl eframe::App for RavPdfApp {
     }
 }
 
-fn setup_custom_theme(ctx: &egui::Context, dark: bool) {
-    let mut visuals = if dark {
-        egui::Visuals::dark()
-    } else {
-        egui::Visuals::light()
-    };
-    visuals.dark_mode = dark;
-
-    if dark {
-        visuals.panel_fill = Color32::from_rgb(24, 24, 27); // Zinc 900
-        visuals.window_fill = Color32::from_rgb(32, 32, 36);
-        visuals.faint_bg_color = Color32::from_rgb(39, 39, 42); // Zinc 800
-        visuals.extreme_bg_color = Color32::from_rgb(18, 18, 20); // Canvas & input background
-        visuals.code_bg_color = Color32::from_rgb(28, 28, 32);
-
-        visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(63, 63, 70));
-        visuals.window_rounding = egui::Rounding::same(8.0);
-        visuals.menu_rounding = egui::Rounding::same(6.0);
-
-        let rounding = egui::Rounding::same(5.0);
-
-        visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(30, 30, 34);
-        visuals.widgets.noninteractive.bg_stroke =
-            Stroke::new(1.0_f32, Color32::from_rgb(48, 48, 56));
-        visuals.widgets.noninteractive.fg_stroke =
-            Stroke::new(1.0_f32, Color32::from_rgb(228, 228, 231));
-        visuals.widgets.noninteractive.rounding = rounding;
-
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(39, 39, 44);
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(58, 58, 66));
-        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(220, 220, 225));
-        visuals.widgets.inactive.rounding = rounding;
-
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(52, 52, 60);
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(59, 130, 246));
-        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-        visuals.widgets.hovered.rounding = rounding;
-
-        visuals.widgets.active.bg_fill = Color32::from_rgb(37, 99, 235);
-        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(96, 165, 250));
-        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-        visuals.widgets.active.rounding = rounding;
-
-        visuals.widgets.open.bg_fill = Color32::from_rgb(44, 44, 50);
-        visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(59, 130, 246));
-        visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-        visuals.widgets.open.rounding = rounding;
-
-        visuals.selection.bg_fill = Color32::from_rgb(37, 99, 235);
-        visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(96, 165, 250));
-    } else {
-        visuals.panel_fill = Color32::from_rgb(241, 245, 249); // Slate 100
-        visuals.window_fill = Color32::from_rgb(255, 255, 255);
-        visuals.faint_bg_color = Color32::from_rgb(248, 250, 252); // Slate 50
-        visuals.extreme_bg_color = Color32::from_rgb(226, 232, 240); // Slate 200
-        visuals.code_bg_color = Color32::from_rgb(241, 245, 249);
-
-        visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(203, 213, 225));
-        visuals.window_rounding = egui::Rounding::same(8.0);
-        visuals.menu_rounding = egui::Rounding::same(6.0);
-
-        let rounding = egui::Rounding::same(5.0);
-
-        visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(248, 250, 252);
-        visuals.widgets.noninteractive.bg_stroke =
-            Stroke::new(1.0_f32, Color32::from_rgb(226, 232, 240));
-        visuals.widgets.noninteractive.fg_stroke =
-            Stroke::new(1.0_f32, Color32::from_rgb(30, 41, 59));
-        visuals.widgets.noninteractive.rounding = rounding;
-
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(255, 255, 255);
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(203, 213, 225));
-        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(15, 23, 42));
-        visuals.widgets.inactive.rounding = rounding;
-
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(238, 242, 246);
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(37, 99, 235));
-        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(15, 23, 42));
-        visuals.widgets.hovered.rounding = rounding;
-
-        visuals.widgets.active.bg_fill = Color32::from_rgb(37, 99, 235);
-        visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(29, 78, 216));
-        visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-        visuals.widgets.active.rounding = rounding;
-
-        visuals.widgets.open.bg_fill = Color32::from_rgb(241, 245, 249);
-        visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(37, 99, 235));
-        visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(15, 23, 42));
-        visuals.widgets.open.rounding = rounding;
-
-        visuals.selection.bg_fill = Color32::from_rgb(37, 99, 235);
-        visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(29, 78, 216));
-    }
-
-    ctx.set_visuals(visuals);
-
-    let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(6.0, 5.0);
-    style.spacing.button_padding = egui::vec2(8.0, 4.0);
-    ctx.set_style(style);
-}
-
 fn main() -> eframe::Result<()> {
     tracing_subscriber::fmt::init();
 
@@ -18436,8 +18492,9 @@ fn main() -> eframe::Result<()> {
         }
     }
 
-    let icon_data =
-        if let Ok(img) = image::load_from_memory(include_bytes!("../../../assets/logo.png")) {
+    let icon_data = if let Ok(img) =
+        image::load_from_memory(include_bytes!("../../../assets/logo_icon.png"))
+    {
             let rgba = img.into_rgba8();
             let (width, height) = rgba.dimensions();
             Some(std::sync::Arc::new(egui::IconData {

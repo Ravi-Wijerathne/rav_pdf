@@ -76,3 +76,7 @@ ureq = { version = "2", default-features = false, features = ["tls"] }
 resvg = { version = "0.44", default-features = false, features = ["text", "system-fonts"] }
 scraper = { version = "0.20", default-features = false }
 lettre = { version = "=0.11.19", default-features = false, features = ["smtp-transport", "builder", "hostname", "rustls-tls"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

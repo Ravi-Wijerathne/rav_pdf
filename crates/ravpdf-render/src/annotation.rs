@@ -6,6 +6,7 @@
 //! - FR-09.1 - FR-09.5 (Rectangles, Circles, Lines)
 //! - FR-10.1 - FR-10.4 (Rubber stamps)
 
+use crate::cache::RenderCache;
 use crate::interpreter::ContentInterpreter;
 use ravpdf_core::document::PdfDocument;
 use ravpdf_core::object::{Object, PdfDictionary};
@@ -44,6 +45,31 @@ pub fn render_page_annotations_with_ocgs(
         None => return,
     };
 
+    render_page_dict_annotations_with_ocgs(
+        pixmap,
+        doc,
+        page_dict,
+        crop_box,
+        zoom,
+        hidden_ocgs,
+        (0.0, 0.0),
+        None,
+    );
+}
+
+/// Renders annotations from an already-resolved page dictionary with optional viewport offset
+/// and shared render cache (avoids re-traversing the page tree).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_page_dict_annotations_with_ocgs(
+    pixmap: &mut Pixmap,
+    doc: &PdfDocument,
+    page_dict: &PdfDictionary,
+    crop_box: [f64; 4],
+    zoom: f32,
+    hidden_ocgs: &HashSet<String>,
+    viewport_offset: (f32, f32),
+    cache: Option<&RenderCache>,
+) {
     let annots_array = match page_dict
         .get("Annots")
         .and_then(|obj| doc.resolve(obj))
@@ -63,7 +89,17 @@ pub fn render_page_annotations_with_ocgs(
         };
 
         if let Some(dict) = annot_dict {
-            render_single_annotation(pixmap, doc, dict, crop_box, page_h, zoom, hidden_ocgs);
+            render_single_annotation(
+                pixmap,
+                doc,
+                dict,
+                crop_box,
+                page_h,
+                zoom,
+                hidden_ocgs,
+                viewport_offset,
+                cache,
+            );
         }
     }
 }
@@ -101,6 +137,7 @@ fn is_annotation_hidden(
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_single_annotation(
     pixmap: &mut Pixmap,
     doc: &PdfDocument,
@@ -109,6 +146,8 @@ fn render_single_annotation(
     _page_h: f32,
     zoom: f32,
     hidden_ocgs: &HashSet<String>,
+    viewport_offset: (f32, f32),
+    cache: Option<&RenderCache>,
 ) {
     if is_annotation_hidden(doc, dict, hidden_ocgs) {
         return;
@@ -127,6 +166,28 @@ fn render_single_annotation(
                 arr[3].as_f64().unwrap_or(0.0),
             ]
         });
+
+    let (off_x, off_y) = viewport_offset;
+    let pm_w = pixmap.width() as f32;
+    let pm_h = pixmap.height() as f32;
+
+    // Early viewport culling when rendering zoomed regions.
+    if let Some([ax1, ay1, ax2, ay2]) = annot_rect {
+        if ax1.is_finite() && ay1.is_finite() && ax2.is_finite() && ay2.is_finite() {
+            let rx_c = ((ax1.min(ax2) - crop_box[0]) as f32) * zoom - off_x;
+            let ry_c = ((crop_box[3] - ay1.max(ay2)) as f32) * zoom - off_y;
+            let rw_c = ((ax2 - ax1).abs() as f32) * zoom;
+            let rh_c = ((ay2 - ay1).abs() as f32) * zoom;
+            let margin = (8.0 * zoom).max(16.0);
+            if rx_c + rw_c < -margin
+                || rx_c > pm_w + margin
+                || ry_c + rh_c < -margin
+                || ry_c > pm_h + margin
+            {
+                return;
+            }
+        }
+    }
 
     // 1. If an appearance stream exists (/AP << /N stream_or_state_dict >>), render it first
     if let Some(ap_dict) = dict
@@ -154,8 +215,16 @@ fn render_single_annotation(
                     .get("Resources")
                     .and_then(|obj| doc.resolve(obj))
                     .and_then(Object::as_dict);
-                let mut interpreter = ContentInterpreter::with_doc(pixmap, doc, crop_box, zoom);
-                interpreter.hidden_ocgs = hidden_ocgs.clone();
+                let mut interpreter = ContentInterpreter::with_doc_and_viewport(
+                    pixmap,
+                    doc,
+                    crop_box,
+                    zoom,
+                    viewport_offset,
+                    cache,
+                    hidden_ocgs,
+                    false,
+                );
                 if let Err(err) = interpreter.render_appearance_stream(s, annot_rect, ap_resources)
                 {
                     tracing::warn!(error = %err, "Failed to render annotation appearance stream");
@@ -180,8 +249,8 @@ fn render_single_annotation(
         _ => return,
     };
 
-    let rx = ((x1.min(x2) - crop_box[0]) as f32 * zoom).round();
-    let ry = ((crop_box[3] - y1.max(y2)) as f32 * zoom).round();
+    let rx = ((x1.min(x2) - crop_box[0]) as f32 * zoom).round() - off_x;
+    let ry = ((crop_box[3] - y1.max(y2)) as f32 * zoom).round() - off_y;
     let rw = ((x2 - x1).abs() as f32 * zoom).round().max(1.0);
     let rh = ((y2 - y1).abs() as f32 * zoom).round().max(1.0);
 
@@ -341,10 +410,10 @@ fn render_single_annotation(
                     let lx2 = l_arr[2].as_f64().unwrap_or(x2);
                     let ly2 = l_arr[3].as_f64().unwrap_or(y2);
 
-                    let p1_x = (lx1 - crop_box[0]) as f32 * zoom;
-                    let p1_y = (crop_box[3] - ly1) as f32 * zoom;
-                    let p2_x = (lx2 - crop_box[0]) as f32 * zoom;
-                    let p2_y = (crop_box[3] - ly2) as f32 * zoom;
+                    let p1_x = (lx1 - crop_box[0]) as f32 * zoom - off_x;
+                    let p1_y = (crop_box[3] - ly1) as f32 * zoom - off_y;
+                    let p2_x = (lx2 - crop_box[0]) as f32 * zoom - off_x;
+                    let p2_y = (crop_box[3] - ly2) as f32 * zoom - off_y;
 
                     let mut paint = Paint::default();
                     paint.set_color(color);
@@ -471,8 +540,8 @@ fn render_single_annotation(
                         while i + 1 < coords.len() {
                             if let (Some(x), Some(y)) = (coords[i].as_f64(), coords[i + 1].as_f64())
                             {
-                                let px = (x - crop_box[0]) as f32 * zoom;
-                                let py = (crop_box[3] - y) as f32 * zoom;
+                                let px = (x - crop_box[0]) as f32 * zoom - off_x;
+                                let py = (crop_box[3] - y) as f32 * zoom - off_y;
                                 if !started {
                                     pb.move_to(px, py);
                                     started = true;
@@ -512,8 +581,8 @@ fn render_single_annotation(
                 let mut i = 0;
                 while i + 1 < vertices.len() {
                     if let (Some(x), Some(y)) = (vertices[i].as_f64(), vertices[i + 1].as_f64()) {
-                        let px = (x - crop_box[0]) as f32 * zoom;
-                        let py = (crop_box[3] - y) as f32 * zoom;
+                        let px = (x - crop_box[0]) as f32 * zoom - off_x;
+                        let py = (crop_box[3] - y) as f32 * zoom - off_y;
                         if !started {
                             pb.move_to(px, py);
                             started = true;
