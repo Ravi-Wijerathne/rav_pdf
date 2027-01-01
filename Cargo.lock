@@ -4514,6 +4514,7 @@ version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
+ "criterion",
  "epaint_default_fonts",
  "image",
  "ravpdf-core",
@@ -4541,6 +4542,7 @@ dependencies = [
  "ravpdf-edit",
  "ravpdf-forms",
  "ravpdf-render",
+ "rayon",
  "regex",
  "resvg",
  "rustybuzz",

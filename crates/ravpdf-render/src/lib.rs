@@ -8,16 +8,27 @@
 //! - NFR-01.2 (Sub-second page rendering performance)
 
 pub mod annotation;
+pub mod cache;
 pub mod color;
 pub mod interpreter;
 
 pub use annotation::render_page_annotations;
+pub use cache::RenderCache;
 pub use color::PdfColor;
 pub use interpreter::{ContentInterpreter, GraphicsState, RenderOptions};
 pub use tiny_skia::{Color, Pixmap};
 
 use ravpdf_core::document::PdfDocument;
 use ravpdf_core::error::{PdfError, Result};
+
+/// A sub-rectangle in rotated full-page pixel coordinates for viewport-clipped rendering (FR-01.3.1, NFR-01.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderRegion {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
 
 /// Rotates a Pixmap by 0, 90, 180, or 270 degrees clockwise (FR-01.3.4, FR-06.6).
 pub fn rotate_pixmap(src: Pixmap, angle: i64) -> Result<Pixmap> {
@@ -85,6 +96,71 @@ pub fn render_page(
     page_index: usize,
     options: &RenderOptions,
 ) -> Result<Pixmap> {
+    render_page_internal(doc, page_index, options, None, None, false)
+}
+
+/// Renders a single PDF page using a shared [`RenderCache`] to avoid re-decoding images and fonts.
+pub fn render_page_with_cache(
+    doc: &PdfDocument,
+    page_index: usize,
+    options: &RenderOptions,
+    cache: &RenderCache,
+) -> Result<Pixmap> {
+    render_page_internal(doc, page_index, options, None, Some(cache), false)
+}
+
+/// Renders a single PDF page (or just `region` in rotated full-page pixel space)
+/// using an optional shared [`RenderCache`]. Enables crisp rendering even at 6400% zoom
+/// while allocating only viewport-sized pixel buffers (FR-01.3.1, NFR-01.2, NFR-01.6).
+pub fn render_page_region(
+    doc: &PdfDocument,
+    page_index: usize,
+    options: &RenderOptions,
+    region: Option<RenderRegion>,
+    cache: Option<&RenderCache>,
+) -> Result<Pixmap> {
+    render_page_internal(doc, page_index, options, region, cache, false)
+}
+
+fn map_rotated_region_to_unrotated(
+    region: RenderRegion,
+    unrot_w: u32,
+    unrot_h: u32,
+    effective_rotation: i64,
+) -> Result<(u32, u32, u32, u32)> {
+    let (rot_w, rot_h) = match effective_rotation {
+        90 | 270 => (unrot_h, unrot_w),
+        _ => (unrot_w, unrot_h),
+    };
+    if region.x >= rot_w || region.y >= rot_h || region.width == 0 || region.height == 0 {
+        return Err(PdfError::InvalidStructure(
+            "Requested render region is empty or out of bounds".into(),
+        ));
+    }
+    let rx0 = region.x;
+    let ry0 = region.y;
+    let rw = region.width.min(rot_w - rx0);
+    let rh = region.height.min(rot_h - ry0);
+    let rx1 = rx0 + rw;
+    let ry1 = ry0 + rh;
+
+    let (ux, uy, uw, uh) = match effective_rotation {
+        90 => (ry0, unrot_h - rx1, rh, rw),
+        180 => (unrot_w - rx1, unrot_h - ry1, rw, rh),
+        270 => (unrot_w - ry1, rx0, rh, rw),
+        _ => (rx0, ry0, rw, rh),
+    };
+    Ok((ux, uy, uw, uh))
+}
+
+fn render_page_internal(
+    doc: &PdfDocument,
+    page_index: usize,
+    options: &RenderOptions,
+    region: Option<RenderRegion>,
+    cache: Option<&RenderCache>,
+    fast_images: bool,
+) -> Result<Pixmap> {
     let page = doc
         .get_page(page_index)
         .ok_or_else(|| PdfError::InvalidStructure(format!("Page {} out of range", page_index)))?;
@@ -116,8 +192,16 @@ pub fn render_page(
         ));
     }
 
-    let px_width = raw_w as u32;
-    let px_height = raw_h as u32;
+    let full_w = raw_w as u32;
+    let full_h = raw_h as u32;
+    let effective_rotation = (page.rotate + options.rotation).rem_euclid(360);
+
+    let (offset_x, offset_y, px_width, px_height) = if let Some(reg) = region {
+        map_rotated_region_to_unrotated(reg, full_w, full_h, effective_rotation)?
+    } else {
+        (0, 0, full_w, full_h)
+    };
+
     let total_pixels = (px_width as u64)
         .checked_mul(px_height as u64)
         .ok_or_else(|| {
@@ -135,12 +219,45 @@ pub fn render_page(
 
     pixmap.fill(options.background_color);
 
-    let content_bytes = doc.get_page_content(page_index).unwrap_or_default();
+    let viewport_offset = (offset_x as f32, offset_y as f32);
+
+    // Reuse cached decoded page content stream when available to skip Flate decompression on zoom/pan.
+    let owned_content;
+    let content_bytes: &[u8] = if let Some(cached) = cache.and_then(|c| c.get_content(page.id)) {
+        owned_content = cached;
+        &owned_content
+    } else {
+        let mut buf = Vec::new();
+        for content_id in &page.contents_ids {
+            if let Some(stream) = doc.get_object(*content_id).and_then(|o| o.as_stream()) {
+                if let Ok(decoded) = stream.decode() {
+                    if !buf.is_empty() {
+                        buf.push(b'\n');
+                    }
+                    buf.extend_from_slice(&decoded);
+                }
+            }
+        }
+        let arc: std::sync::Arc<[u8]> = std::sync::Arc::from(buf);
+        if let Some(c) = cache {
+            c.insert_content(page.id, std::sync::Arc::clone(&arc));
+        }
+        owned_content = arc;
+        &owned_content
+    };
+
     if !content_bytes.is_empty() {
-        let mut interpreter =
-            ContentInterpreter::with_doc(&mut pixmap, doc, page.crop_box, options.zoom);
-        interpreter.hidden_ocgs = options.hidden_ocgs.clone();
-        if let Err(err) = interpreter.interpret(&content_bytes, page.resources.as_ref()) {
+        let mut interpreter = ContentInterpreter::with_doc_and_viewport(
+            &mut pixmap,
+            doc,
+            page.crop_box,
+            options.zoom,
+            viewport_offset,
+            cache,
+            &options.hidden_ocgs,
+            fast_images,
+        );
+        if let Err(err) = interpreter.interpret(content_bytes, page.resources.as_ref()) {
             tracing::warn!(
                 page = page_index,
                 error = %err,
@@ -149,17 +266,21 @@ pub fn render_page(
         }
     }
 
-    // Render annotations on top of content streams (FR-01.1.1, FR-08, FR-09, FR-10)
-    annotation::render_page_annotations_with_ocgs(
-        &mut pixmap,
-        doc,
-        page_index,
-        page.crop_box,
-        options.zoom,
-        &options.hidden_ocgs,
-    );
+    // Render annotations on top of content streams (FR-01.1.1, FR-08, FR-09, FR-10),
+    // reusing the already-fetched page dictionary (avoids a third /Pages tree traversal).
+    if let Some(page_dict) = doc.get_object(page.id).and_then(|o| o.as_dict()) {
+        annotation::render_page_dict_annotations_with_ocgs(
+            &mut pixmap,
+            doc,
+            page_dict,
+            page.crop_box,
+            options.zoom,
+            &options.hidden_ocgs,
+            viewport_offset,
+            cache,
+        );
+    }
 
-    let effective_rotation = (page.rotate + options.rotation).rem_euclid(360);
     rotate_pixmap(pixmap, effective_rotation)
 }
 
@@ -168,6 +289,16 @@ pub fn render_thumbnail(
     doc: &PdfDocument,
     page_index: usize,
     max_dimension: u32,
+) -> Result<Pixmap> {
+    render_thumbnail_with_cache(doc, page_index, max_dimension, None)
+}
+
+/// Renders a fast preview thumbnail using an optional shared [`RenderCache`].
+pub fn render_thumbnail_with_cache(
+    doc: &PdfDocument,
+    page_index: usize,
+    max_dimension: u32,
+    cache: Option<&RenderCache>,
 ) -> Result<Pixmap> {
     let page = doc
         .get_page(page_index)
@@ -186,7 +317,7 @@ pub fn render_thumbnail(
         hidden_ocgs: std::collections::HashSet::new(),
     };
 
-    render_page(doc, page_index, &options)
+    render_page_internal(doc, page_index, &options, None, cache, true)
 }
 
 /// Renders multiple pages concurrently across available CPU cores using Rayon (NFR-01.4).
@@ -840,5 +971,60 @@ mod tests {
             (outside.red(), outside.green(), outside.blue()),
             (255, 255, 255)
         );
+    }
+
+    #[test]
+    fn test_render_page_region_matches_full_page_all_rotations() {
+        let mut doc = PdfDocument::new();
+        let content = b"1 0 0 rg\n 10 20 30 40 re\n f\n 0 0 1 rg\n 60 100 25 50 re\n f\n";
+        doc.add_page_with_content(120.0, 180.0, content.to_vec());
+
+        for rotation in [0, 90, 180, 270] {
+            let opts = RenderOptions {
+                zoom: 2.0,
+                rotation,
+                ..Default::default()
+            };
+            let full = render_page(&doc, 0, &opts).expect("full render");
+            let reg = RenderRegion {
+                x: 20,
+                y: 30,
+                width: 110,
+                height: 120,
+            };
+            let partial = render_page_region(&doc, 0, &opts, Some(reg), None).expect("region");
+            assert_eq!(partial.width(), reg.width);
+            assert_eq!(partial.height(), reg.height);
+            for y in 0..reg.height {
+                for x in 0..reg.width {
+                    let expected = full.pixel(reg.x + x, reg.y + y).unwrap();
+                    let actual = partial.pixel(x, y).unwrap();
+                    assert_eq!(
+                        actual, expected,
+                        "mismatch at rot={rotation} ({x},{y})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_render_page_region_high_zoom_succeeds() {
+        let mut doc = PdfDocument::new();
+        doc.add_page_with_content(612.0, 792.0, b"0 0.5 0 rg\n 100 100 50 50 re\n f\n".to_vec());
+        // Full page at 6400% zoom would exceed 64M pixel limit (~2 billion px),
+        // but rendering just a 512x512 viewport region must succeed crisply.
+        let opts = RenderOptions {
+            zoom: 64.0,
+            ..Default::default()
+        };
+        let reg = RenderRegion {
+            x: 6400,
+            y: 41000,
+            width: 512,
+            height: 512,
+        };
+        let partial = render_page_region(&doc, 0, &opts, Some(reg), None).expect("6400% region");
+        assert_eq!((partial.width(), partial.height()), (512, 512));
     }
 }

@@ -2,16 +2,19 @@
 //!
 //! Traceability: FR-01.1.1-7, FR-01.3.1-7, DR-02.2, NFR-01.2.
 
+use crate::cache::{CachedFont, CachedGlyph, GlyphCacheKey, RenderCache};
 use crate::color::PdfColor;
 use ravpdf_core::cmap::FontEncodingInfo;
 use ravpdf_core::document::PdfDocument;
 use ravpdf_core::error::Result;
 use ravpdf_core::lexer::{Lexer, Token};
-use ravpdf_core::object::{Object, PdfDictionary, PdfName, PdfStream, PdfString};
-use std::collections::HashMap;
+use ravpdf_core::object::{Object, ObjectId, PdfDictionary, PdfName, PdfStream, PdfString};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, OnceLock};
 use tiny_skia::{
-    BlendMode, Color, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Mask, Paint,
-    PathBuilder, Pixmap, Point, RadialGradient, Rect, SpreadMode, Stroke, StrokeDash, Transform,
+    BlendMode, Color, FillRule, FilterQuality, GradientStop, LineCap, LineJoin, LinearGradient,
+    Mask, Paint, PathBuilder, Pixmap, Point, RadialGradient, Rect, SpreadMode, Stroke, StrokeDash,
+    Transform,
 };
 
 const MAX_FORM_DEPTH: usize = 32;
@@ -963,36 +966,52 @@ impl Default for RenderOptions {
 pub struct ContentInterpreter<'a> {
     pixmap: &'a mut Pixmap,
     doc: Option<&'a PdfDocument>,
+    cache: Option<&'a RenderCache>,
     state: GraphicsState,
     state_stack: Vec<GraphicsState>,
     color_spaces: ColorSpaceState,
     color_space_stack: Vec<ColorSpaceState>,
     dash: DashState,
     dash_stack: Vec<DashState>,
-    current_mask: Option<Mask>,
-    mask_stack: Vec<Option<Mask>>,
+    current_mask: Option<Arc<Mask>>,
+    mask_stack: Vec<Option<Arc<Mask>>>,
     pending_clip: Option<FillRule>,
     path_builder: Option<PathBuilder>,
+    /// Tracks whether the current path consists solely of a single `re` rectangle,
+    /// allowing full-pixmap clip paths to be skipped without allocating a Mask.
+    last_path_rect: Option<Rect>,
+    path_segment_count: usize,
     current_point: Option<(f32, f32)>,
     in_text_object: bool,
     pub crop_box: [f64; 4],
     pub zoom: f32,
     resources: Option<&'a PdfDictionary>,
-    fonts: HashMap<String, FontEncodingInfo>,
-    pub hidden_ocgs: std::collections::HashSet<String>,
+    fonts: HashMap<String, Arc<CachedFont>>,
+    pub hidden_ocgs: HashSet<String>,
+    hidden_ocgs_ref: Option<&'a HashSet<String>>,
     oc_block_stack: Vec<bool>,
     form_depth: usize,
+    image_filter_quality: FilterQuality,
 }
 
 impl<'a> ContentInterpreter<'a> {
     pub fn new(pixmap: &'a mut Pixmap, crop_box: [f64; 4], zoom: f32) -> Self {
+        Self::new_with_offset(pixmap, crop_box, zoom, (0.0, 0.0))
+    }
+
+    fn new_with_offset(
+        pixmap: &'a mut Pixmap,
+        crop_box: [f64; 4],
+        zoom: f32,
+        viewport_offset: (f32, f32),
+    ) -> Self {
         let ctm = Transform::from_row(
             zoom,
             0.0,
             0.0,
             -zoom,
-            (-crop_box[0] as f32) * zoom,
-            (crop_box[3] as f32) * zoom,
+            (-crop_box[0] as f32) * zoom - viewport_offset.0,
+            (crop_box[3] as f32) * zoom - viewport_offset.1,
         );
 
         let initial_state = GraphicsState {
@@ -1003,6 +1022,7 @@ impl<'a> ContentInterpreter<'a> {
         Self {
             pixmap,
             doc: None,
+            cache: None,
             state: initial_state,
             state_stack: Vec::new(),
             color_spaces: ColorSpaceState::default(),
@@ -1013,15 +1033,19 @@ impl<'a> ContentInterpreter<'a> {
             mask_stack: Vec::new(),
             pending_clip: None,
             path_builder: None,
+            last_path_rect: None,
+            path_segment_count: 0,
             current_point: None,
             in_text_object: false,
             crop_box,
             zoom,
             resources: None,
             fonts: HashMap::new(),
-            hidden_ocgs: std::collections::HashSet::new(),
+            hidden_ocgs: HashSet::new(),
+            hidden_ocgs_ref: None,
             oc_block_stack: Vec::new(),
             form_depth: 0,
+            image_filter_quality: FilterQuality::Bicubic,
         }
     }
 
@@ -1037,10 +1061,38 @@ impl<'a> ContentInterpreter<'a> {
         interp
     }
 
+    /// Creates an interpreter configured for viewport-clipped rendering, resource caching,
+    /// and zero-copy borrowed OCG visibility sets (NFR-01.2, NFR-01.6, NFR-01.8).
+    pub(crate) fn with_doc_and_viewport(
+        pixmap: &'a mut Pixmap,
+        doc: &'a PdfDocument,
+        crop_box: [f64; 4],
+        zoom: f32,
+        viewport_offset: (f32, f32),
+        cache: Option<&'a RenderCache>,
+        hidden_ocgs: &'a HashSet<String>,
+        fast_images: bool,
+    ) -> Self {
+        let mut interp = Self::new_with_offset(pixmap, crop_box, zoom, viewport_offset);
+        interp.doc = Some(doc);
+        interp.cache = cache;
+        interp.hidden_ocgs_ref = Some(hidden_ocgs);
+        if fast_images {
+            interp.image_filter_quality = FilterQuality::Bilinear;
+        }
+        interp
+    }
+
+    #[inline]
+    fn effective_hidden_ocgs(&self) -> &HashSet<String> {
+        self.hidden_ocgs_ref.unwrap_or(&self.hidden_ocgs)
+    }
+
     fn save_graphics_state(&mut self) {
         self.state_stack.push(self.state.clone());
         self.color_space_stack.push(self.color_spaces.clone());
         self.dash_stack.push(self.dash.clone());
+        // O(1) refcount bump instead of cloning full-page alpha mask buffers.
         self.mask_stack.push(self.current_mask.clone());
     }
 
@@ -1064,6 +1116,10 @@ impl<'a> ContentInterpreter<'a> {
     }
 
     fn is_dict_oc_hidden(&self, dict: &PdfDictionary) -> bool {
+        let hidden = self.effective_hidden_ocgs();
+        if hidden.is_empty() {
+            return false;
+        }
         let oc_obj = match dict.get("OC").and_then(|o| resolve_obj(self.doc, o)) {
             Some(o) => o,
             None => return false,
@@ -1071,11 +1127,11 @@ impl<'a> ContentInterpreter<'a> {
         match oc_obj {
             Object::Name(n) => {
                 let name = n.as_str().strip_prefix('/').unwrap_or(n.as_str());
-                self.hidden_ocgs.contains(name)
+                hidden.contains(name)
             }
             Object::Dictionary(oc_dict) => oc_dict
                 .get_str("Name")
-                .map(|name| self.hidden_ocgs.contains(name.as_str()))
+                .map(|name| hidden.contains(name.as_str()))
                 .unwrap_or(false),
             _ => false,
         }
@@ -1092,8 +1148,46 @@ impl<'a> ContentInterpreter<'a> {
     }
 
     fn load_fonts(&mut self, resources: Option<&'a PdfDictionary>) {
-        if let Some(doc) = self.doc {
-            self.fonts = FontEncodingInfo::load_page_fonts(doc, resources);
+        let Some(doc) = self.doc else {
+            return;
+        };
+        let Some(res) = resources else {
+            return;
+        };
+        let font_dict = match res.get("Font") {
+            Some(Object::Dictionary(d)) => Some(d),
+            Some(Object::Reference(id)) => doc.get_object(*id).and_then(Object::as_dict),
+            _ => None,
+        };
+        let Some(fd) = font_dict else {
+            return;
+        };
+        for (name, val) in &fd.map {
+            let (obj_id_opt, single_font_dict) = match val {
+                Object::Dictionary(d) => (None, Some(d)),
+                Object::Reference(id) => (Some(*id), doc.get_object(*id).and_then(Object::as_dict)),
+                _ => (None, None),
+            };
+            let Some(sfd) = single_font_dict else {
+                continue;
+            };
+            let cached = if let (Some(cache), Some(id)) = (self.cache, obj_id_opt) {
+                if let Some(hit) = cache.get_font(id) {
+                    hit
+                } else {
+                    let entry = Arc::new(CachedFont::from_info(FontEncodingInfo::from_dict(
+                        doc, sfd,
+                    )));
+                    cache.insert_font(id, Arc::clone(&entry));
+                    entry
+                }
+            } else {
+                Arc::new(CachedFont::from_info(FontEncodingInfo::from_dict(doc, sfd)))
+            };
+            let key = name.as_str().to_string();
+            let unslashed = key.strip_prefix('/').unwrap_or(&key).to_string();
+            self.fonts.insert(key, Arc::clone(&cached));
+            self.fonts.insert(unslashed, cached);
         }
     }
 
@@ -1103,8 +1197,8 @@ impl<'a> ContentInterpreter<'a> {
             .font_name
             .strip_prefix('/')
             .unwrap_or(&self.state.font_name);
-        if let Some(info) = self.fonts.get(font_key) {
-            info.decode_string(bytes)
+        if let Some(cached) = self.fonts.get(font_key) {
+            cached.info.decode_string(bytes)
         } else {
             FontEncodingInfo::default().decode_string(bytes)
         }
@@ -1119,7 +1213,7 @@ impl<'a> ContentInterpreter<'a> {
         self.resources = resources;
         self.load_fonts(resources);
         let mut lexer = Lexer::new(content);
-        let mut operands = Vec::new();
+        let mut operands = Vec::with_capacity(16);
 
         while let Ok(token) = lexer.next_token() {
             match token {
@@ -1300,14 +1394,20 @@ impl<'a> ContentInterpreter<'a> {
                 }
             }
             "sc" | "scn" => {
-                let comps: Vec<f32> = args
-                    .iter()
-                    .filter_map(Object::as_f64)
-                    .map(|v| v as f32)
-                    .collect();
+                let mut comps = [0.0f32; 8];
+                let mut count = 0usize;
+                for arg in args {
+                    if let Some(v) = arg.as_f64() {
+                        if count < comps.len() {
+                            comps[count] = v as f32;
+                            count += 1;
+                        }
+                    }
+                }
+                let comps = &comps[..count];
                 if self.color_spaces.fill_explicit {
                     if !comps.is_empty() {
-                        self.state.fill_color = self.color_spaces.fill_cs.eval(&comps);
+                        self.state.fill_color = self.color_spaces.fill_cs.eval(comps);
                     }
                 } else {
                     match comps.len() {
@@ -1322,14 +1422,20 @@ impl<'a> ContentInterpreter<'a> {
                 }
             }
             "SC" | "SCN" => {
-                let comps: Vec<f32> = args
-                    .iter()
-                    .filter_map(Object::as_f64)
-                    .map(|v| v as f32)
-                    .collect();
+                let mut comps = [0.0f32; 8];
+                let mut count = 0usize;
+                for arg in args {
+                    if let Some(v) = arg.as_f64() {
+                        if count < comps.len() {
+                            comps[count] = v as f32;
+                            count += 1;
+                        }
+                    }
+                }
+                let comps = &comps[..count];
                 if self.color_spaces.stroke_explicit {
                     if !comps.is_empty() {
-                        self.state.stroke_color = self.color_spaces.stroke_cs.eval(&comps);
+                        self.state.stroke_color = self.color_spaces.stroke_cs.eval(comps);
                     }
                 } else {
                     match comps.len() {
@@ -1351,6 +1457,8 @@ impl<'a> ContentInterpreter<'a> {
                     let y = args[1].as_f64().unwrap_or(0.0) as f32;
                     let pb = self.path_builder.get_or_insert_with(PathBuilder::new);
                     pb.move_to(x, y);
+                    self.last_path_rect = None;
+                    self.path_segment_count += 1;
                     self.current_point = Some((x, y));
                 }
             }
@@ -1360,6 +1468,8 @@ impl<'a> ContentInterpreter<'a> {
                     let y = args[1].as_f64().unwrap_or(0.0) as f32;
                     let pb = self.path_builder.get_or_insert_with(PathBuilder::new);
                     pb.line_to(x, y);
+                    self.last_path_rect = None;
+                    self.path_segment_count += 1;
                     self.current_point = Some((x, y));
                 }
             }
@@ -1373,6 +1483,8 @@ impl<'a> ContentInterpreter<'a> {
                     let y3 = args[5].as_f64().unwrap_or(0.0) as f32;
                     let pb = self.path_builder.get_or_insert_with(PathBuilder::new);
                     pb.cubic_to(x1, y1, x2, y2, x3, y3);
+                    self.last_path_rect = None;
+                    self.path_segment_count += 1;
                     self.current_point = Some((x3, y3));
                 }
             }
@@ -1385,6 +1497,8 @@ impl<'a> ContentInterpreter<'a> {
                     let y3 = args[3].as_f64().unwrap_or(0.0) as f32;
                     let pb = self.path_builder.get_or_insert_with(PathBuilder::new);
                     pb.cubic_to(curr_x, curr_y, x2, y2, x3, y3);
+                    self.last_path_rect = None;
+                    self.path_segment_count += 1;
                     self.current_point = Some((x3, y3));
                 }
             }
@@ -1396,6 +1510,8 @@ impl<'a> ContentInterpreter<'a> {
                     let y3 = args[3].as_f64().unwrap_or(0.0) as f32;
                     let pb = self.path_builder.get_or_insert_with(PathBuilder::new);
                     pb.cubic_to(x1, y1, x3, y3, x3, y3);
+                    self.last_path_rect = None;
+                    self.path_segment_count += 1;
                     self.current_point = Some((x3, y3));
                 }
             }
@@ -1405,12 +1521,21 @@ impl<'a> ContentInterpreter<'a> {
                     let y = args[1].as_f64().unwrap_or(0.0) as f32;
                     let w = args[2].as_f64().unwrap_or(0.0) as f32;
                     let h = args[3].as_f64().unwrap_or(0.0) as f32;
+                    let was_empty = self.path_segment_count == 0;
                     let pb = self.path_builder.get_or_insert_with(PathBuilder::new);
                     pb.move_to(x, y);
                     pb.line_to(x + w, y);
                     pb.line_to(x + w, y + h);
                     pb.line_to(x, y + h);
                     pb.close();
+                    self.last_path_rect = if was_empty {
+                        let min_x = x.min(x + w);
+                        let min_y = y.min(y + h);
+                        Rect::from_xywh(min_x, min_y, w.abs(), h.abs())
+                    } else {
+                        None
+                    };
+                    self.path_segment_count += 1;
                     self.current_point = Some((x, y));
                 }
             }
@@ -1466,6 +1591,8 @@ impl<'a> ContentInterpreter<'a> {
                 // Clear path after applying any pending clipping
                 self.apply_pending_clip();
                 self.path_builder = None;
+                self.last_path_rect = None;
+                self.path_segment_count = 0;
             }
 
             // Text Object Operators
@@ -1596,7 +1723,7 @@ impl<'a> ContentInterpreter<'a> {
                     match args.get(1).and_then(Object::as_name) {
                         Some(prop_name) => {
                             let prop_name = prop_name.strip_prefix('/').unwrap_or(prop_name);
-                            self.hidden_ocgs.contains(prop_name)
+                            self.effective_hidden_ocgs().contains(prop_name)
                         }
                         None => false,
                     }
@@ -1616,22 +1743,73 @@ impl<'a> ContentInterpreter<'a> {
         Ok(())
     }
 
+    #[inline]
+    fn rect_covers_pixmap(&self, rect: Rect) -> bool {
+        let ctm = self.state.ctm;
+        if ctm.kx.abs() > 1e-4 || ctm.ky.abs() > 1e-4 {
+            return false;
+        }
+        let mut p0 = Point::from_xy(rect.left(), rect.top());
+        let mut p1 = Point::from_xy(rect.right(), rect.bottom());
+        ctm.map_point(&mut p0);
+        ctm.map_point(&mut p1);
+        let min_x = p0.x.min(p1.x);
+        let max_x = p0.x.max(p1.x);
+        let min_y = p0.y.min(p1.y);
+        let max_y = p0.y.max(p1.y);
+        let w = self.pixmap.width() as f32;
+        let h = self.pixmap.height() as f32;
+        min_x <= 0.01 && min_y <= 0.01 && max_x >= w - 0.01 && max_y >= h - 0.01
+    }
+
+    #[inline]
+    fn rect_intersects_pixmap(&self, rect: Rect, margin: f32) -> bool {
+        let ctm = self.state.ctm;
+        let mut corners = [
+            Point::from_xy(rect.left(), rect.top()),
+            Point::from_xy(rect.right(), rect.top()),
+            Point::from_xy(rect.right(), rect.bottom()),
+            Point::from_xy(rect.left(), rect.bottom()),
+        ];
+        ctm.map_points(&mut corners);
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for c in &corners {
+            min_x = min_x.min(c.x);
+            max_x = max_x.max(c.x);
+            min_y = min_y.min(c.y);
+            max_y = max_y.max(c.y);
+        }
+        let w = self.pixmap.width() as f32;
+        let h = self.pixmap.height() as f32;
+        max_x >= -margin && min_x <= w + margin && max_y >= -margin && min_y <= h + margin
+    }
+
     fn apply_pending_clip(&mut self) {
         if let Some(rule) = self.pending_clip.take() {
+            // Skip allocating/intersecting a full-page clip mask when an axis-aligned
+            // rectangle covers the entire pixmap.
+            if let Some(r) = self.last_path_rect {
+                if self.rect_covers_pixmap(r) {
+                    return;
+                }
+            }
             if let Some(ref pb) = self.path_builder {
                 if let Some(path) = pb.clone().finish() {
-                    let mut mask = match self.current_mask.take() {
+                    let mut mask_arc = match self.current_mask.take() {
                         Some(m) => m,
                         None => match Mask::new(self.pixmap.width(), self.pixmap.height()) {
                             Some(mut m) => {
                                 m.data_mut().fill(255);
-                                m
+                                Arc::new(m)
                             }
                             None => return,
                         },
                     };
-                    mask.intersect_path(&path, rule, true, self.state.ctm);
-                    self.current_mask = Some(mask);
+                    Arc::make_mut(&mut mask_arc).intersect_path(&path, rule, true, self.state.ctm);
+                    self.current_mask = Some(mask_arc);
                 }
             }
         }
@@ -1639,24 +1817,38 @@ impl<'a> ContentInterpreter<'a> {
 
     fn paint_path(&mut self, fill: bool, stroke: bool, rule: FillRule) {
         self.apply_pending_clip();
+        let rect_hint = self.last_path_rect.take();
+        self.path_segment_count = 0;
         if self.is_oc_hidden() {
             self.path_builder = None;
             return;
         }
         if let Some(pb) = self.path_builder.take() {
+            if let Some(r) = rect_hint {
+                let margin = if stroke {
+                    let scale = self
+                        .state
+                        .ctm
+                        .sx
+                        .hypot(self.state.ctm.ky)
+                        .max(self.state.ctm.kx.hypot(self.state.ctm.sy));
+                    self.state.line_width * scale * 2.0 + 2.0
+                } else {
+                    2.0
+                };
+                if !self.rect_intersects_pixmap(r, margin) {
+                    return;
+                }
+            }
             if let Some(path) = pb.finish() {
+                let mask_ref = self.current_mask.as_deref();
                 if fill {
                     let mut paint = Paint::default();
                     paint.set_color(self.state.fill_color.to_skia_color(self.state.fill_alpha));
                     paint.blend_mode = self.state.blend_mode;
                     paint.anti_alias = true;
-                    self.pixmap.fill_path(
-                        &path,
-                        &paint,
-                        rule,
-                        self.state.ctm,
-                        self.current_mask.as_ref(),
-                    );
+                    self.pixmap
+                        .fill_path(&path, &paint, rule, self.state.ctm, mask_ref);
                 }
                 if stroke {
                     let mut paint = Paint::default();
@@ -1687,13 +1879,8 @@ impl<'a> ContentInterpreter<'a> {
                         dash,
                     };
 
-                    self.pixmap.stroke_path(
-                        &path,
-                        &paint,
-                        &skia_stroke,
-                        self.state.ctm,
-                        self.current_mask.as_ref(),
-                    );
+                    self.pixmap
+                        .stroke_path(&path, &paint, &skia_stroke, self.state.ctm, mask_ref);
                 }
             }
         }
@@ -1718,10 +1905,10 @@ impl<'a> ContentInterpreter<'a> {
             None => return Ok(()),
         };
 
-        let stream = match xobj_dict.get(name) {
-            Some(Object::Stream(s)) => Some(s),
-            Some(Object::Reference(id)) => doc.objects.get(id).and_then(Object::as_stream),
-            _ => None,
+        let (obj_id_opt, stream) = match xobj_dict.get(name) {
+            Some(Object::Stream(s)) => (None, Some(s)),
+            Some(Object::Reference(id)) => (Some(*id), doc.objects.get(id).and_then(Object::as_stream)),
+            _ => (None, None),
         };
         let stream = match stream {
             Some(s) => s,
@@ -1730,7 +1917,7 @@ impl<'a> ContentInterpreter<'a> {
 
         let subtype = stream.dict.get_name("Subtype").unwrap_or("");
         if subtype == "Image" {
-            self.render_image_xobject(stream)?;
+            self.render_image_xobject(obj_id_opt, stream)?;
         } else if subtype == "Form" {
             self.render_form_xobject(stream)?;
         }
@@ -1738,9 +1925,28 @@ impl<'a> ContentInterpreter<'a> {
         Ok(())
     }
 
-    fn render_image_xobject(&mut self, stream: &'a PdfStream) -> Result<()> {
+    fn render_image_xobject(
+        &mut self,
+        obj_id: Option<ObjectId>,
+        stream: &'a PdfStream,
+    ) -> Result<()> {
         if self.is_oc_hidden() || self.is_dict_oc_hidden(&stream.dict) {
             return Ok(());
+        }
+
+        // Viewport culling: skip decoding/decompressing images completely outside the target region.
+        if let Some(unit_rect) = Rect::from_xywh(0.0, 0.0, 1.0, 1.0) {
+            if !self.rect_intersects_pixmap(unit_rect, 2.0) {
+                return Ok(());
+            }
+        }
+
+        // Fast path: reuse cached decoded premultiplied Pixmap for repeated renders/zooms.
+        if let (Some(cache), Some(id)) = (self.cache, obj_id) {
+            if let Some(cached_pm) = cache.get_image(id) {
+                self.draw_image_pixmap(&cached_pm);
+                return Ok(());
+            }
         }
 
         let raw_w = stream.dict.get_i64("Width").unwrap_or(0);
@@ -1783,7 +1989,14 @@ impl<'a> ContentInterpreter<'a> {
         let decoded_bytes = if is_jpeg {
             if let Ok(dyn_img) = image::load_from_memory(&stream.raw_data) {
                 let rgba = dyn_img.to_rgba8();
-                return self.draw_rgba_image(rgba.width(), rgba.height(), &rgba.into_raw());
+                let pm = self.build_image_pixmap(rgba.width(), rgba.height(), &rgba.into_raw());
+                if let Some(pm) = pm {
+                    if let (Some(cache), Some(id)) = (self.cache, obj_id) {
+                        cache.insert_image(id, Arc::clone(&pm));
+                    }
+                    self.draw_image_pixmap(&pm);
+                }
+                return Ok(());
             }
             stream.decode().unwrap_or_default()
         } else {
@@ -1794,21 +2007,36 @@ impl<'a> ContentInterpreter<'a> {
             return Ok(());
         }
 
-        if let Ok(dyn_img) = image::load_from_memory(&decoded_bytes) {
-            let rgba = dyn_img.to_rgba8();
-            return self.draw_rgba_image(rgba.width(), rgba.height(), &rgba.into_raw());
+        // Only probe image::load_from_memory when bytes actually match an encoded image signature,
+        // avoiding wasted header probing on raw RGB/Gray/CMYK streams.
+        if looks_like_encoded_image(&decoded_bytes) {
+            if let Ok(dyn_img) = image::load_from_memory(&decoded_bytes) {
+                let rgba = dyn_img.to_rgba8();
+                if let Some(pm) =
+                    self.build_image_pixmap(rgba.width(), rgba.height(), &rgba.into_raw())
+                {
+                    if let (Some(cache), Some(id)) = (self.cache, obj_id) {
+                        cache.insert_image(id, Arc::clone(&pm));
+                    }
+                    self.draw_image_pixmap(&pm);
+                }
+                return Ok(());
+            }
         }
 
-        let mut rgba_pixels = Vec::new();
-        if rgba_pixels.try_reserve_exact(rgba_len).is_err() {
-            tracing::warn!(
-                width,
-                height,
-                "Failed to allocate RGBA buffer for image XObject"
-            );
-            return Ok(());
-        }
+        let mut img_pixmap = match Pixmap::new(width, height) {
+            Some(p) => p,
+            None => {
+                tracing::warn!(
+                    width,
+                    height,
+                    "Failed to allocate Pixmap buffer for image XObject"
+                );
+                return Ok(());
+            }
+        };
 
+        let pixels = img_pixmap.pixels_mut();
         if bpc == 1 {
             // Bi-level 1-bit image: ISO 32000-1 Table 89 defaults /Decode to [0, 1]
             // (bit 0 = black, bit 1 = white) unless /Decode [1 0] or /DecodeParms /BlackIs1 true.
@@ -1844,12 +2072,16 @@ impl<'a> ContentInterpreter<'a> {
             let black_is_1 = decode_inverted || black_is_1_parm;
 
             let row_bytes = (width as usize).div_ceil(8);
+            let mut out_idx = 0usize;
             for y in 0..height {
                 let row_start = match (y as usize).checked_mul(row_bytes) {
                     Some(s) => s,
                     None => break,
                 };
                 for x in 0..width {
+                    if out_idx >= pixels.len() {
+                        break;
+                    }
                     let byte = decoded_bytes
                         .get(row_start.saturating_add(x as usize / 8))
                         .copied()
@@ -1866,18 +2098,30 @@ impl<'a> ContentInterpreter<'a> {
                     } else {
                         0u8
                     };
-                    rgba_pixels.extend_from_slice(&[val, val, val, 255]);
+                    if let Some(c) = tiny_skia::PremultipliedColorU8::from_rgba(val, val, val, 255)
+                    {
+                        pixels[out_idx] = c;
+                    }
+                    out_idx += 1;
                 }
             }
+            if out_idx < pixel_count {
+                return Ok(());
+            }
         } else {
-            match color_space {
+            let written = match color_space {
                 "DeviceGray" => {
-                    for &g in &decoded_bytes {
-                        rgba_pixels.extend_from_slice(&[g, g, g, 255]);
+                    let count = decoded_bytes.len().min(pixel_count);
+                    for (dst, &g) in pixels.iter_mut().zip(&decoded_bytes[..count]) {
+                        if let Some(c) = tiny_skia::PremultipliedColorU8::from_rgba(g, g, g, 255) {
+                            *dst = c;
+                        }
                     }
+                    count
                 }
                 "DeviceCMYK" => {
-                    for chunk in decoded_bytes.chunks_exact(4) {
+                    let mut count = 0usize;
+                    for (dst, chunk) in pixels.iter_mut().zip(decoded_bytes.chunks_exact(4)) {
                         let (c, m, y, k) = (
                             chunk[0] as f32 / 255.0,
                             chunk[1] as f32 / 255.0,
@@ -1885,54 +2129,80 @@ impl<'a> ContentInterpreter<'a> {
                             chunk[3] as f32 / 255.0,
                         );
                         let (r, g, b) = PdfColor::Cmyk(c, m, y, k).to_rgb();
-                        rgba_pixels.extend_from_slice(&[
+                        if let Some(px) = tiny_skia::PremultipliedColorU8::from_rgba(
                             (r * 255.0).round() as u8,
                             (g * 255.0).round() as u8,
                             (b * 255.0).round() as u8,
                             255,
-                        ]);
+                        ) {
+                            *dst = px;
+                        }
+                        count += 1;
                     }
+                    count
                 }
                 _ => {
-                    for chunk in decoded_bytes.chunks_exact(3) {
-                        rgba_pixels.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+                    let mut count = 0usize;
+                    for (dst, chunk) in pixels.iter_mut().zip(decoded_bytes.chunks_exact(3)) {
+                        if let Some(px) = tiny_skia::PremultipliedColorU8::from_rgba(
+                            chunk[0], chunk[1], chunk[2], 255,
+                        ) {
+                            *dst = px;
+                        }
+                        count += 1;
                     }
+                    count
                 }
+            };
+            if written.saturating_mul(4) < rgba_len {
+                return Ok(());
             }
         }
 
-        if rgba_pixels.len() >= rgba_len {
-            self.draw_rgba_image(width, height, &rgba_pixels[..rgba_len])?;
+        let pm = Arc::new(img_pixmap);
+        if let (Some(cache), Some(id)) = (self.cache, obj_id) {
+            cache.insert_image(id, Arc::clone(&pm));
         }
+        self.draw_image_pixmap(&pm);
 
         Ok(())
     }
 
-    fn draw_rgba_image(&mut self, img_w: u32, img_h: u32, rgba_bytes: &[u8]) -> Result<()> {
-        if img_w == 0 || img_h == 0 || self.is_oc_hidden() {
-            return Ok(());
+    fn build_image_pixmap(&self, img_w: u32, img_h: u32, rgba_bytes: &[u8]) -> Option<Arc<Pixmap>> {
+        if img_w == 0 || img_h == 0 {
+            return None;
         }
         match img_w.checked_mul(img_h) {
             Some(p) if (p as u64) <= MAX_IMAGE_PIXELS => {}
-            _ => return Ok(()),
+            _ => return None,
         }
-
-        let mut img_pixmap = match Pixmap::new(img_w, img_h) {
-            Some(p) => p,
-            None => return Ok(()),
-        };
-
+        let mut img_pixmap = Pixmap::new(img_w, img_h)?;
         let pixels = img_pixmap.pixels_mut();
-        for (i, chunk) in rgba_bytes.chunks_exact(4).enumerate() {
-            if i >= pixels.len() {
-                break;
-            }
+        for (dst, chunk) in pixels.iter_mut().zip(rgba_bytes.chunks_exact(4)) {
             let (r, g, b, a) = (chunk[0], chunk[1], chunk[2], chunk[3]);
-            if let Some(c) = tiny_skia::PremultipliedColorU8::from_rgba(r, g, b, a) {
-                pixels[i] = c;
+            if a == 255 {
+                if let Some(c) = tiny_skia::PremultipliedColorU8::from_rgba(r, g, b, 255) {
+                    *dst = c;
+                }
+            } else {
+                let af = a as f32 / 255.0;
+                let pr = ((r as f32 * af).round() as u8).min(a);
+                let pg = ((g as f32 * af).round() as u8).min(a);
+                let pb = ((b as f32 * af).round() as u8).min(a);
+                if let Some(c) = tiny_skia::PremultipliedColorU8::from_rgba(pr, pg, pb, a) {
+                    *dst = c;
+                }
             }
         }
+        Some(Arc::new(img_pixmap))
+    }
 
+    fn draw_image_pixmap(&mut self, img_pixmap: &Pixmap) {
+        if self.is_oc_hidden() {
+            return;
+        }
+        let img_w = img_pixmap.width();
+        let img_h = img_pixmap.height();
         let img_to_unit = Transform::from_row(
             1.0 / (img_w as f32),
             0.0,
@@ -1944,7 +2214,7 @@ impl<'a> ContentInterpreter<'a> {
 
         let final_transform = self.state.ctm.pre_concat(img_to_unit);
         let paint = tiny_skia::PixmapPaint {
-            quality: tiny_skia::FilterQuality::Bicubic,
+            quality: self.image_filter_quality,
             opacity: self.state.fill_alpha,
             blend_mode: self.state.blend_mode,
         };
@@ -1955,9 +2225,15 @@ impl<'a> ContentInterpreter<'a> {
             img_pixmap.as_ref(),
             &paint,
             final_transform,
-            self.current_mask.as_ref(),
+            self.current_mask.as_deref(),
         );
+    }
 
+    #[allow(dead_code)]
+    fn draw_rgba_image(&mut self, img_w: u32, img_h: u32, rgba_bytes: &[u8]) -> Result<()> {
+        if let Some(pm) = self.build_image_pixmap(img_w, img_h, rgba_bytes) {
+            self.draw_image_pixmap(&pm);
+        }
         Ok(())
     }
 
@@ -2019,8 +2295,21 @@ impl<'a> ContentInterpreter<'a> {
 
         self.save_graphics_state();
         let prev_resources = self.resources;
-        let prev_fonts = self.fonts.clone();
+        let has_own_fonts = form_res.is_some_and(|r| r.get("Font").is_some())
+            && !std::ptr::eq(
+                form_res.map(|r| r as *const _).unwrap_or(std::ptr::null()),
+                prev_resources
+                    .map(|r| r as *const _)
+                    .unwrap_or(std::ptr::null()),
+            );
+        let prev_fonts = if has_own_fonts {
+            Some(std::mem::take(&mut self.fonts))
+        } else {
+            None
+        };
         let prev_path = self.path_builder.take();
+        let prev_last_rect = self.last_path_rect.take();
+        let prev_seg_count = std::mem::take(&mut self.path_segment_count);
         let prev_pending_clip = self.pending_clip.take();
         let prev_point = self.current_point.take();
         let prev_oc_len = self.oc_block_stack.len();
@@ -2039,16 +2328,23 @@ impl<'a> ContentInterpreter<'a> {
             let bh = (bbox[3] - bbox[1]).abs() as f32;
             if bw.is_finite() && bh.is_finite() && bw > 0.0 && bh > 0.0 {
                 if let Some(clip_rect) = Rect::from_xywh(min_x, min_y, bw, bh) {
-                    let mut pb = PathBuilder::new();
-                    pb.push_rect(clip_rect);
-                    if let Some(path) = pb.finish() {
-                        if let Some(mut mask) = self.current_mask.take().or_else(|| {
-                            let mut m = Mask::new(self.pixmap.width(), self.pixmap.height())?;
-                            m.data_mut().fill(255);
-                            Some(m)
-                        }) {
-                            mask.intersect_path(&path, FillRule::Winding, true, self.state.ctm);
-                            self.current_mask = Some(mask);
+                    if !self.rect_covers_pixmap(clip_rect) {
+                        let mut pb = PathBuilder::new();
+                        pb.push_rect(clip_rect);
+                        if let Some(path) = pb.finish() {
+                            if let Some(mut mask_arc) = self.current_mask.take().or_else(|| {
+                                let mut m = Mask::new(self.pixmap.width(), self.pixmap.height())?;
+                                m.data_mut().fill(255);
+                                Some(Arc::new(m))
+                            }) {
+                                Arc::make_mut(&mut mask_arc).intersect_path(
+                                    &path,
+                                    FillRule::Winding,
+                                    true,
+                                    self.state.ctm,
+                                );
+                                self.current_mask = Some(mask_arc);
+                            }
                         }
                     }
                 }
@@ -2063,8 +2359,12 @@ impl<'a> ContentInterpreter<'a> {
         self.oc_block_stack.truncate(prev_oc_len);
         self.current_point = prev_point;
         self.pending_clip = prev_pending_clip;
+        self.path_segment_count = prev_seg_count;
+        self.last_path_rect = prev_last_rect;
         self.path_builder = prev_path;
-        self.fonts = prev_fonts;
+        if let Some(pf) = prev_fonts {
+            self.fonts = pf;
+        }
         self.resources = prev_resources;
         self.restore_graphics_state();
 
@@ -2348,7 +2648,7 @@ impl<'a> ContentInterpreter<'a> {
 
             if let Some(rect) = rect {
                 self.pixmap
-                    .fill_rect(rect, &paint, self.state.ctm, self.current_mask.as_ref());
+                    .fill_rect(rect, &paint, self.state.ctm, self.current_mask.as_deref());
             }
         }
 
@@ -2365,40 +2665,30 @@ impl<'a> ContentInterpreter<'a> {
             .strip_prefix('/')
             .unwrap_or(&self.state.font_name);
 
-        let font_info = self.fonts.get(font_key);
-        let embedded_bytes = font_info.and_then(|f| f.font_data.as_deref());
-
-        let font_name_lower = self.state.font_name.to_lowercase();
-        let is_bold = font_name_lower.contains("bold")
-            || font_name_lower.contains("black")
-            || font_name_lower.contains("heavy");
-        let is_italic = font_name_lower.contains("italic") || font_name_lower.contains("oblique");
-        let is_mono = font_name_lower.contains("courier") || font_name_lower.contains("mono");
-        let is_serif = font_name_lower.contains("times")
-            || font_name_lower.contains("serif")
-            || font_name_lower.contains("georgia")
-            || font_name_lower.contains("garamond");
-
-        let is_type0 = font_info
-            .map(|f| {
-                f.subtype == "Type0"
-                    || f.base_font.contains("Identity-H")
-                    || f.to_unicode.as_ref().map(|c| c.is_16bit).unwrap_or(false)
-            })
-            .unwrap_or(false);
-
-        let primary_font = embedded_bytes.and_then(|b| ab_glyph::FontRef::try_from_slice(b).ok());
-        let sys_bytes = get_system_font(is_bold, is_italic, is_mono, is_serif);
-        let sys_font = sys_bytes.and_then(|b| ab_glyph::FontRef::try_from_slice(b).ok());
-
-        let fallback_bytes = if is_mono {
-            epaint_default_fonts::HACK_REGULAR
+        let cached_font = self.fonts.get(font_key);
+        let (is_bold, is_italic, is_mono, is_serif, is_type0) = if let Some(cf) = cached_font {
+            (
+                cf.is_bold,
+                cf.is_italic,
+                cf.is_mono,
+                cf.is_serif,
+                cf.is_type0,
+            )
         } else {
-            epaint_default_fonts::UBUNTU_LIGHT
+            let font_name_lower = self.state.font_name.to_ascii_lowercase();
+            (
+                font_name_lower.contains("bold")
+                    || font_name_lower.contains("black")
+                    || font_name_lower.contains("heavy"),
+                font_name_lower.contains("italic") || font_name_lower.contains("oblique"),
+                font_name_lower.contains("courier") || font_name_lower.contains("mono"),
+                font_name_lower.contains("times")
+                    || font_name_lower.contains("serif")
+                    || font_name_lower.contains("georgia")
+                    || font_name_lower.contains("garamond"),
+                false,
+            )
         };
-        let fallback_font = ab_glyph::FontRef::try_from_slice(fallback_bytes).ok();
-        let emoji_font =
-            ab_glyph::FontRef::try_from_slice(epaint_default_fonts::NOTO_EMOJI_REGULAR).ok();
 
         let combined = self.state.ctm.pre_concat(self.state.text_matrix);
         let v_scale = combined.kx.hypot(combined.sy);
@@ -2418,6 +2708,15 @@ impl<'a> ContentInterpreter<'a> {
         combined.map_point(&mut pt);
         let (base_x, base_y) = (pt.x, pt.y);
 
+        let pixmap_w = self.pixmap.width() as i32;
+        let pixmap_h = self.pixmap.height() as i32;
+
+        // Pre-parsed font handles with unique UIDs for glyph alpha caching.
+        let primary_font = cached_font.and_then(|cf| cf.parsed_font.as_deref().map(|f| (cf.uid, f)));
+        let sys_font = get_system_font_parsed(is_bold, is_italic, is_mono, is_serif);
+        let fallback_font = get_fallback_font_parsed(is_mono);
+        let emoji_font = get_emoji_font_parsed();
+
         let fill_col = self.state.fill_color.to_skia_color(self.state.fill_alpha);
         let (r, g, b, a_base) = (
             fill_col.red(),
@@ -2426,23 +2725,30 @@ impl<'a> ContentInterpreter<'a> {
             fill_col.alpha(),
         );
 
-        let pixmap_w = self.pixmap.width() as i32;
-        let pixmap_h = self.pixmap.height() as i32;
+        let gamma_lut = stem_darkening_lut();
+        let vertical_margin = font_px_scale * 2.5 + 8.0;
+        let y_visible = base_y >= -vertical_margin && base_y <= pixmap_h as f32 + vertical_margin;
+        let horizontal_margin = font_px_scale * 2.0 + 8.0;
 
         struct GlyphDrawTarget {
             cid_gid: Option<ab_glyph::GlyphId>,
             ch: Option<char>,
         }
 
-        let mut glyph_targets: Vec<GlyphDrawTarget> = Vec::new();
+        let font_info = cached_font.map(|cf| &cf.info);
+        let mut glyph_targets: Vec<GlyphDrawTarget> = Vec::with_capacity(if is_type0 {
+            bytes.len().div_ceil(2)
+        } else {
+            text.len()
+        });
 
         if is_type0 && !bytes.is_empty() {
+            let cmap = font_info.and_then(|f| f.to_unicode.as_ref());
             let mut i = 0;
             while i + 1 < bytes.len() {
                 let cid = ((bytes[i] as u16) << 8) | (bytes[i + 1] as u16);
-                let decoded_char = font_info
-                    .and_then(|f| f.to_unicode.as_ref())
-                    .and_then(|cmap| cmap.code_to_unicode.get(&(cid as u32)))
+                let decoded_char = cmap
+                    .and_then(|c| c.code_to_unicode.get(&(cid as u32)))
                     .and_then(|s| s.chars().next());
                 glyph_targets.push(GlyphDrawTarget {
                     cid_gid: Some(ab_glyph::GlyphId(cid)),
@@ -2452,9 +2758,8 @@ impl<'a> ContentInterpreter<'a> {
             }
             if i < bytes.len() {
                 let cid = bytes[i] as u16;
-                let decoded_char = font_info
-                    .and_then(|f| f.to_unicode.as_ref())
-                    .and_then(|cmap| cmap.code_to_unicode.get(&(cid as u32)))
+                let decoded_char = cmap
+                    .and_then(|c| c.code_to_unicode.get(&(cid as u32)))
                     .and_then(|s| s.chars().next());
                 glyph_targets.push(GlyphDrawTarget {
                     cid_gid: Some(ab_glyph::GlyphId(cid)),
@@ -2470,9 +2775,50 @@ impl<'a> ContentInterpreter<'a> {
             }
         }
 
-        use ab_glyph::{Font, ScaleFont};
+        enum ActiveFontRef<'f> {
+            Owned(&'f ab_glyph::FontVec),
+            Static(&'f ab_glyph::FontRef<'static>),
+        }
+
+        impl<'f> ActiveFontRef<'f> {
+            #[inline]
+            fn glyph_id(&self, ch: char) -> ab_glyph::GlyphId {
+                use ab_glyph::Font;
+                match self {
+                    ActiveFontRef::Owned(f) => f.glyph_id(ch),
+                    ActiveFontRef::Static(f) => f.glyph_id(ch),
+                }
+            }
+            #[inline]
+            fn h_advance(&self, gid: ab_glyph::GlyphId, scale: f32) -> f32 {
+                use ab_glyph::{Font, ScaleFont};
+                match self {
+                    ActiveFontRef::Owned(f) => f.as_scaled(scale).h_advance(gid),
+                    ActiveFontRef::Static(f) => f.as_scaled(scale).h_advance(gid),
+                }
+            }
+            #[inline]
+            fn outline_glyph(
+                &self,
+                glyph: ab_glyph::Glyph,
+            ) -> Option<ab_glyph::OutlinedGlyph> {
+                use ab_glyph::Font;
+                match self {
+                    ActiveFontRef::Owned(f) => f.outline_glyph(glyph),
+                    ActiveFontRef::Static(f) => f.outline_glyph(glyph),
+                }
+            }
+        }
+
         let mut cur_x = base_x;
         let baseline_y = base_y;
+        const INV_255: f32 = 1.0 / 255.0;
+        let has_mask = self.current_mask.is_some();
+        let is_source_over = self.state.blend_mode == BlendMode::SourceOver;
+        let can_cache_glyph = is_source_over && font_px_scale <= 96.0;
+        let scale_q = (font_px_scale * 4.0).round() as u32;
+        let subpx_y = ((baseline_y.rem_euclid(1.0)) * 4.0).floor() as u8 & 3;
+        let anchor_y_floor = baseline_y.floor() as i32;
 
         for target in glyph_targets {
             if let Some(ch) = target.ch {
@@ -2481,23 +2827,52 @@ impl<'a> ContentInterpreter<'a> {
                 }
             }
 
-            let mut active_font: Option<&ab_glyph::FontRef> = None;
+            let mut active_font: Option<(u64, ActiveFontRef<'_>)> = None;
             let mut active_gid = ab_glyph::GlyphId(0);
+            let mut pre_outlined: Option<ab_glyph::OutlinedGlyph> = None;
+
+            let glyph_x_visible = y_visible
+                && cur_x >= -horizontal_margin
+                && cur_x <= pixmap_w as f32 + horizontal_margin;
 
             // 1. In Type0 CIDFontType2, CID directly indexes the TrueType Glyph Index (ISO 32000-1 Clause 9.7)
-            if let (Some(gid), Some(ref font)) = (target.cid_gid, &primary_font) {
+            if let (Some(gid), Some((fuid, font))) = (target.cid_gid, primary_font) {
                 if gid.0 != 0 {
-                    let probe = gid.with_scale_and_position(
-                        font_px_scale,
-                        ab_glyph::Point {
-                            x: cur_x,
-                            y: baseline_y,
-                        },
-                    );
-                    if font.outline_glyph(probe).is_some()
-                        || font.as_scaled(font_px_scale).h_advance(gid) > 0.0
-                    {
-                        active_font = Some(font);
+                    let fref = ActiveFontRef::Owned(font);
+                    let cached_hit = can_cache_glyph
+                        && self.cache.is_some_and(|c| {
+                            let subpx_x = ((cur_x.rem_euclid(1.0)) * 4.0).floor() as u8 & 3;
+                            c.get_glyph(GlyphCacheKey {
+                                font_uid: fuid,
+                                glyph_id: gid.0,
+                                scale_q,
+                                subpx_x,
+                                subpx_y,
+                            })
+                            .is_some()
+                        });
+                    if cached_hit {
+                        active_font = Some((fuid, fref));
+                        active_gid = gid;
+                    } else if glyph_x_visible {
+                        let glyph = gid.with_scale_and_position(
+                            font_px_scale,
+                            ab_glyph::Point {
+                                x: cur_x,
+                                y: baseline_y,
+                            },
+                        );
+                        // Rasterize once and reuse directly instead of probing twice.
+                        if let Some(outlined) = fref.outline_glyph(glyph) {
+                            pre_outlined = Some(outlined);
+                            active_font = Some((fuid, fref));
+                            active_gid = gid;
+                        } else if fref.h_advance(gid, font_px_scale) > 0.0 {
+                            active_font = Some((fuid, fref));
+                            active_gid = gid;
+                        }
+                    } else if fref.h_advance(gid, font_px_scale) > 0.0 {
+                        active_font = Some((fuid, fref));
                         active_gid = gid;
                     }
                 }
@@ -2505,23 +2880,23 @@ impl<'a> ContentInterpreter<'a> {
 
             // 2. Query primary embedded font with character
             if active_font.is_none() {
-                if let (Some(ch), Some(ref font)) = (target.ch, &primary_font) {
-                    let sf = font.as_scaled(font_px_scale);
-                    let fgid = sf.glyph_id(ch);
+                if let (Some(ch), Some((fuid, font))) = (target.ch, primary_font) {
+                    let fref = ActiveFontRef::Owned(font);
+                    let fgid = fref.glyph_id(ch);
                     if fgid.0 != 0 {
-                        active_font = Some(font);
+                        active_font = Some((fuid, fref));
                         active_gid = fgid;
                     }
                 }
             }
 
-            // 3. Fallback to system font (e.g. Arial / Arial Bold on macOS)
+            // 3. Fallback to system font (e.g. Arial / Arial Bold)
             if active_font.is_none() {
-                if let (Some(ch), Some(ref font)) = (target.ch, &sys_font) {
-                    let sf = font.as_scaled(font_px_scale);
-                    let fgid = sf.glyph_id(ch);
+                if let (Some(ch), Some((fuid, font))) = (target.ch, sys_font) {
+                    let fref = ActiveFontRef::Static(font);
+                    let fgid = fref.glyph_id(ch);
                     if fgid.0 != 0 {
-                        active_font = Some(font);
+                        active_font = Some((fuid, fref));
                         active_gid = fgid;
                     }
                 }
@@ -2529,11 +2904,11 @@ impl<'a> ContentInterpreter<'a> {
 
             // 4. Fallback to universal bundled font (Ubuntu Light / Hack Regular)
             if active_font.is_none() {
-                if let (Some(ch), Some(ref font)) = (target.ch, &fallback_font) {
-                    let sf = font.as_scaled(font_px_scale);
-                    let fgid = sf.glyph_id(ch);
+                if let (Some(ch), Some((fuid, font))) = (target.ch, fallback_font) {
+                    let fref = ActiveFontRef::Static(font);
+                    let fgid = fref.glyph_id(ch);
                     if fgid.0 != 0 {
-                        active_font = Some(font);
+                        active_font = Some((fuid, fref));
                         active_gid = fgid;
                     }
                 }
@@ -2541,124 +2916,314 @@ impl<'a> ContentInterpreter<'a> {
 
             // 5. Fallback to emoji font
             if active_font.is_none() {
-                if let (Some(ch), Some(ref font)) = (target.ch, &emoji_font) {
-                    let sf = font.as_scaled(font_px_scale);
-                    let fgid = sf.glyph_id(ch);
+                if let (Some(ch), Some((fuid, font))) = (target.ch, emoji_font) {
+                    let fref = ActiveFontRef::Static(font);
+                    let fgid = fref.glyph_id(ch);
                     if fgid.0 != 0 {
-                        active_font = Some(font);
+                        active_font = Some((fuid, fref));
                         active_gid = fgid;
                     }
                 }
             }
 
             let mut h_advance = font_px_scale * 0.28;
-            if let Some(font) = active_font {
-                let scaled = font.as_scaled(font_px_scale);
-                let adv = scaled.h_advance(active_gid);
+            if let Some((font_uid, font)) = active_font {
+                let adv = font.h_advance(active_gid, font_px_scale);
                 if adv > 0.0 {
                     h_advance = adv;
                 }
 
-                let glyph = active_gid.with_scale_and_position(
-                    font_px_scale,
-                    ab_glyph::Point {
-                        x: cur_x,
-                        y: baseline_y,
-                    },
-                );
+                if glyph_x_visible {
+                    let subpx_x = ((cur_x.rem_euclid(1.0)) * 4.0).floor() as u8 & 3;
+                    let anchor_x_floor = cur_x.floor() as i32;
+                    let glyph_key = GlyphCacheKey {
+                        font_uid,
+                        glyph_id: active_gid.0,
+                        scale_q,
+                        subpx_x,
+                        subpx_y,
+                    };
 
-                if let Some(outlined) = font.outline_glyph(glyph) {
-                    let bounds = outlined.px_bounds();
-                    if self.state.blend_mode == BlendMode::SourceOver {
-                        let pixels = self.pixmap.pixels_mut();
-
-                        outlined.draw(|gx, gy, coverage| {
-                            let px = bounds.min.x as i32 + gx as i32;
-                            let py = bounds.min.y as i32 + gy as i32;
-                            if px >= 0 && px < pixmap_w && py >= 0 && py < pixmap_h {
-                                let idx = (py * pixmap_w + px) as usize;
-                                let mask_alpha = if let Some(ref mask) = self.current_mask {
-                                    let m_idx = (py as usize) * (pixmap_w as usize) + (px as usize);
-                                    mask.data().get(m_idx).copied().unwrap_or(0) as f32 / 255.0
-                                } else {
-                                    1.0
-                                };
-                                // Apply perceptual stem darkening (gamma correction for crisp high-contrast anti-aliasing)
-                                let boosted_cov = coverage.powf(0.85);
-                                let eff_a = boosted_cov * a_base * mask_alpha;
-                                if eff_a > 0.005 {
-                                    let existing = pixels[idx];
-                                    let inv_a = 1.0 - eff_a;
-                                    let new_r =
-                                        ((r * eff_a + (existing.red() as f32 / 255.0) * inv_a)
+                    // Fast path: reuse cached stem-darkened alpha coverage bitmap.
+                    if can_cache_glyph {
+                        if let Some(cached_g) = self.cache.and_then(|c| c.get_glyph(glyph_key)) {
+                            let gx0 = anchor_x_floor + cached_g.offset_x;
+                            let gy0 = anchor_y_floor + cached_g.offset_y;
+                            let gw = cached_g.width as i32;
+                            let gh = cached_g.height as i32;
+                            let w_usize = pixmap_w as usize;
+                            let mask_data = self.current_mask.as_deref().map(|m| m.data());
+                            let pixels = self.pixmap.pixels_mut();
+                            for row in 0..gh {
+                                let py = gy0 + row;
+                                if py < 0 || py >= pixmap_h {
+                                    continue;
+                                }
+                                let row_off = (row * gw) as usize;
+                                let dst_row = (py as usize) * w_usize;
+                                for col in 0..gw {
+                                    let px = gx0 + col;
+                                    if px < 0 || px >= pixmap_w {
+                                        continue;
+                                    }
+                                    let cov_u8 = cached_g.alpha[row_off + col as usize];
+                                    if cov_u8 == 0 {
+                                        continue;
+                                    }
+                                    let idx = dst_row + px as usize;
+                                    let eff_a = if !has_mask {
+                                        cov_u8 as f32 * INV_255 * a_base
+                                    } else if let Some(mdata) = mask_data {
+                                        let m = mdata.get(idx).copied().unwrap_or(0);
+                                        if m == 0 {
+                                            continue;
+                                        }
+                                        cov_u8 as f32 * INV_255 * a_base * (m as f32 * INV_255)
+                                    } else {
+                                        continue;
+                                    };
+                                    if eff_a > 0.005 {
+                                        let existing = pixels[idx];
+                                        let inv_a = 1.0 - eff_a;
+                                        let new_r = ((r * eff_a
+                                            + existing.red() as f32 * INV_255 * inv_a)
                                             * 255.0)
-                                            .round() as u8;
-                                    let new_g =
-                                        ((g * eff_a + (existing.green() as f32 / 255.0) * inv_a)
+                                            .round()
+                                            as u8;
+                                        let new_g = ((g * eff_a
+                                            + existing.green() as f32 * INV_255 * inv_a)
                                             * 255.0)
-                                            .round() as u8;
-                                    let new_b =
-                                        ((b * eff_a + (existing.blue() as f32 / 255.0) * inv_a)
+                                            .round()
+                                            as u8;
+                                        let new_b = ((b * eff_a
+                                            + existing.blue() as f32 * INV_255 * inv_a)
                                             * 255.0)
-                                            .round() as u8;
-                                    let new_a =
-                                        ((eff_a + (existing.alpha() as f32 / 255.0) * inv_a)
+                                            .round()
+                                            as u8;
+                                        let new_a = ((eff_a
+                                            + existing.alpha() as f32 * INV_255 * inv_a)
                                             * 255.0)
-                                            .round() as u8;
-                                    if let Some(c) = tiny_skia::PremultipliedColorU8::from_rgba(
-                                        new_r, new_g, new_b, new_a,
-                                    ) {
-                                        pixels[idx] = c;
+                                            .round()
+                                            as u8;
+                                        if let Some(c) =
+                                            tiny_skia::PremultipliedColorU8::from_rgba(
+                                                new_r, new_g, new_b, new_a,
+                                            )
+                                        {
+                                            pixels[idx] = c;
+                                        }
                                     }
                                 }
                             }
-                        });
-                    } else {
-                        let min_x = bounds.min.x.floor() as i32;
-                        let min_y = bounds.min.y.floor() as i32;
-                        let max_x = bounds.max.x.ceil() as i32;
-                        let max_y = bounds.max.y.ceil() as i32;
-                        let bw = max_x.saturating_sub(min_x).clamp(0, 4096) as u32;
-                        let bh = max_y.saturating_sub(min_y).clamp(0, 4096) as u32;
-                        if bw > 0 && bh > 0 {
-                            if let Some(mut glyph_pm) = Pixmap::new(bw, bh) {
-                                let g_pixels = glyph_pm.pixels_mut();
-                                let gw = bw as i32;
-                                let gh = bh as i32;
+                            cur_x += h_advance;
+                            let user_advance = h_advance / eff_h_scale;
+                            let adv_m = Transform::from_translate(user_advance, 0.0);
+                            self.state.text_matrix = self.state.text_matrix.pre_concat(adv_m);
+                            continue;
+                        }
+                    }
+
+                    let outlined = pre_outlined.or_else(|| {
+                        let glyph = active_gid.with_scale_and_position(
+                            font_px_scale,
+                            ab_glyph::Point {
+                                x: cur_x,
+                                y: baseline_y,
+                            },
+                        );
+                        font.outline_glyph(glyph)
+                    });
+
+                    if let Some(outlined) = outlined {
+                        let bounds = outlined.px_bounds();
+                        let bx = bounds.min.x as i32;
+                        let by = bounds.min.y as i32;
+                        if is_source_over {
+                            let gw_u = (bounds.width().ceil().max(0.0) as u32).min(4096);
+                            let gh_u = (bounds.height().ceil().max(0.0) as u32).min(4096);
+                            let should_store = can_cache_glyph
+                                && self.cache.is_some()
+                                && gw_u > 0
+                                && gh_u > 0
+                                && gw_u <= 128
+                                && gh_u <= 128;
+                            let mut cached_buf = if should_store {
+                                vec![0u8; (gw_u as usize) * (gh_u as usize)]
+                            } else {
+                                Vec::new()
+                            };
+
+                            let mask_data = self.current_mask.as_deref().map(|m| m.data());
+                            let pixels = self.pixmap.pixels_mut();
+                            let w_usize = pixmap_w as usize;
+
+                            if !has_mask {
                                 outlined.draw(|gx, gy, coverage| {
-                                    let lx = bounds.min.x as i32 + gx as i32 - min_x;
-                                    let ly = bounds.min.y as i32 + gy as i32 - min_y;
-                                    if lx >= 0 && lx < gw && ly >= 0 && ly < gh {
-                                        let boosted_cov = coverage.powf(0.85);
-                                        let eff_a = (boosted_cov * a_base).clamp(0.0, 1.0);
+                                    let lut_idx =
+                                        (coverage.clamp(0.0, 1.0) * 255.0 + 0.5) as usize;
+                                    let boosted = gamma_lut[lut_idx.min(255)];
+                                    if should_store && gx < gw_u && gy < gh_u {
+                                        cached_buf[(gy * gw_u + gx) as usize] =
+                                            (boosted * 255.0 + 0.5) as u8;
+                                    }
+                                    let px = bx + gx as i32;
+                                    let py = by + gy as i32;
+                                    if px >= 0 && px < pixmap_w && py >= 0 && py < pixmap_h {
+                                        let eff_a = boosted * a_base;
                                         if eff_a > 0.005 {
-                                            let pa = (eff_a * 255.0).round() as u8;
-                                            let pr = ((r * eff_a * 255.0).round() as u8).min(pa);
-                                            let pg = ((g * eff_a * 255.0).round() as u8).min(pa);
-                                            let pb = ((b * eff_a * 255.0).round() as u8).min(pa);
+                                            let idx = (py as usize) * w_usize + (px as usize);
+                                            let existing = pixels[idx];
+                                            let inv_a = 1.0 - eff_a;
+                                            let new_r = ((r * eff_a
+                                                + existing.red() as f32 * INV_255 * inv_a)
+                                                * 255.0)
+                                                .round()
+                                                as u8;
+                                            let new_g = ((g * eff_a
+                                                + existing.green() as f32 * INV_255 * inv_a)
+                                                * 255.0)
+                                                .round()
+                                                as u8;
+                                            let new_b = ((b * eff_a
+                                                + existing.blue() as f32 * INV_255 * inv_a)
+                                                * 255.0)
+                                                .round()
+                                                as u8;
+                                            let new_a = ((eff_a
+                                                + existing.alpha() as f32 * INV_255 * inv_a)
+                                                * 255.0)
+                                                .round()
+                                                as u8;
                                             if let Some(c) =
                                                 tiny_skia::PremultipliedColorU8::from_rgba(
-                                                    pr, pg, pb, pa,
+                                                    new_r, new_g, new_b, new_a,
                                                 )
                                             {
-                                                g_pixels[(ly * gw + lx) as usize] = c;
+                                                pixels[idx] = c;
                                             }
                                         }
                                     }
                                 });
-                                let paint = tiny_skia::PixmapPaint {
-                                    opacity: 1.0,
-                                    blend_mode: self.state.blend_mode,
-                                    quality: tiny_skia::FilterQuality::Nearest,
-                                };
-                                self.pixmap.draw_pixmap(
-                                    min_x,
-                                    min_y,
-                                    glyph_pm.as_ref(),
-                                    &paint,
-                                    Transform::identity(),
-                                    self.current_mask.as_ref(),
-                                );
+                            } else if let Some(mdata) = mask_data {
+                                outlined.draw(|gx, gy, coverage| {
+                                    let lut_idx =
+                                        (coverage.clamp(0.0, 1.0) * 255.0 + 0.5) as usize;
+                                    let boosted = gamma_lut[lut_idx.min(255)];
+                                    if should_store && gx < gw_u && gy < gh_u {
+                                        cached_buf[(gy * gw_u + gx) as usize] =
+                                            (boosted * 255.0 + 0.5) as u8;
+                                    }
+                                    let px = bx + gx as i32;
+                                    let py = by + gy as i32;
+                                    if px >= 0 && px < pixmap_w && py >= 0 && py < pixmap_h {
+                                        let idx = (py as usize) * w_usize + (px as usize);
+                                        let mask_byte = mdata.get(idx).copied().unwrap_or(0);
+                                        if mask_byte == 0 {
+                                            return;
+                                        }
+                                        let eff_a =
+                                            boosted * a_base * (mask_byte as f32 * INV_255);
+                                        if eff_a > 0.005 {
+                                            let existing = pixels[idx];
+                                            let inv_a = 1.0 - eff_a;
+                                            let new_r = ((r * eff_a
+                                                + existing.red() as f32 * INV_255 * inv_a)
+                                                * 255.0)
+                                                .round()
+                                                as u8;
+                                            let new_g = ((g * eff_a
+                                                + existing.green() as f32 * INV_255 * inv_a)
+                                                * 255.0)
+                                                .round()
+                                                as u8;
+                                            let new_b = ((b * eff_a
+                                                + existing.blue() as f32 * INV_255 * inv_a)
+                                                * 255.0)
+                                                .round()
+                                                as u8;
+                                            let new_a = ((eff_a
+                                                + existing.alpha() as f32 * INV_255 * inv_a)
+                                                * 255.0)
+                                                .round()
+                                                as u8;
+                                            if let Some(c) =
+                                                tiny_skia::PremultipliedColorU8::from_rgba(
+                                                    new_r, new_g, new_b, new_a,
+                                                )
+                                            {
+                                                pixels[idx] = c;
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+
+                            if should_store {
+                                if let Some(cache) = self.cache {
+                                    cache.insert_glyph(
+                                        glyph_key,
+                                        Arc::new(CachedGlyph {
+                                            offset_x: bx - anchor_x_floor,
+                                            offset_y: by - anchor_y_floor,
+                                            width: gw_u,
+                                            height: gh_u,
+                                            alpha: cached_buf.into_boxed_slice(),
+                                        }),
+                                    );
+                                }
+                            }
+                        } else {
+                            let min_x = bounds.min.x.floor() as i32;
+                            let min_y = bounds.min.y.floor() as i32;
+                            let max_x = bounds.max.x.ceil() as i32;
+                            let max_y = bounds.max.y.ceil() as i32;
+                            let bw = max_x.saturating_sub(min_x).clamp(0, 4096) as u32;
+                            let bh = max_y.saturating_sub(min_y).clamp(0, 4096) as u32;
+                            if bw > 0 && bh > 0 {
+                                if let Some(mut glyph_pm) = Pixmap::new(bw, bh) {
+                                    let g_pixels = glyph_pm.pixels_mut();
+                                    let gw = bw as i32;
+                                    let gh = bh as i32;
+                                    outlined.draw(|gx, gy, coverage| {
+                                        let lx = bx + gx as i32 - min_x;
+                                        let ly = by + gy as i32 - min_y;
+                                        if lx >= 0 && lx < gw && ly >= 0 && ly < gh {
+                                            let lut_idx =
+                                                (coverage.clamp(0.0, 1.0) * 255.0 + 0.5) as usize;
+                                            let eff_a = (gamma_lut[lut_idx.min(255)] * a_base)
+                                                .clamp(0.0, 1.0);
+                                            if eff_a > 0.005 {
+                                                let pa = (eff_a * 255.0).round() as u8;
+                                                let pr =
+                                                    ((r * eff_a * 255.0).round() as u8).min(pa);
+                                                let pg =
+                                                    ((g * eff_a * 255.0).round() as u8).min(pa);
+                                                let pb =
+                                                    ((b * eff_a * 255.0).round() as u8).min(pa);
+                                                if let Some(c) =
+                                                    tiny_skia::PremultipliedColorU8::from_rgba(
+                                                        pr, pg, pb, pa,
+                                                    )
+                                                {
+                                                    g_pixels[(ly * gw + lx) as usize] = c;
+                                                }
+                                            }
+                                        }
+                                    });
+                                    let paint = tiny_skia::PixmapPaint {
+                                        opacity: 1.0,
+                                        blend_mode: self.state.blend_mode,
+                                        quality: tiny_skia::FilterQuality::Nearest,
+                                    };
+                                    self.pixmap.draw_pixmap(
+                                        min_x,
+                                        min_y,
+                                        glyph_pm.as_ref(),
+                                        &paint,
+                                        Transform::identity(),
+                                        self.current_mask.as_deref(),
+                                    );
+                                }
                             }
                         }
                     }
@@ -2675,6 +3240,96 @@ impl<'a> ContentInterpreter<'a> {
             self.state.text_matrix = self.state.text_matrix.pre_concat(adv_m);
         }
     }
+}
+
+#[inline]
+fn looks_like_encoded_image(bytes: &[u8]) -> bool {
+    if bytes.len() < 8 {
+        return false;
+    }
+    // JPEG, PNG, GIF, TIFF (LE/BE), BMP, WebP (RIFF....WEBP)
+    (bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
+        || bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || bytes.starts_with(b"II*\x00")
+        || bytes.starts_with(b"MM\x00*")
+        || (bytes[0] == b'B' && bytes[1] == b'M')
+        || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+}
+
+/// Precomputed perceptual stem-darkening LUT (`coverage.powf(0.85)`).
+fn stem_darkening_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = [0.0f32; 256];
+        for (i, slot) in table.iter_mut().enumerate() {
+            *slot = (i as f32 / 255.0).powf(0.85);
+        }
+        table
+    })
+}
+
+fn get_fallback_font_parsed(is_mono: bool) -> Option<(u64, &'static ab_glyph::FontRef<'static>)> {
+    static MONO: OnceLock<Option<ab_glyph::FontRef<'static>>> = OnceLock::new();
+    static SANS: OnceLock<Option<ab_glyph::FontRef<'static>>> = OnceLock::new();
+    if is_mono {
+        MONO.get_or_init(|| ab_glyph::FontRef::try_from_slice(epaint_default_fonts::HACK_REGULAR).ok())
+            .as_ref()
+            .map(|f| (21, f))
+    } else {
+        SANS.get_or_init(|| ab_glyph::FontRef::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT).ok())
+            .as_ref()
+            .map(|f| (20, f))
+    }
+}
+
+fn get_emoji_font_parsed() -> Option<(u64, &'static ab_glyph::FontRef<'static>)> {
+    static EMOJI: OnceLock<Option<ab_glyph::FontRef<'static>>> = OnceLock::new();
+    EMOJI
+        .get_or_init(|| {
+            ab_glyph::FontRef::try_from_slice(epaint_default_fonts::NOTO_EMOJI_REGULAR).ok()
+        })
+        .as_ref()
+        .map(|f| (22, f))
+}
+
+fn get_system_font_parsed(
+    is_bold: bool,
+    is_italic: bool,
+    is_mono: bool,
+    is_serif: bool,
+) -> Option<(u64, &'static ab_glyph::FontRef<'static>)> {
+    static CACHE: OnceLock<[Option<ab_glyph::FontRef<'static>>; 12]> = OnceLock::new();
+    let table = CACHE.get_or_init(|| {
+        let init = |m, s, b, i| {
+            get_system_font(b, i, m, s).and_then(|bytes| ab_glyph::FontRef::try_from_slice(bytes).ok())
+        };
+        [
+            init(false, false, false, false),
+            init(false, false, false, true),
+            init(false, false, true, false),
+            init(false, false, true, true),
+            init(false, true, false, false),
+            init(false, true, false, true),
+            init(false, true, true, false),
+            init(false, true, true, true),
+            init(true, false, false, false),
+            init(true, false, false, true),
+            init(true, false, true, false),
+            init(true, false, true, true),
+        ]
+    });
+    let family = if is_mono {
+        2
+    } else if is_serif {
+        1
+    } else {
+        0
+    };
+    let style = (if is_bold { 2 } else { 0 }) + (if is_italic { 1 } else { 0 });
+    let idx = family * 4 + style;
+    table[idx].as_ref().map(|f| ((idx + 1) as u64, f))
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", unix))]
