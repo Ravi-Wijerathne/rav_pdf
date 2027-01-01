@@ -541,12 +541,11 @@ impl DocumentTab {
             } => {
                 let key = (page_index, tx, ty, scale_q);
                 self.pending_tiles.remove(&key);
-                let Some(reg) = res.region else {
-                    return None;
-                };
+                let reg = res.region?;
                 let byte_size = res.color_image.pixels.len().saturating_mul(4);
                 if let Some(existing) = self.tile_entries.get_mut(&key) {
-                    self.tile_cache_bytes = self.tile_cache_bytes.saturating_sub(existing.byte_size);
+                    self.tile_cache_bytes =
+                        self.tile_cache_bytes.saturating_sub(existing.byte_size);
                     existing.handle.set(res.color_image, TextureOptions::LINEAR);
                     existing.region = reg;
                     existing.full_page_size_px = res.full_page_size_px;
@@ -688,7 +687,7 @@ impl DocumentTab {
             && attempts < max_attempts
         {
             if let Some(oldest) = self.continuous_page_order.pop_front() {
-                if oldest == protected_page && self.continuous_page_order.len() > 0 {
+                if oldest == protected_page && !self.continuous_page_order.is_empty() {
                     self.continuous_page_order.push_back(oldest);
                     attempts += 1;
                     continue;
@@ -747,8 +746,8 @@ impl DocumentTab {
                 let py1 = cy1.saturating_add(REGION_OVERSCAN_PX).min(full_h);
 
                 // Clamp pathological huge window sizes safely under 12M pixels.
-                let rw = (px1 - px0).max(1).min(4096);
-                let rh = (py1 - py0).max(1).min(3072);
+                let rw = (px1 - px0).clamp(1, 4096);
+                let rh = (py1 - py0).clamp(1, 3072);
                 let core = RenderRegion {
                     x: cx0,
                     y: cy0,
@@ -788,7 +787,9 @@ impl DocumentTab {
             });
             // Promote an existing full-page texture immediately as a zero-copy fallback (Arc clone).
             if !base_ok {
-                if let (Some(ref tex), Some(ref meta)) = (&self.page_texture, &self.page_texture_meta) {
+                if let (Some(ref tex), Some(ref meta)) =
+                    (&self.page_texture, &self.page_texture_meta)
+                {
                     if meta.region.is_none()
                         && meta.page_index == self.current_page
                         && meta.rotation == self.rotation
@@ -887,10 +888,10 @@ impl DocumentTab {
                 ));
                 let cx0 = (uv.min.x.clamp(0.0, 1.0) * full_w as f32).floor() as u32;
                 let cy0 = (uv.min.y.clamp(0.0, 1.0) * full_h as f32).floor() as u32;
-                let cx1 =
-                    ((uv.max.x.clamp(0.0, 1.0) * full_w as f32).ceil() as u32).clamp(cx0.saturating_add(1), full_w);
-                let cy1 =
-                    ((uv.max.y.clamp(0.0, 1.0) * full_h as f32).ceil() as u32).clamp(cy0.saturating_add(1), full_h);
+                let cx1 = ((uv.max.x.clamp(0.0, 1.0) * full_w as f32).ceil() as u32)
+                    .clamp(cx0.saturating_add(1), full_w);
+                let cy1 = ((uv.max.y.clamp(0.0, 1.0) * full_h as f32).ceil() as u32)
+                    .clamp(cy0.saturating_add(1), full_h);
 
                 let tx0 = cx0 / TILE_SIZE_PX;
                 let ty0 = cy0 / TILE_SIZE_PX;
@@ -961,8 +962,8 @@ impl DocumentTab {
                     && meta.doc_revision == self.doc_revision
                     && meta.plate_config.as_ref() == plate_config
                     && meta.soft_proof_config.as_ref() == soft_proof_config;
-                let z_match = (meta.render_zoom - render_zoom).abs()
-                    <= (render_zoom * 0.005).max(0.002);
+                let z_match =
+                    (meta.render_zoom - render_zoom).abs() <= (render_zoom * 0.005).max(0.002);
                 let covers = match (meta.region, core_region) {
                     (None, None) => true,
                     (None, Some(_)) => false,
@@ -1069,11 +1070,14 @@ impl DocumentTab {
             let max_area_zoom = (4_000_000.0 / (pw * ph).max(1.0)).sqrt();
             let render_zoom = raw_zoom.min(max_side_zoom).min(max_area_zoom).max(0.05);
             let qz = quantize_zoom(render_zoom);
-            let already_ok = self.continuous_page_entries.get(&neighbor).is_some_and(|e| {
-                e.doc_revision == self.doc_revision
-                    && e.rotation == self.rotation
-                    && (e.render_zoom - render_zoom).abs() <= (render_zoom * 0.02).max(0.005)
-            });
+            let already_ok = self
+                .continuous_page_entries
+                .get(&neighbor)
+                .is_some_and(|e| {
+                    e.doc_revision == self.doc_revision
+                        && e.rotation == self.rotation
+                        && (e.render_zoom - render_zoom).abs() <= (render_zoom * 0.02).max(0.005)
+                });
             if already_ok {
                 continue;
             }
@@ -1138,8 +1142,8 @@ impl DocumentTab {
                 if (entry.render_zoom - render_zoom).abs() <= (render_zoom * 0.015).max(0.005) {
                     needs_render = false;
                 } else {
-                    let ratio = (render_zoom / entry.render_zoom)
-                        .max(entry.render_zoom / render_zoom);
+                    let ratio =
+                        (render_zoom / entry.render_zoom).max(entry.render_zoom / render_zoom);
                     if ratio < PROGRESSIVE_ZOOM_RATIO {
                         if let Some(last) = self.last_zoom_change_at {
                             let elapsed = last.elapsed();

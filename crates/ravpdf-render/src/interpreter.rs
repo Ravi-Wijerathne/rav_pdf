@@ -1063,6 +1063,7 @@ impl<'a> ContentInterpreter<'a> {
 
     /// Creates an interpreter configured for viewport-clipped rendering, resource caching,
     /// and zero-copy borrowed OCG visibility sets (NFR-01.2, NFR-01.6, NFR-01.8).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_doc_and_viewport(
         pixmap: &'a mut Pixmap,
         doc: &'a PdfDocument,
@@ -1175,9 +1176,8 @@ impl<'a> ContentInterpreter<'a> {
                 if let Some(hit) = cache.get_font(id) {
                     hit
                 } else {
-                    let entry = Arc::new(CachedFont::from_info(FontEncodingInfo::from_dict(
-                        doc, sfd,
-                    )));
+                    let entry =
+                        Arc::new(CachedFont::from_info(FontEncodingInfo::from_dict(doc, sfd)));
                     cache.insert_font(id, Arc::clone(&entry));
                     entry
                 }
@@ -1907,7 +1907,9 @@ impl<'a> ContentInterpreter<'a> {
 
         let (obj_id_opt, stream) = match xobj_dict.get(name) {
             Some(Object::Stream(s)) => (None, Some(s)),
-            Some(Object::Reference(id)) => (Some(*id), doc.objects.get(id).and_then(Object::as_stream)),
+            Some(Object::Reference(id)) => {
+                (Some(*id), doc.objects.get(id).and_then(Object::as_stream))
+            }
             _ => (None, None),
         };
         let stream = match stream {
@@ -2712,7 +2714,8 @@ impl<'a> ContentInterpreter<'a> {
         let pixmap_h = self.pixmap.height() as i32;
 
         // Pre-parsed font handles with unique UIDs for glyph alpha caching.
-        let primary_font = cached_font.and_then(|cf| cf.parsed_font.as_deref().map(|f| (cf.uid, f)));
+        let primary_font =
+            cached_font.and_then(|cf| cf.parsed_font.as_deref().map(|f| (cf.uid, f)));
         let sys_font = get_system_font_parsed(is_bold, is_italic, is_mono, is_serif);
         let fallback_font = get_fallback_font_parsed(is_mono);
         let emoji_font = get_emoji_font_parsed();
@@ -2798,10 +2801,7 @@ impl<'a> ContentInterpreter<'a> {
                 }
             }
             #[inline]
-            fn outline_glyph(
-                &self,
-                glyph: ab_glyph::Glyph,
-            ) -> Option<ab_glyph::OutlinedGlyph> {
+            fn outline_glyph(&self, glyph: ab_glyph::Glyph) -> Option<ab_glyph::OutlinedGlyph> {
                 use ab_glyph::Font;
                 match self {
                     ActiveFontRef::Owned(f) => f.outline_glyph(glyph),
@@ -3005,11 +3005,9 @@ impl<'a> ContentInterpreter<'a> {
                                             * 255.0)
                                             .round()
                                             as u8;
-                                        if let Some(c) =
-                                            tiny_skia::PremultipliedColorU8::from_rgba(
-                                                new_r, new_g, new_b, new_a,
-                                            )
-                                        {
+                                        if let Some(c) = tiny_skia::PremultipliedColorU8::from_rgba(
+                                            new_r, new_g, new_b, new_a,
+                                        ) {
                                             pixels[idx] = c;
                                         }
                                     }
@@ -3059,8 +3057,7 @@ impl<'a> ContentInterpreter<'a> {
 
                             if !has_mask {
                                 outlined.draw(|gx, gy, coverage| {
-                                    let lut_idx =
-                                        (coverage.clamp(0.0, 1.0) * 255.0 + 0.5) as usize;
+                                    let lut_idx = (coverage.clamp(0.0, 1.0) * 255.0 + 0.5) as usize;
                                     let boosted = gamma_lut[lut_idx.min(255)];
                                     if should_store && gx < gw_u && gy < gh_u {
                                         cached_buf[(gy * gw_u + gx) as usize] =
@@ -3106,8 +3103,7 @@ impl<'a> ContentInterpreter<'a> {
                                 });
                             } else if let Some(mdata) = mask_data {
                                 outlined.draw(|gx, gy, coverage| {
-                                    let lut_idx =
-                                        (coverage.clamp(0.0, 1.0) * 255.0 + 0.5) as usize;
+                                    let lut_idx = (coverage.clamp(0.0, 1.0) * 255.0 + 0.5) as usize;
                                     let boosted = gamma_lut[lut_idx.min(255)];
                                     if should_store && gx < gw_u && gy < gh_u {
                                         cached_buf[(gy * gw_u + gx) as usize] =
@@ -3121,8 +3117,7 @@ impl<'a> ContentInterpreter<'a> {
                                         if mask_byte == 0 {
                                             return;
                                         }
-                                        let eff_a =
-                                            boosted * a_base * (mask_byte as f32 * INV_255);
+                                        let eff_a = boosted * a_base * (mask_byte as f32 * INV_255);
                                         if eff_a > 0.005 {
                                             let existing = pixels[idx];
                                             let inv_a = 1.0 - eff_a;
@@ -3274,13 +3269,17 @@ fn get_fallback_font_parsed(is_mono: bool) -> Option<(u64, &'static ab_glyph::Fo
     static MONO: OnceLock<Option<ab_glyph::FontRef<'static>>> = OnceLock::new();
     static SANS: OnceLock<Option<ab_glyph::FontRef<'static>>> = OnceLock::new();
     if is_mono {
-        MONO.get_or_init(|| ab_glyph::FontRef::try_from_slice(epaint_default_fonts::HACK_REGULAR).ok())
-            .as_ref()
-            .map(|f| (21, f))
+        MONO.get_or_init(|| {
+            ab_glyph::FontRef::try_from_slice(epaint_default_fonts::HACK_REGULAR).ok()
+        })
+        .as_ref()
+        .map(|f| (21, f))
     } else {
-        SANS.get_or_init(|| ab_glyph::FontRef::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT).ok())
-            .as_ref()
-            .map(|f| (20, f))
+        SANS.get_or_init(|| {
+            ab_glyph::FontRef::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT).ok()
+        })
+        .as_ref()
+        .map(|f| (20, f))
     }
 }
 
@@ -3303,7 +3302,8 @@ fn get_system_font_parsed(
     static CACHE: OnceLock<[Option<ab_glyph::FontRef<'static>>; 12]> = OnceLock::new();
     let table = CACHE.get_or_init(|| {
         let init = |m, s, b, i| {
-            get_system_font(b, i, m, s).and_then(|bytes| ab_glyph::FontRef::try_from_slice(bytes).ok())
+            get_system_font(b, i, m, s)
+                .and_then(|bytes| ab_glyph::FontRef::try_from_slice(bytes).ok())
         };
         [
             init(false, false, false, false),

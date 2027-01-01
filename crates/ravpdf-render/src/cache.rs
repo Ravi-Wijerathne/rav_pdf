@@ -48,8 +48,7 @@ impl CachedFont {
             .and_then(|bytes| FontVec::try_from_vec(bytes.clone()).ok())
             .map(Arc::new);
         let lower = info.base_font.to_ascii_lowercase();
-        let is_bold =
-            lower.contains("bold") || lower.contains("black") || lower.contains("heavy");
+        let is_bold = lower.contains("bold") || lower.contains("black") || lower.contains("heavy");
         let is_italic = lower.contains("italic") || lower.contains("oblique");
         let is_mono = lower.contains("courier") || lower.contains("mono");
         let is_serif = lower.contains("times")
@@ -58,7 +57,11 @@ impl CachedFont {
             || lower.contains("garamond");
         let is_type0 = info.subtype == "Type0"
             || info.base_font.contains("Identity-H")
-            || info.to_unicode.as_ref().map(|c| c.is_16bit).unwrap_or(false);
+            || info
+                .to_unicode
+                .as_ref()
+                .map(|c| c.is_16bit)
+                .unwrap_or(false);
         Self {
             uid: NEXT_FONT_UID.fetch_add(1, Ordering::Relaxed),
             info,

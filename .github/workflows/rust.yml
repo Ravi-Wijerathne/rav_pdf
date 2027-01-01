@@ -42,6 +42,19 @@ jobs:
             libfontconfig1-dev \
             pkg-config
 
+      - name: Wait for Rust release host (mitigate transient runner DNS blips)
+        shell: bash
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if curl -sfI --max-time 15 https://static.rust-lang.org/dist/channel-rust-stable.toml.sha256 >/dev/null; then
+              exit 0
+            fi
+            echo "Attempt ${attempt}/5 failed reaching static.rust-lang.org; retrying in 10s..." >&2
+            sleep 10
+          done
+          echo "ERROR: Unable to reach static.rust-lang.org after 5 attempts" >&2
+          exit 1
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -53,7 +66,8 @@ jobs:
       - name: Check Formatting
         run: cargo fmt --all -- --check
 
-      - name: Clippy Linter (NFR-07.7)
+      - name: Clippy Linter (NFR-07.6, NFR-07.7)
+        # --all-targets also validates unit/integration tests and Criterion benchmarks (e.g. render_benchmarks).
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Build Workspace

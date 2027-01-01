@@ -371,28 +371,27 @@ fn worker_loop(shared: Arc<(Mutex<QueueState>, Condvar)>, tx: Sender<RenderResul
         let width = pixmap.width() as usize;
         let height = pixmap.height() as usize;
 
-        let (color_image, separation_analysis) =
-            if job.plate_config.is_some() || job.soft_proof_config.is_some() {
-                let (mut processed, ana) = if let Some(ref cfg) = job.plate_config {
-                    let (data, a) = apply_plate_separations(
-                        pixmap.data(),
-                        pixmap.width(),
-                        pixmap.height(),
-                        cfg,
-                    );
-                    (data, Some(a))
-                } else {
-                    (pixmap.data().to_vec(), None)
-                };
-                if let Some(ref sp_cfg) = job.soft_proof_config {
-                    processed =
-                        apply_soft_proof(&processed, width as u32, height as u32, sp_cfg);
-                }
-                (rgba_bytes_to_color_image(width, height, &processed), ana)
+        let (color_image, separation_analysis) = if job.plate_config.is_some()
+            || job.soft_proof_config.is_some()
+        {
+            let (mut processed, ana) = if let Some(ref cfg) = job.plate_config {
+                let (data, a) =
+                    apply_plate_separations(pixmap.data(), pixmap.width(), pixmap.height(), cfg);
+                (data, Some(a))
             } else {
-                // Zero intermediate clone: read directly from tiny-skia premultiplied RGBA8 buffer.
-                (rgba_bytes_to_color_image(width, height, pixmap.data()), None)
+                (pixmap.data().to_vec(), None)
             };
+            if let Some(ref sp_cfg) = job.soft_proof_config {
+                processed = apply_soft_proof(&processed, width as u32, height as u32, sp_cfg);
+            }
+            (rgba_bytes_to_color_image(width, height, &processed), ana)
+        } else {
+            // Zero intermediate clone: read directly from tiny-skia premultiplied RGBA8 buffer.
+            (
+                rgba_bytes_to_color_image(width, height, pixmap.data()),
+                None,
+            )
+        };
 
         let result = RenderResult {
             slot: job.slot,

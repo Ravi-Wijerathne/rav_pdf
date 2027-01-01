@@ -999,10 +999,7 @@ mod tests {
                 for x in 0..reg.width {
                     let expected = full.pixel(reg.x + x, reg.y + y).unwrap();
                     let actual = partial.pixel(x, y).unwrap();
-                    assert_eq!(
-                        actual, expected,
-                        "mismatch at rot={rotation} ({x},{y})"
-                    );
+                    assert_eq!(actual, expected, "mismatch at rot={rotation} ({x},{y})");
                 }
             }
         }
@@ -1011,7 +1008,11 @@ mod tests {
     #[test]
     fn test_render_page_region_high_zoom_succeeds() {
         let mut doc = PdfDocument::new();
-        doc.add_page_with_content(612.0, 792.0, b"0 0.5 0 rg\n 100 100 50 50 re\n f\n".to_vec());
+        doc.add_page_with_content(
+            612.0,
+            792.0,
+            b"0 0.5 0 rg\n 100 100 50 50 re\n f\n".to_vec(),
+        );
         // Full page at 6400% zoom would exceed 64M pixel limit (~2 billion px),
         // but rendering just a 512x512 viewport region must succeed crisply.
         let opts = RenderOptions {

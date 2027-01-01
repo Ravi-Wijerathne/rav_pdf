@@ -196,10 +196,9 @@ impl BackgroundJobManager {
             .name("ravpdf-ocr".into())
             .spawn(move || {
                 let mut owned_doc = (*doc).clone();
-                let result =
-                    perform_ocr_document(&mut owned_doc, &config, page_range.as_deref())
-                        .map(|res| (owned_doc, res))
-                        .map_err(|e| e.to_string());
+                let result = perform_ocr_document(&mut owned_doc, &config, page_range.as_deref())
+                    .map(|res| (owned_doc, res))
+                    .map_err(|e| e.to_string());
                 let _ = tx.send(BackgroundJobResult::Ocr {
                     tab_id,
                     base_doc_revision,
