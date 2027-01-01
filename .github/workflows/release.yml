@@ -137,7 +137,7 @@ jobs:
           fi
 
           PKG_BASE="ravpdf-${TAG}-${{ matrix.name }}-setup"
-          "${ISCC}" \
+          MSYS_NO_PATHCONV=1 "${ISCC}" \
             "/DAppVersion=${APP_VERSION}" \
             "/DVersionInfo=${VERSION_INFO}" \
             "/DInnoArch=${INNO_ARCH}" \
