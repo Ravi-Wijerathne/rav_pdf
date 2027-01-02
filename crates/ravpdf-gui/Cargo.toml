@@ -36,3 +36,5 @@ egui-phosphor.workspace = true
 fluent-bundle.workspace = true
 unic-langid.workspace = true
 unicode-bidi.workspace = true
+sha2.workspace = true
+ureq.workspace = true
