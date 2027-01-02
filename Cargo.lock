@@ -4501,11 +4501,13 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "tracing",
  "tracing-subscriber",
  "unic-langid",
  "unicode-bidi",
+ "ureq",
 ]
 
 [[package]]

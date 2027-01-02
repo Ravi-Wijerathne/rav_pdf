@@ -24,6 +24,7 @@ mod render_worker;
 mod tab;
 mod theme;
 mod types;
+mod updater;
 
 use theme::setup_custom_theme;
 use types::*;
@@ -628,6 +629,13 @@ struct RavPdfApp {
     last_canvas_avail_w: f32,
     // Cached per-(tab_id, doc_revision, page_index) geospatial badge check for status bar
     cached_geospatial: Option<(usize, u64, usize, bool)>,
+
+    // GitHub Releases update checker & in-place updater (EI-01.8, EI-04.1, EI-04.3, NFR-06.4)
+    show_update_dialog: bool,
+    update_state: updater::UpdateState,
+    update_rx: Option<std::sync::mpsc::Receiver<updater::UpdateEvent>>,
+    update_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    force_exit_for_update: bool,
 }
 
 impl Default for RavPdfApp {
@@ -677,6 +685,12 @@ impl Default for RavPdfApp {
             last_canvas_scroll_offset: Vec2::ZERO,
             last_canvas_avail_w: 800.0,
             cached_geospatial: None,
+
+            show_update_dialog: false,
+            update_state: updater::UpdateState::Idle,
+            update_rx: None,
+            update_cancel: None,
+            force_exit_for_update: false,
 
             search_bar_open: false,
             search_query: String::new(),
@@ -3318,8 +3332,16 @@ impl RavPdfApp {
                 });
 
                 ui.menu_button("Help", |ui| {
+                    if ui.button("Check for Updates...").clicked() {
+                        self.open_update_dialog(ctx);
+                        ui.close_menu();
+                    }
+                    ui.separator();
                     if ui.button("About RAV PDF").clicked() {
-                        self.status_message = "RAV PDF 1.0 (ISO 32000 Conformance)".into();
+                        self.status_message = format!(
+                            "RAV PDF {} (ISO 32000 Conformance)",
+                            updater::current_version()
+                        );
                         ui.close_menu();
                     }
                 });
@@ -18331,6 +18353,717 @@ impl RavPdfApp {
                 _ => {}
             }
         }
+
+        // Check for Updates Dialog (EI-01.8, EI-04.1, EI-04.3, NFR-06.4, NFR-06.5)
+        self.render_update_dialog(ctx);
+    }
+
+    fn open_update_dialog(&mut self, ctx: &egui::Context) {
+        self.show_update_dialog = true;
+        if matches!(
+            self.update_state,
+            updater::UpdateState::Idle
+                | updater::UpdateState::Error { .. }
+                | updater::UpdateState::UpToDate(_)
+        ) {
+            self.start_update_check(ctx);
+        }
+    }
+
+    fn cancel_active_update_task(&mut self) {
+        if let Some(flag) = self.update_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.update_rx = None;
+    }
+
+    fn start_update_check(&mut self, ctx: &egui::Context) {
+        self.cancel_active_update_task();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_rx = Some(rx);
+        self.update_state = updater::UpdateState::Checking;
+        let ctx_clone = ctx.clone();
+        std::thread::Builder::new()
+            .name("ravpdf-update-check".into())
+            .spawn(move || {
+                let res = updater::check_latest_release();
+                let _ = tx.send(updater::UpdateEvent::CheckCompleted(res));
+                ctx_clone.request_repaint();
+            })
+            .ok();
+    }
+
+    fn start_update_download(&mut self, ctx: &egui::Context, info: updater::ReleaseInfo) {
+        self.cancel_active_update_task();
+        let total = info.asset.as_ref().map(|a| a.size).unwrap_or(0);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_rx = Some(rx);
+        self.update_cancel = Some(cancel.clone());
+        self.update_state = updater::UpdateState::Downloading {
+            info: info.clone(),
+            downloaded: 0,
+            total,
+        };
+        let ctx_clone = ctx.clone();
+        std::thread::Builder::new()
+            .name("ravpdf-update-download".into())
+            .spawn(move || {
+                let repaint_ctx = ctx_clone.clone();
+                let res = updater::download_and_verify_release(&info, &cancel, &tx, move || {
+                    repaint_ctx.request_repaint();
+                });
+                let _ = tx.send(updater::UpdateEvent::DownloadCompleted(res));
+                ctx_clone.request_repaint();
+            })
+            .ok();
+    }
+
+    fn start_update_apply(
+        &mut self,
+        ctx: &egui::Context,
+        info: updater::ReleaseInfo,
+        download: updater::VerifiedDownload,
+    ) {
+        self.cancel_active_update_task();
+        self.persist_preferences();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.update_rx = Some(rx);
+        self.update_state = updater::UpdateState::Applying { info };
+        let ctx_clone = ctx.clone();
+        std::thread::Builder::new()
+            .name("ravpdf-update-apply".into())
+            .spawn(move || {
+                let outcome = updater::apply_verified_update(&download);
+                let _ = tx.send(updater::UpdateEvent::ApplyCompleted(outcome));
+                ctx_clone.request_repaint();
+            })
+            .ok();
+    }
+
+    fn persist_preferences(&mut self) {
+        self.app_prefs.theme_dark = self.dark_theme;
+        if let Some(cfg_path) = prefs::config_file_path() {
+            let _ = self.app_prefs.save_to_path(&cfg_path);
+        }
+    }
+
+    fn save_all_modified_tabs(&mut self) -> bool {
+        let dirty_indices: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| t.is_modified.then_some(i))
+            .collect();
+        for idx in dirty_indices {
+            if !self.save_tab(idx) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn poll_update_events(&mut self, ctx: &egui::Context) {
+        let mut events = Vec::new();
+        if let Some(rx) = &self.update_rx {
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+        }
+
+        for ev in events {
+            match ev {
+                updater::UpdateEvent::CheckCompleted(res) => {
+                    self.update_rx = None;
+                    match res {
+                        Ok(updater::UpdateCheckResult::UpToDate(info)) => {
+                            self.status_message =
+                                format!("RAV PDF is up to date (v{})", updater::current_version());
+                            self.update_state = updater::UpdateState::UpToDate(info);
+                        }
+                        Ok(updater::UpdateCheckResult::UpdateAvailable(info)) => {
+                            self.status_message = format!("Update available: v{}", info.version);
+                            self.update_state = updater::UpdateState::Available(info);
+                        }
+                        Err(message) => {
+                            self.status_message = format!("Update check failed: {}", message);
+                            self.update_state = updater::UpdateState::Error {
+                                message,
+                                release_url: Some(updater::RELEASES_PAGE_URL.to_string()),
+                            };
+                        }
+                    }
+                }
+                updater::UpdateEvent::DownloadProgress { downloaded, total } => {
+                    if let updater::UpdateState::Downloading {
+                        downloaded: cur,
+                        total: cur_total,
+                        ..
+                    } = &mut self.update_state
+                    {
+                        *cur = downloaded;
+                        if total > 0 {
+                            *cur_total = total;
+                        }
+                    }
+                }
+                updater::UpdateEvent::DownloadCompleted(res) => {
+                    self.update_rx = None;
+                    self.update_cancel = None;
+                    let prev_info = match &self.update_state {
+                        updater::UpdateState::Downloading { info, .. } => Some(info.clone()),
+                        _ => None,
+                    };
+                    match res {
+                        Ok(download) => {
+                            if let Some(info) = prev_info {
+                                self.status_message = format!(
+                                    "Update v{} downloaded and verified (SHA-256)",
+                                    info.version
+                                );
+                                self.update_state =
+                                    updater::UpdateState::Downloaded { info, download };
+                            }
+                        }
+                        Err(message) => {
+                            if message.contains("cancelled") {
+                                if let Some(info) = prev_info {
+                                    self.update_state = updater::UpdateState::Available(info);
+                                    self.status_message = "Update download cancelled".into();
+                                } else {
+                                    self.update_state = updater::UpdateState::Idle;
+                                }
+                            } else {
+                                self.status_message =
+                                    format!("Update download failed: {}", message);
+                                self.update_state = updater::UpdateState::Error {
+                                    message,
+                                    release_url: prev_info.map(|i| i.html_url),
+                                };
+                            }
+                        }
+                    }
+                }
+                updater::UpdateEvent::ApplyCompleted(outcome) => {
+                    self.update_rx = None;
+                    let prev_info = match &self.update_state {
+                        updater::UpdateState::Applying { info } => Some(info.clone()),
+                        _ => None,
+                    };
+                    match outcome {
+                        updater::UpdateApplyOutcome::RestartAndInstall { message } => {
+                            self.status_message = message;
+                            self.persist_preferences();
+                            self.force_exit_for_update = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        updater::UpdateApplyOutcome::InstalledNeedsRestart { message } => {
+                            self.status_message = message.clone();
+                            if let Some(info) = prev_info {
+                                self.update_state =
+                                    updater::UpdateState::InstalledNeedsRestart { info, message };
+                            }
+                        }
+                        updater::UpdateApplyOutcome::ManualActionRequired {
+                            message,
+                            command,
+                            path,
+                        } => {
+                            self.status_message = "Manual step required to finish update".into();
+                            if let Some(info) = prev_info {
+                                self.update_state = updater::UpdateState::ManualActionRequired {
+                                    info,
+                                    message,
+                                    command,
+                                    path,
+                                };
+                            }
+                        }
+                        updater::UpdateApplyOutcome::Failed { message } => {
+                            self.status_message = format!("Update apply failed: {}", message);
+                            self.update_state = updater::UpdateState::Error {
+                                message,
+                                release_url: prev_info.map(|i| i.html_url),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn render_update_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_update_dialog {
+            return;
+        }
+
+        let mut close_dialog = false;
+        let mut action_check = false;
+        let mut action_cancel_download = false;
+        let mut action_download: Option<updater::ReleaseInfo> = None;
+        let mut action_apply: Option<(updater::ReleaseInfo, updater::VerifiedDownload)> = None;
+        let mut action_save_and_apply: Option<(updater::ReleaseInfo, updater::VerifiedDownload)> =
+            None;
+        let mut action_restart_now = false;
+        let mut action_save_and_restart = false;
+        let mut open_url: Option<String> = None;
+        let mut reveal_path: Option<PathBuf> = None;
+        let mut copy_text: Option<String> = None;
+        let has_unsaved_tabs = self.tabs.iter().any(|t| t.is_modified);
+        let cur_ver = updater::current_version();
+
+        let state_snapshot = self.update_state.clone();
+        egui::Window::new("Check for Updates")
+            .collapsible(false)
+            .resizable(false)
+            .default_width(480.0)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(440.0);
+                ui.label(
+                    RichText::new(format!("Current version: v{}", cur_ver))
+                        .size(12.0)
+                        .color(ui.visuals().weak_text_color()),
+                );
+                ui.add_space(6.0);
+
+                match state_snapshot {
+                    updater::UpdateState::Idle => {
+                        ui.label("Check GitHub for the latest official release of RAV PDF.");
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Check Now").clicked() {
+                                action_check = true;
+                            }
+                            if ui.button("Close").clicked() {
+                                close_dialog = true;
+                            }
+                        });
+                    }
+                    updater::UpdateState::Checking => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Checking GitHub for the latest release...");
+                        });
+                        ui.add_space(10.0);
+                        if ui.button("Close").clicked() {
+                            action_cancel_download = true;
+                            close_dialog = true;
+                        }
+                    }
+                    updater::UpdateState::UpToDate(info) => {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(egui_phosphor::regular::CHECK_CIRCLE)
+                                    .size(18.0)
+                                    .color(Color32::from_rgb(34, 197, 94)),
+                            );
+                            ui.label(
+                                RichText::new("You're up to date!")
+                                    .strong()
+                                    .color(Color32::from_rgb(34, 197, 94)),
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.label(format!(
+                            "Latest GitHub release: {} (v{}).",
+                            info.name, info.version
+                        ));
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Check Again").clicked() {
+                                action_check = true;
+                            }
+                            if ui.button("View Releases").clicked() {
+                                open_url = Some(info.html_url);
+                            }
+                            if ui.button("Close").clicked() {
+                                close_dialog = true;
+                            }
+                        });
+                    }
+                    updater::UpdateState::Available(info) => {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(egui_phosphor::regular::ARROW_CIRCLE_UP)
+                                    .size(18.0)
+                                    .color(Color32::from_rgb(59, 130, 246)),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "New version available: v{} → v{}",
+                                    cur_ver, info.version
+                                ))
+                                .strong(),
+                            );
+                        });
+                        if !info.published_at.is_empty() {
+                            ui.label(
+                                RichText::new(format!("Published: {}", info.published_at))
+                                    .size(11.0)
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                        }
+                        if !info.body.trim().is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("Release Notes:").strong().size(12.0));
+                            egui::Frame::group(ui.style()).show(ui, |ui| {
+                                ScrollArea::vertical()
+                                    .id_salt("update_release_notes")
+                                    .max_height(150.0)
+                                    .show(ui, |ui| {
+                                        ui.set_width(410.0);
+                                        ui.label(info.body.trim());
+                                    });
+                            });
+                        }
+                        ui.add_space(6.0);
+                        if let Some(ref asset) = info.asset {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Package: {} ({})",
+                                    asset.name,
+                                    updater::format_bytes(asset.size)
+                                ))
+                                .size(11.5),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "SHA-256 verified before install. Your app data and settings will be preserved.",
+                                )
+                                .size(11.0)
+                                .color(ui.visuals().weak_text_color()),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(
+                                    "No automatic installer package matched this OS/architecture. You can download it directly from GitHub.",
+                                )
+                                .color(Color32::from_rgb(245, 158, 11))
+                                .size(11.5),
+                            );
+                        }
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if info.asset.is_some()
+                                && ui
+                                    .button(
+                                        RichText::new("Download Update")
+                                            .strong()
+                                            .color(Color32::from_rgb(59, 130, 246)),
+                                    )
+                                    .clicked()
+                            {
+                                action_download = Some(info.clone());
+                            }
+                            if ui.button("View on GitHub").clicked() {
+                                open_url = Some(info.html_url.clone());
+                            }
+                            if ui.button("Close").clicked() {
+                                close_dialog = true;
+                            }
+                        });
+                    }
+                    updater::UpdateState::Downloading {
+                        info,
+                        downloaded,
+                        total,
+                    } => {
+                        ui.label(
+                            RichText::new(format!("Downloading v{}...", info.version)).strong(),
+                        );
+                        ui.add_space(4.0);
+                        let progress = if total > 0 {
+                            (downloaded as f32 / total as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let label = if total > 0 {
+                            format!(
+                                "{} / {} ({:.0}%)",
+                                updater::format_bytes(downloaded),
+                                updater::format_bytes(total),
+                                progress * 100.0
+                            )
+                        } else {
+                            updater::format_bytes(downloaded)
+                        };
+                        ui.add(egui::ProgressBar::new(progress).text(label).animate(total == 0));
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Verifying SHA-256 checksum after download...")
+                                .size(11.0)
+                                .color(ui.visuals().weak_text_color()),
+                        );
+                        ui.add_space(10.0);
+                        if ui.button("Cancel Download").clicked() {
+                            action_cancel_download = true;
+                        }
+                    }
+                    updater::UpdateState::Downloaded { info, download } => {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(egui_phosphor::regular::SHIELD_CHECK)
+                                    .size(18.0)
+                                    .color(Color32::from_rgb(34, 197, 94)),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Update v{} downloaded and verified!",
+                                    info.version
+                                ))
+                                .strong()
+                                .color(Color32::from_rgb(34, 197, 94)),
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "File: {} ({})",
+                                download.asset_name,
+                                updater::format_bytes(download.size_bytes)
+                            ))
+                            .size(11.5),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "SHA-256: {}...",
+                                &download.sha256_hex[..download.sha256_hex.len().min(16)]
+                            ))
+                            .monospace()
+                            .size(11.0)
+                            .color(ui.visuals().weak_text_color()),
+                        )
+                        .on_hover_text(&download.sha256_hex);
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Applying this update preserves all user app data and settings.",
+                            )
+                            .size(11.5),
+                        );
+                        if has_unsaved_tabs {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(
+                                    "You have unsaved document changes. Save them before restarting to apply the update.",
+                                )
+                                .color(Color32::from_rgb(245, 158, 11))
+                                .size(11.5),
+                            );
+                        }
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if has_unsaved_tabs {
+                                if ui
+                                    .button(
+                                        RichText::new("Save All & Apply Update")
+                                            .strong()
+                                            .color(Color32::from_rgb(59, 130, 246)),
+                                    )
+                                    .clicked()
+                                {
+                                    action_save_and_apply = Some((info.clone(), download.clone()));
+                                }
+                            } else if ui
+                                .button(
+                                    RichText::new("Apply Update & Restart")
+                                        .strong()
+                                        .color(Color32::from_rgb(59, 130, 246)),
+                                )
+                                .clicked()
+                            {
+                                action_apply = Some((info.clone(), download.clone()));
+                            }
+                            if ui.button("Open Folder").clicked() {
+                                reveal_path = Some(download.path.clone());
+                            }
+                            if ui.button("Later").clicked() {
+                                close_dialog = true;
+                            }
+                        });
+                    }
+                    updater::UpdateState::Applying { info } => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(format!(
+                                "Applying update v{} (preserving app data and settings)...",
+                                info.version
+                            ));
+                        });
+                    }
+                    updater::UpdateState::InstalledNeedsRestart { info, message } => {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(egui_phosphor::regular::CHECK_CIRCLE)
+                                    .size(18.0)
+                                    .color(Color32::from_rgb(34, 197, 94)),
+                            );
+                            ui.label(
+                                RichText::new(format!("Update v{} installed!", info.version))
+                                    .strong()
+                                    .color(Color32::from_rgb(34, 197, 94)),
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.label(message);
+                        if has_unsaved_tabs {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Save open changes before restarting.")
+                                    .color(Color32::from_rgb(245, 158, 11))
+                                    .size(11.5),
+                            );
+                        }
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if has_unsaved_tabs {
+                                if ui
+                                    .button(
+                                        RichText::new("Save All & Restart")
+                                            .strong()
+                                            .color(Color32::from_rgb(59, 130, 246)),
+                                    )
+                                    .clicked()
+                                {
+                                    action_save_and_restart = true;
+                                }
+                            } else if ui
+                                .button(
+                                    RichText::new("Restart RAV PDF")
+                                        .strong()
+                                        .color(Color32::from_rgb(59, 130, 246)),
+                                )
+                                .clicked()
+                            {
+                                action_restart_now = true;
+                            }
+                            if ui.button("Later").clicked() {
+                                close_dialog = true;
+                            }
+                        });
+                    }
+                    updater::UpdateState::ManualActionRequired {
+                        info,
+                        message,
+                        command,
+                        path,
+                    } => {
+                        ui.label(
+                            RichText::new(format!("Finish Updating to v{}", info.version)).strong(),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(message);
+                        if let Some(ref cmd) = command {
+                            ui.add_space(6.0);
+                            let mut cmd_view = cmd.clone();
+                            ui.add(
+                                egui::TextEdit::singleline(&mut cmd_view)
+                                    .desired_width(420.0)
+                                    .interactive(true),
+                            );
+                            if ui.button("Copy Command").clicked() {
+                                copy_text = Some(cmd.clone());
+                            }
+                        }
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Open Folder").clicked() {
+                                reveal_path = Some(path);
+                            }
+                            if ui.button("Close").clicked() {
+                                close_dialog = true;
+                            }
+                        });
+                    }
+                    updater::UpdateState::Error {
+                        message,
+                        release_url,
+                    } => {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(egui_phosphor::regular::WARNING_CIRCLE)
+                                    .size(18.0)
+                                    .color(Color32::from_rgb(239, 68, 68)),
+                            );
+                            ui.label(
+                                RichText::new("Update Error")
+                                    .strong()
+                                    .color(Color32::from_rgb(239, 68, 68)),
+                            );
+                        });
+                        ui.add_space(4.0);
+                        ui.label(message);
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Retry").clicked() {
+                                action_check = true;
+                            }
+                            if let Some(url) = release_url {
+                                if ui.button("Open Releases Page").clicked() {
+                                    open_url = Some(url);
+                                }
+                            }
+                            if ui.button("Close").clicked() {
+                                close_dialog = true;
+                            }
+                        });
+                    }
+                }
+            });
+
+        if action_cancel_download {
+            if let Some(flag) = &self.update_cancel {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        if action_check {
+            self.start_update_check(ctx);
+        }
+        if let Some(info) = action_download {
+            self.start_update_download(ctx, info);
+        }
+        if let Some((info, dl)) = action_save_and_apply {
+            if self.save_all_modified_tabs() {
+                self.start_update_apply(ctx, info, dl);
+            } else {
+                self.status_message = "Update paused: save cancelled or failed".into();
+            }
+        }
+        if let Some((info, dl)) = action_apply {
+            self.start_update_apply(ctx, info, dl);
+        }
+        if action_save_and_restart {
+            if self.save_all_modified_tabs() {
+                action_restart_now = true;
+            } else {
+                self.status_message = "Restart cancelled: save cancelled or failed".into();
+            }
+        }
+        if action_restart_now {
+            self.persist_preferences();
+            if let Err(err) = updater::spawn_self_relaunch() {
+                self.status_message = err;
+            } else {
+                self.force_exit_for_update = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+        if let Some(url) = open_url {
+            if updater::validate_https_github_url(&url).is_ok() {
+                ctx.open_url(egui::OpenUrl::new_tab(url));
+            }
+        }
+        if let Some(path) = reveal_path {
+            updater::reveal_in_file_manager(&path);
+        }
+        if let Some(text) = copy_text {
+            ctx.copy_text(text);
+            self.status_message = "Copied install command to clipboard".into();
+        }
+        if close_dialog {
+            self.show_update_dialog = false;
+        }
     }
 
     /// Automatically saves drafts of modified open documents to the temporary journal directory (NFR-03.1).
@@ -18454,10 +19187,7 @@ impl RavPdfApp {
 
 impl eframe::App for RavPdfApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.app_prefs.theme_dark = self.dark_theme;
-        if let Some(cfg_path) = prefs::config_file_path() {
-            let _ = self.app_prefs.save_to_path(&cfg_path);
-        }
+        self.persist_preferences();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -18465,9 +19195,10 @@ impl eframe::App for RavPdfApp {
         self.render_pool.set_context(ctx);
         self.drain_render_results(ctx);
         self.drain_background_jobs();
+        self.poll_update_events(ctx);
 
         // 0. Intercept Window Close if there are unsaved changes (NFR-03.1, NFR-03.2)
-        if ctx.input(|i| i.viewport().close_requested()) {
+        if !self.force_exit_for_update && ctx.input(|i| i.viewport().close_requested()) {
             if let Some(idx) = self.tabs.iter().position(|t| t.is_modified) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.pending_close_tab_idx = Some(idx);

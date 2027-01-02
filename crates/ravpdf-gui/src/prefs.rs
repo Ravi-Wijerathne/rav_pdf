@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 /// Persistent desktop viewer preferences (NFR-06.4).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppPreferences {
     pub theme_dark: bool,
     pub default_zoom: f32,
@@ -68,7 +69,16 @@ impl AppPreferences {
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        std::fs::write(path, json)
+        let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        if let Err(err) = std::fs::write(&tmp_path, json) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        Ok(())
     }
 }
 
@@ -97,5 +107,21 @@ mod tests {
         if let Some(cfg) = config_file_path() {
             assert!(cfg.ends_with("preferences.json"));
         }
+    }
+
+    #[test]
+    fn test_preferences_partial_json_uses_defaults_for_missing_fields() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ravpdf_prefs_partial_test_{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, r#"{"theme_dark": false, "default_zoom": 1.5}"#)
+            .expect("write partial prefs");
+        let loaded = AppPreferences::load_from_path(&tmp);
+        assert!(!loaded.theme_dark);
+        assert!((loaded.default_zoom - 1.5).abs() < 1e-6);
+        assert!(loaded.js_enabled);
+        assert!(loaded.recent_files.is_empty());
+        let _ = std::fs::remove_file(&tmp);
     }
 }

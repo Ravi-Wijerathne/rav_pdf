@@ -77,6 +77,11 @@ jobs:
       - name: Build Release Binaries (CLI & GUI)
         shell: bash
         run: |
+          TAG="${{ inputs.tag_name || github.ref_name }}"
+          RAW_VER="${TAG#v}"
+          if [[ "${RAW_VER}" =~ ^([0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]*)?)$ ]]; then
+            export RAVPDF_RELEASE_VERSION="${RAW_VER}"
+          fi
           if [ "${{ runner.os }}" = "macOS" ] && [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
             export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
           fi
